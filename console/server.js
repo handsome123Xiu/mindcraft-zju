@@ -8,6 +8,11 @@ import { join, dirname, resolve, relative, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createTeamSupervisor } from './team-supervisor.js';
+import { createBenchmarkRunner } from '../benchmark/runner.js';
+import { createMinecraftDriver } from '../benchmark/driver.js';
+import { TASKS, PRESETS } from '../benchmark/tasks.js';
+import { exportBatch } from '../benchmark/export.js';
+import { scoreBreakdown } from '../benchmark/scoring.js';
 import { preserveTaskDependencies } from './team-config.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -101,7 +106,13 @@ function broadcast(line) {
 }
 const teamSupervisor = createTeamSupervisor({ root, log: broadcast });
 
+const benchmarkRunner = createBenchmarkRunner({
+    directory: join(root, 'results', 'benchmark-v2'),
+    driver: createMinecraftDriver({ root, readSettings, busy: () => teamSupervisor.running() || !!(agent && agent.exitCode == null), log: broadcast })
+});
+
 function startAgent({ profile, name, port }) {
+    if (benchmarkRunner.running()) throw new Error('评测正在运行');
     if (teamSupervisor.running()) throw new Error('团队正在运行，请先停止团队');
     if (agent && !agent.killed && agent.exitCode == null) throw new Error('Agent 已在运行，先停止当前实例');
     const args = [join(root, 'main.js')];
@@ -143,6 +154,48 @@ const server = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
     const path = url.pathname;
     try {
+        if (path.startsWith('/api/benchmark')) {
+            const parts = path.split('/').filter(Boolean);
+            if (request.method === 'GET' && path === '/api/benchmark/catalog') return json(response, 200, { tasks: TASKS, presets: PRESETS, profiles: (await listProfiles()).files.filter(({ config }) => config?.model?.api).map(({ name, config }) => ({ path: 'profiles/' + name, api: config.model.api, model: config.model.model })), port: (await readSettings()).port });
+            if (request.method === 'GET' && path === '/api/benchmark/batches') return json(response, 200, await benchmarkRunner.list());
+            if (request.method === 'GET' && parts.length === 4 && parts[2] === 'batch') return json(response, 200, await benchmarkRunner.get(parts[3]));
+            if (request.method === 'GET' && path === '/api/benchmark/status') return json(response, 200, { running: benchmarkRunner.running(), batch: benchmarkRunner.snapshot() });
+            if (request.method === 'POST' && path === '/api/benchmark/start') return json(response, 200, await benchmarkRunner.start(await readBody(request)));
+            if (request.method === 'POST' && path === '/api/benchmark/stop') return json(response, 200, await benchmarkRunner.stop());
+            if (request.method === 'POST' && path === '/api/benchmark/resume') { const {id,port}=await readBody(request); return json(response, 200, await benchmarkRunner.resume(id,{port})); }
+            if (request.method === 'POST' && path === '/api/benchmark/retry-empty') { const {id,jobId}=await readBody(request); return json(response, 200, await benchmarkRunner.retryEmpty(id,jobId)); }
+            if (request.method === 'POST' && path === '/api/benchmark/rejudge') { const body = await readBody(request); return json(response, 200, await benchmarkRunner.rejudge(body.id, body.jobId, body.judgeProfile)); }
+            if (request.method === 'GET' && parts.length === 5 && parts[2] === 'calculation') {
+                const batch = await benchmarkRunner.get(parts[3]);
+                const job = batch.jobs.find(j => j.id === parts[4]);
+                if (!job?.judgment) throw new Error('该样本尚未评分');
+                const task = JSON.parse(await readFile(join(root, 'results', 'benchmark-v2', batch.id, job.id, 'task.json'), 'utf8'));
+                return json(response, 200, scoreBreakdown(task, job.judgment, job.metrics));
+            }
+            if (request.method === 'GET' && parts.length === 6 && parts[2] === 'evidence') {
+                const batch = await benchmarkRunner.get(parts[3]);
+                const job = batch.jobs.find(j => j.id === parts[4]);
+                const allowed = ['task.json','spec.json','baseline.json','config.json','clearance.json','runtime.json','agent-blueprints.json','architecture.json','evidence.json','walking.json','judge.json','judge-error.json','diagnostics.json','result.json','view_01.png','view_02.png','view_03.png','view_04.png'];
+                if (!job || !allowed.includes(parts[5])) throw new Error('证据路径无效');
+                const content = await readFile(join(root, 'results', 'benchmark-v2', batch.id, job.id, parts[5]));
+                response.writeHead(200, { 'content-type': parts[5].endsWith('.png') ? 'image/png' : 'application/json; charset=utf-8' });
+                return response.end(content);
+            }
+            if (request.method === 'GET' && parts.length === 5 && parts[2] === 'export') {
+                const batch = await benchmarkRunner.get(parts[3]);
+                const content = parts[4]==='park.json' && batch.catalog
+                    ? await readFile(join(root,'results','benchmark-v2',batch.id,'park.json'),'utf8')
+                    : exportBatch(batch, parts[4]);
+                response.writeHead(200, { 'content-type': parts[4].endsWith('.json') ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="' + parts[4] + '"' });
+                return response.end(content);
+            }
+            return json(response, 404, { error: '未知评测接口' });
+        }
+        if (benchmarkRunner.running() && request.method === 'POST') throw new Error('评测期间请在Benchmark页面操作，避免干扰当前运行');
+        if (request.method === 'GET' && path === '/benchmark') {
+            response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+            return response.end(await readFile(join(root, 'console', 'benchmark.html'), 'utf8'));
+        }
         if (request.method === 'GET' && path === '/') {
             response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
             return response.end(await readFile(indexHtml, 'utf8'));
@@ -265,6 +318,6 @@ server.listen(port, '127.0.0.1', () => {
     console.log('[console] 该服务只监听本机，不要暴露到外网。');
 });
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {
-    try { await teamSupervisor.stop(); stopAgent(); teamSupervisor.close(); }
+    try { await benchmarkRunner.stop(); await teamSupervisor.stop(); stopAgent(); teamSupervisor.close(); }
     finally { server.close(); process.exit(0); }
 });

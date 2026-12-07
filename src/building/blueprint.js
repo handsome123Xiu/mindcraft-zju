@@ -43,31 +43,43 @@ export function compileBlueprint(spec, origin, availableMaterials = MATERIALS) {
     const domain = new Map();
     const openings = [];
     const parts = new Map();
+    const materialIssues = new Map();
     let currentPart;
+    let currentTitle;
     let expanded = 0;
-    function shapeError(index, field, message) {
-        return Object.assign(new Error(message), { field: 'shapes[' + index + '].' + field });
+    function shapeError(index, field, message, expected={}) {
+        return Object.assign(new Error(message), { field: 'shapes[' + index + '].' + field,
+            expected:{shapeIndex:index,part:spec.shapes[index]?.part??null,...expected} });
     }
     function validateOffset(pos, index, field) {
         if (pos[1] < 0) throw shapeError(index, field, '蓝图相对坐标 [' + pos + '] 位于施工基准面下方；y=0 对应世界 Y=' + base[1] + '，施工必须在基准面及其上方');
         if (pos.some(n => Math.abs(n) >= MAX_SPAN)) throw shapeError(index, field, '蓝图相对坐标 [' + pos + '] 超出 -255..255');
     }
-    function write(pos, material, index, replaceFrom) {
+    function write(pos, material, index, replaceFrom, overlay=false) {
         if (++expanded > MAX_VOLUME * 2) throw new Error('蓝图超出几何预算');
         const key = pos.join(',');
         domain.set(key, pos);
         const old = local.get(key);
-        if (replaceFrom && old?.block !== replaceFrom) throw shapeError(index, 'from', '蓝图 replace 的 from 不匹配：' + key +
-            '，预期 ' + replaceFrom + '，实际 ' + (old?.block ?? 'air'));
-        if (old && old.block !== material && !replaceFrom) throw shapeError(index, 'block', '蓝图材料冲突：' + key +
-            ' 同时为 ' + old.block + ' 和 ' + material + '。请划分不重叠区域，或用 kind=replace、from=' + old.block + ' 显式替换设计材料');
-        local.set(key, { pos, block: material, part: currentPart });
+        const conflict=()=>({position:pos,previousShapeIndex:old?.index??null,previousPart:old?.title??null,
+            previousBlock:old?.block??'air',requestedBlock:material});
+        if (replaceFrom && old?.block !== replaceFrom) {
+            if(!materialIssues.has(index)) materialIssues.set(index,shapeError(index,'from','蓝图 replace 的 from 不匹配：'+key+
+                '，预期 '+replaceFrom+'，实际 '+(old?.block??'air'),{...conflict(),requestedFrom:replaceFrom}));
+            return;
+        }
+        if (old && old.block !== material && !replaceFrom && !overlay) {
+            if(!materialIssues.has(index)) materialIssues.set(index,shapeError(index,'block','蓝图材料冲突：'+key+
+                ' 同时为 '+old.block+' 和 '+material+'。请划分不重叠区域，或用 kind=replace、from='+old.block+' 显式替换。若该区确实要整体覆盖并填实，可用 overlay。',conflict()));
+            return;
+        }
+        local.set(key, { pos, block: material, part: currentPart, index, title:currentTitle });
     }
     for (const [index, shape] of spec.shapes.entries()) {
         const kind = shape?.kind;
         const fields = { point: ['kind', 'at', 'block'], box: ['kind', 'min', 'max', 'block'],
             shell: ['kind', 'min', 'max', 'block'], frame: ['kind', 'min', 'max', 'block'],
-            replace: ['kind', 'min', 'max', 'from', 'block'], opening: ['kind', 'min', 'max'] };
+            replace: ['kind', 'min', 'max', 'from', 'block'], overlay: ['kind', 'min', 'max', 'block'],
+            opening: ['kind', 'min', 'max'] };
         if (Object.hasOwn(fields, kind)) {
             const unsupported = Object.keys(shape).filter(key => key !== 'part' && !fields[kind].includes(key));
             if (unsupported.length) throw shapeError(index, unsupported[0], '蓝图形状未知字段 ' + unsupported.join(',') + '；当前不支持方块朝向、状态、隐式 hollow 或其他扩展字段');
@@ -79,34 +91,45 @@ export function compileBlueprint(spec, origin, availableMaterials = MATERIALS) {
             openings.push(region);
             continue;
         }
-        assertMaterial(shape?.block, availableMaterials);
+        try {assertMaterial(shape?.block, availableMaterials);}
+        catch(error){materialIssues.set(index,shapeError(index,'block',error.message));continue;}
         if (shape.part != null && (typeof shape.part !== 'string' || !shape.part.trim() || shape.part.length > 80)) throw new Error('part 必须为 1–80 字的部件名称');
         const title = shape.part?.trim() ?? `形状 ${index + 1} (${kind})`;
+        currentTitle=title;
         if (!parts.has(title)) parts.set(title, { id: 'part-' + (parts.size + 1), title });
         currentPart = parts.get(title).id;
         if (kind === 'point') {
             const pos = coordinates(shape.at, 'point.at');
             validateOffset(pos, index, 'at');
             write(pos, shape.block, index);
-        } else if (['box', 'shell', 'frame', 'replace'].includes(kind)) {
+        } else if (['box', 'shell', 'frame', 'replace', 'overlay'].includes(kind)) {
             const region = bounds(shape, kind);
             validateOffset(region.min, index, 'min');
             validateOffset(region.max, index, 'max');
             const axes = region.min.map((n, i) => n === region.max[i] ? -1 : i).filter(i => i !== -1);
             if (kind === 'shell' && axes.length !== 3) throw new Error('shell 表示含底和顶的三维外壳，各轴至少 2 格；平面边框请用 frame，实心平面请用 box');
             if (kind === 'frame' && axes.length !== 2) throw new Error('frame 必须是有两个非零跨度的平面边框');
-            if (kind === 'replace') assertMaterial(shape.from, availableMaterials);
+            if (kind === 'replace') {
+                try {assertMaterial(shape.from, availableMaterials);}
+                catch(error){materialIssues.set(index,shapeError(index,'from',error.message));continue;}
+            }
             for (const pos of cells(region)) {
                 domain.set(pos.join(','), pos);
                 if (domain.size > MAX_VOLUME) throw new Error('蓝图超出几何预算');
-                if (kind === 'box' || kind === 'replace' ||
+                if (kind === 'box' || kind === 'replace' || kind === 'overlay' ||
                     (kind === 'frame' ? axes : [0, 1, 2]).some(i => pos[i] === region.min[i] || pos[i] === region.max[i])) {
-                    write(pos, shape.block, index, kind === 'replace' ? shape.from : undefined);
+                    write(pos, shape.block, index, kind === 'replace' ? shape.from : undefined,kind === 'overlay');
                 }
             }
         } else {
             throw new Error('不支持的蓝图形状');
         }
+    }
+    if(materialIssues.size) {
+        const [first]=materialIssues.values();
+        first.expected={...first.expected,issueCount:materialIssues.size,
+            issues:[...materialIssues.values()].slice(0,12).map(({field,message,expected})=>({field,message,...expected}))};
+        throw first;
     }
     for (const region of openings) {
         for (const pos of cells(region)) {

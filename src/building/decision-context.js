@@ -25,6 +25,7 @@ const PEER = new Set(['broadcast', 'list_peers', 'claim_part', 'release_part', '
 export function decisionInstructions(job, team, agentName) {
     const spec = team?.spec();
     const independent = team?.runtime && spec?.blueprintMode === 'independent';
+    const benchmarkWork=team?.runtime&&spec?.benchmarkWork;
     const canDesign = (!job.teamTask || job.teamTask.site) && !job.assignment &&
         (!spec || (actionAllowed(spec, team.self, 'design_blueprint').allowed && (!independent || job.teamTask?.site)));
     const canDraftOnBoard = team?.runtime && actionAllowed(spec, team.self, 'blueprint_blackboard').allowed;
@@ -41,7 +42,8 @@ export function decisionInstructions(job, team, agentName) {
         if (spec && !actionAllowed(spec, team.self, name).allowed) return false;
         if (TEAM.has(name) && !team?.runtime) return false;
         if (PEER.has(name) && !spec) return false;
-        if (name === 'delegate_site' && (!independent || job.teamTask)) return false;
+        if (name === 'delegate_site' && (!independent || job.teamTask || benchmarkWork)) return false;
+        if (name === 'parallel_drafts' && (benchmarkWork!=='parallel'||job.teamTask)) return false;
         if (independent && ['delegate_task', 'prepare_parallel_build', 'propose_task_share', 'respond_task_share', 'commit_task_share'].includes(name)) return false;
         if (['delegate_task', 'prepare_parallel_build'].includes(name) && !job.assignment) return false;
         if (name === 'reassign_task' && !job.assignment && !independent &&
@@ -54,7 +56,7 @@ export function decisionInstructions(job, team, agentName) {
     const canFinish = team?.spec() && roleOf(spec, team.self).finishGate;
     const actionNames = job.teamCoordination ? ['tool', 'batch', 'end_turn', 'blocked'] :
         ['tool', 'batch', 'update_plan', 'blocked', 'wait_for_user',
-            ...(!job.assignment && !job.demolition && !job.plan.steps.length ? ['end_turn'] : []),
+            ...(!benchmarkWork && !job.assignment && !job.demolition && !job.plan.steps.length ? ['end_turn'] : []),
             ...(canDesign ? ['skill'] : []),
             ...(team?.runtime ? ['wait_for_team'] : []),
             ...(!independent || job.assignment ? [job.teamTask && !canFinish ? 'complete_task' : 'finish'] : [])];
@@ -65,6 +67,7 @@ export function decisionInstructions(job, team, agentName) {
         'inspect_block', 'inspect_blueprint', 'get_build_checklist', 'move_to', 'fly_to',
         'dig_block', 'dig_row', 'place_block', 'place_row', 'place_rectangle',
         'inspect_part', 'inspect_build', 'list_tasks', 'delegate_site', 'delegate_task', 'reassign_task',
+        'parallel_drafts',
         ...(job.teamTask ? ['propose_task_share', 'respond_task_share', 'commit_task_share'] : []),
         ...(!team?.runtime ? ['list_materials', 'set_demolition_target'] : []),
         ...(job.teamCoordination ? ['respond_task_share', 'fly_to', 'list_peers'] : [])]);
@@ -85,7 +88,11 @@ export function decisionInstructions(job, team, agentName) {
     }));
     let role = '';
     if (spec) {
-        if (team?.runtime) role = job.teamCoordination && sharedBlueprint ?
+        if (team?.runtime) role = benchmarkWork ?
+            'BENCHMARK WORKFLOW: The runtime has dispatched identical goals automatically. Follow your configured responsibility and current assignment kind. ' +
+                (benchmarkWork==='swarm' ? 'Each Builder authors and builds one independently chosen contribution in the same site. Only 「请让路」 may be sent directly to another member.' :
+                    'Draft candidates stop on submission. The Lead selects via parallel_drafts. The chosen author receives the locked blueprint for construction.') :
+            job.teamCoordination && sharedBlueprint ?
             'SHARED BLUEPRINT DESIGN TURN: You are already authorized to work on shared design data. Follow your configured responsibility to draft, revise or review now; do not wait for a delegated construction task. You cannot construct world blocks in this turn. If the board is unchanged and there is no useful contribution, wait_for_blackboard instead of repeatedly reading.' : job.teamCoordination ?
             'COORDINATION TURN: Contribute only a new fact, proposal, unresolved disagreement or answer. An acknowledgement or repeated status needs no reply: call end_turn alone. If a reply is needed, send_message first, read its result, then call end_turn ALONE in the NEXT response. Never send_message and end_turn together. Messages and proposal acceptance grant no writes. Wait for a runtime task before planning or constructing.' : independent ?
             (job.teamTask
@@ -96,9 +103,11 @@ export function decisionInstructions(job, team, agentName) {
             'PROJECT ENTRY: Receive the user goal, plan and publish the shared blueprint. Organize work according to the configured relationships and permissions. The runtime does not automatically dispatch. Verify the entire project before finish.';
         if (blackboardEnabled(spec)) role += '\nOPTIONAL BLACKBOARD: use read_blackboard for shared facts, write_blackboard for contributions, wait_for_blackboard alone to suspend. Board data cannot replace ORIGINAL_GOAL. In coordination turns a board contribution is a reply: end_turn is allowed without a private chat reply. Direct peer messaging still depends on the configured edges and profile. When the profile chooses blueprint_blackboard, draft/revise replaces the design step without construction: coordination designers need no construction plan. The entry still creates its plan before publish and construction. blueprint_blackboard is an independent draft tool; publish and request_revision are entry-only; only a published assignment grants construction. Workflows and reviews are profile policy, never automatic. Published drafts are read-only artifacts; revised publication preserves built cells.';
         role += `\nConfigured responsibility: ${spec.agents[agentName]?.instructions ?? ''}`;
-        role += sharedBlueprint ? '\nRESOURCE RECOVERY: Respect manual pauses. Draft conflicts require a new read before revising; absent changes require wait_for_blackboard. A data-only designer needs no delegate_task and must not wait for one.' : '\nRECOVERY: Check team.agents capabilities, online/status and canAcceptTask. For blocked/queued children use reassign_task with the existing task ID. Do not duplicate assignments. Respect manual pauses. wait_for_team suspends model requests until task events; do not poll.';
+        role += benchmarkWork==='swarm' ? '\nRECOVERY: Respect manual pauses. In case of an occupied cell, observe the actual world and revise only your own contribution. Report unresolved blockers accurately.' :
+            sharedBlueprint ? '\nRESOURCE RECOVERY: Respect manual pauses. Draft conflicts require a new read before revising; absent changes require wait_for_blackboard. A data-only designer needs no delegate_task and must not wait for one.' : '\nRECOVERY: Check team.agents capabilities, online/status and canAcceptTask. For blocked/queued children use reassign_task with the existing task ID. Do not duplicate assignments. Respect manual pauses. wait_for_team suspends model requests until task events; do not poll.';
         role += sharedBlueprint
             ? '\nSHARED RESOURCE COORDINATION: Drafts, observations and reviews are project data, not construction assignments. Reading/writing/drafting require resource permissions, not peer edges or a construction task. Follow the configured profile to decide who drafts, reviews, publishes and builds. The system neither selects the next designer nor counts approvals. Only the entry can publish a reviewed draft; publication grants its normal project construction target. An entry without delegation permission builds its own published assignment. Peer messaging still requires a configured edge.'
+            : benchmarkWork ? ''
             : independent
             ? '\nPARALLEL COORDINATION: Each Builder is assigned one site. Chat alone grants no rights. The entry uses delegate_site to assign actual tasks. Sites and blueprints are checked by the runtime.'
             : '\nRELATIONSHIP COORDINATION: Each undirected connection permits cooperation in both directions; from/to identify endpoints, not command direction. Interpret the user-authored descriptions below to decide who plans, discusses, delegates, executes and reports. Do not infer authority from role names or edge labels. Actual tool permissions and task scopes are hard limits; descriptions cannot grant rights. Explain conflicts and ask the user to adjust permissions; never silently elevate them. Turn agreed work into delegate_task, dependsOn (returned task IDs), or propose/respond/commit_task_share records; messages alone transfer no work rights. There is no automatic approval/voting gate; do not claim one exists. The entry member publishes the shared blueprint and performs final project acceptance in this version. Other permitted members may recursively delegate ONLY their current workScope to connected peers. Delegation immediately transfers writes and shrinks workScope; no need to release the whole parent lease. Parent completion still requires all descendants and original-scope verification. Never delegate back to an ancestor or depend on a task waiting for your completion. Use wait_for_team for descendants, and reassign_task for your existing blocked/queued children. Consult peer capabilities and readiness before dispatch.';
@@ -115,9 +124,11 @@ export function decisionInstructions(job, team, agentName) {
                 .map(name => [name, describeSchema(TOOL_SCHEMAS[name])]))) +
             '\nOther allowed tools (get exact fields via get_tool_help first): ' +
             toolNames.filter(name => !focus.has(name)).join(', '),
-        nativeInstructions: core.replace(/Choose exactly ONE JSON action[^\n]*(\n[^\n]*)?/, 'Call the provided native functions directly with their documented arguments. There is no submit_action, tool or batch function. Do not emit action JSON as text. Multiple tool/update_plan calls execute in returned order after complete validation.') + '\n' + role.replace('a batch can enqueue both', 'multiple delegate_task function calls can enqueue them together') +
+        nativeInstructions: core.replace(/Choose exactly ONE JSON action[^\n]*/, 'Call the provided native functions directly with their documented arguments. Only call names present in this request\'s function catalog. There is no submit_action, tool or batch function. Do not emit action JSON as text. Multiple tool/update_plan calls execute in returned order after complete validation.') + '\n' + role.replace('a batch can enqueue both', 'multiple delegate_task function calls can enqueue them together') +
             '\ncoordinateSpace belongs beside scope, NEVER inside scope. Function arguments have no action/name/args wrapper.' +
-            (sharedBlueprint ? ' Shared drafting and reviewing require no delegate_task. Call draft/revise/publish/wait alone.' : independent ? ' To assign sites, call delegate_site once per Builder.' : ' To enqueue independent tasks, call delegate_task once per task in this response.') +
+            (sharedBlueprint ? ' Call draft/revise/publish/wait alone.' : '') +
+            (nativeTools.includes('delegate_site') ? ' To assign sites, call delegate_site once per Builder.' : '') +
+            (nativeTools.includes('delegate_task') ? ' To enqueue independent tasks, call delegate_task once per task in this response.' : '') +
             ' For other available tools, get_tool_help first: ' + toolNames.filter(name => !focus.has(name)).join(', '),
         nativeFunctions: nativeFunctions(actionNames, nativeTools),
         actionContract: decisionContract(actionNames, nativeTools)
@@ -150,8 +161,10 @@ export function summarizeResult(result, { latest = false } = {}) {
         }
     }
     if (out.suggestions && !latest) delete out.suggestions;
+    if (latest && out.suggestions?.actions) out.suggestions={...out.suggestions,actions:out.suggestions.actions.slice(0,3)};
     if (Array.isArray(out.steps)) out.steps = out.steps.map(step => ({ index: step.index, name: step.name, status: step.status,
-        message: step.message, result: step.status === 'error' || step.status === 'blocked' ? summarizeResult(step.result) : undefined }));
+        message: step.message, result: step.status === 'error' || step.status === 'blocked' || (latest && step.name==='inspect_part')
+            ? summarizeResult(step.result,{latest}) : undefined }));
     if (out.expected && typeof out.expected === 'object' &&
         (out.expected.type || out.expected.enum || out.expected.const !== undefined)) out.expected = describeSchema(out.expected);
     return out;
@@ -186,7 +199,7 @@ export function recentModelEvents(events) {
             previous.repeats = (previous.repeats ?? 1) + 1;
             return all;
         }
-        all.push(event);
+        all.push({ ...event });
         return all;
     }, []);
     const recent = collapsed.slice(-6).map((event, i, list) => {
@@ -203,12 +216,12 @@ export function recentModelEvents(events) {
             // 整体验收差异只保留计数与原因分布，具体坐标走 inspect_build 重查。
             output = { status: output.status, differenceCount: output.differenceCount ?? output.differences.length,
                 differenceReasons: output.differenceReasons, verified: output.verified,
-                details: 'Counts only; run inspect_build again for current paged differences.' };
+                ...(output.status==='completed'?{}:{details:'Run inspect_build again only after the site changes.'}) };
         } else if (event.name === 'update_plan' && output?.status === 'planned') {
             output = { status: 'planned', preservedRequirements: output.preservedRequirements, note: output.note };
         } else if (output?.status === 'designed') {
             output = { status: 'designed', assignmentVersion: output.assignmentVersion, next: output.next };
-        } else output = summarizeResult(output, { latest: i === list.length - 1 && !event.repeats });
+        } else output = summarizeResult(output, { latest: i === list.length - 1 });
         return { kind: event.kind, name: event.name, ...(event.repeats ? { repeats: event.repeats } : {}), output };
     });
     return recent;
@@ -246,14 +259,27 @@ export function compactDecisionContext(context) {
         context.lastInspection.total > 0 && context.lastInspection.verified === context.lastInspection.total &&
         context.lastInspection.differenceCount === 0;
     const pendingSteps = context.plan.steps.filter(step=>step.status!=='done');
+    const benchmarkVerified=Boolean(context.finishRequirements && context.canFinishProject && context.lastInspection?.project &&
+        !context.lastInspection.differenceCount && context.lastInspection.status==='completed' &&
+        context.lastInspection.assignmentVersion===context.blueprint?.version);
+    const recent=context.recentEvents??[];
+    const actionable=recent.at(-1)?.output;
+    const feedback = [actionable, ...(actionable?.steps??[]).map(step=>step.result)].filter(Boolean).reverse();
+    const supported = feedback.find(item=>item.outsideSupport?.length);
+    const movement = feedback.find(item=>item.movementRecovery)?.movementRecovery;
+    const suggested=feedback.flatMap(item=>item.suggestions?.actions??[])[0] ??
+        (!supported && feedback.find(item=>item.supportingParts?.length)?.supportingParts[0].actions[0]);
+    if(suggested) context.nextPlacement={name:suggested.name,arguments:suggested.args};
     context.nextStep = sharedBlueprint && context.coordinationOnly ?
         'Shared design is already active: read the board once, then follow your configured responsibility to draft/revise or write a review. No construction assignment is required. If nothing can change, wait_for_blackboard; do not reread an unchanged board.' :
+        benchmarkVerified ?
+        '全场实例已零差异且蓝图版本一致。下一步单独调用 finish，用 finishRequirements 的每个 ID 提交实际证据和 true/false。无需重复 inspect_build 或先把“执行 finish”的计划步骤标为完成。' :
         closing && !verified ?
         'No blueprint cells remain. Call inspect_build once for fresh full-project verification of this assignment version. After it succeeds, close evidence-backed plan steps and submit finish; do not restart design or wait for reviews again.' :
         verified && pendingSteps.length ?
         'Full-project verification has passed ('+context.lastInspection.verified+'/'+context.lastInspection.total+', zero differences). Next use update_plan with patch=true to mark ONLY steps whose success is proven done with observed evidence. Unfinished step IDs: '+pendingSteps.map(step=>step.id).join(', ')+'. A final verification step can be done from this inspection; calling finish is a separate submission, never a prerequisite for marking that step done. If a success criterion is actually unmet, resolve it first. Do not repeat unchanged inspect_build. Once all steps are done, submit finish with summary and requirementReview for every original requirement.' :
         verified && context.plan.steps.length ?
-        'Full-project verification and all plan steps are complete. The next action is finish with summary and evidence-backed requirementReview for every original requirement. Call finish alone; do not repeat inspect_build unless the world changed. finish independently rechecks the world and all existing completion conditions.' :
+        'Full-project verification and all plan steps are complete. The next action is finish. Call it alone with summary and evidence-backed requirementReview for '+(context.finishRequirements?'each exact ID in finishRequirements; report true or false based on the evidence':'every original requirement in plan.requirements')+'. Do not repeat inspect_build unless the world changed. finish independently rechecks the world and the plan.' :
         sharedBlueprint && context.plan.steps.length && !context.blueprint && !context.demolition ?
         'Follow your profile to read the current draft and reviews. Only publish when its review conditions are met; otherwise contribute new facts or wait_for_blackboard. Do not call design_blueprint or wait for a delegated construction task.' :
         sharedBlueprint && context.blueprint && !context.team?.assignment && !context.team?.tasks?.length ?
@@ -261,12 +287,24 @@ export function compactDecisionContext(context) {
         !context.coordinationOnly && context.team?.recoveryTasks?.length ?
         'Recover your blocked assignments before waiting: '+context.team.recoveryTasks.map(task=>task.id).join(', ')+'. Inspect the reported cause and fresh world facts, check peer online/canAcceptTask, then use reassign_task on the existing task ID when conditions changed or a ready replacement can help. Other running tasks may be waiting for this support. A message cannot grant scope or override leases. Do not repeat unchanged inspections or reassign to the same member without a changed approach. Respect user pauses; explain unresolved blockers instead of waiting for an event that cannot occur.' :
         context.coordinationOnly ? 'If there is no new fact or unresolved question, call end_turn alone now. Otherwise contribute once with send_message, read its result, then call end_turn alone in the NEXT response. Never combine send_message with end_turn. No construction writes.' :
+        context.team?.workMode==='swarm' && !context.team.assignment ?
+            'All three members work independently. Call wait_for_team while they are executing. Benchmark verifies the single combined build.' :
         !context.plan.steps.length ? 'For construction, assess available evidence and update_plan; choose observations only for missing or uncertain facts. For conversation, reply and end_turn.' :
-        !context.blueprint && !context.demolition ? 'Reuse sufficient observation/blockObservations to design_blueprint. If evidence is insufficient, choose targeted checks or an explicit region; do not repeat a scan just to enter design.' :
+        context.team?.parallelReview && !context.blueprint ?
+            (context.team.parallelReview.drafts.every(draft=>draft.status==='completed')&&!context.team.parallelReview.selection ?
+                'Compare the three submitted drafts via parallel_drafts read, optionally by draftId. Select one using parallel_drafts select with the draftId and reason.' :
+                'Parallel assignments are registered. Call wait_for_team while drafts or the selected construction are running.') :
+        context.blueprintBoundsRepair && !sharedBlueprint ?
+            'The draft still violates the site boundary. Call design_blueprint alone with empty arguments to resume the stored draft. The planner will receive all boundary issues. Repeated tool help or scans do not repair the draft.' :
+        !context.blueprint && !context.demolition ? 'Reuse sufficient observation/blockObservations to call design_blueprint with empty arguments. The full task and latest draft feedback are already available. If evidence is insufficient, choose targeted checks; do not repeat a scan just to enter design.' :
         context.team?.runtime && !context.team.assignment && !context.team.tasks?.length ?
             'Blueprint is published, but NO construction task has been dispatched. Delegate independent scoped tasks before waiting. Use exact checklist part IDs and grounded cells; no forced partition axis.' :
         context.team?.unallocatedWork?.length ?
             'Some unfinished parts contain cells outside all task scopes; see team.unallocatedWork. These ownership counts are not world verification. Plan who handles these cells (now or after real support dependencies); do not assume current tasks cover the whole building.' :
+        suggested && context.team?.assignment && context.constructionChecklist?.remainingCells>0 ?
+            '本次检查已提供 nextPlacement。现场条件无变化时，直接用它的函数名和参数执行；不要重复 inspect_part。' :
+        supported && context.team?.assignment ? supported.recovery :
+        movement && context.team?.assignment ? movement :
         context.team?.assignment && context.constructionChecklist?.remainingCells > 0 ?
             'Inspect the next incomplete part and execute its suggested actions inside your workScope.' :
             'Check verified counts and team task statuses; act on unfinished work, or update plan evidence and complete verification.';

@@ -120,6 +120,10 @@ export function validateTeamSpec(spec) {
     }
     if (spec?.modules?.blackboard != null && (typeof spec.modules.blackboard !== 'object' || typeof spec.modules.blackboard.enabled !== 'boolean')) errors.push('modules.blackboard.enabled 必须是布尔');
     if (spec?.blueprintMode != null && spec.blueprintMode !== 'independent') errors.push('未知 blueprintMode');
+    if (spec?.benchmarkWork != null && (!['swarm','parallel'].includes(spec.benchmarkWork) ||
+        spec.blueprintMode !== 'independent' || names.length !== 4 || spec.benchmarkSites?.length !== 1 ||
+        !Array.isArray(spec.benchmarkSites) || !spec.benchmarkSites[0]?.region || !spec.benchmarkSites[0]?.origin))
+        errors.push('Benchmark 协作需要一个共同工位、一个入口和三个施工成员');
     if (spec?.blockLimit != null && (!Number.isInteger(spec.blockLimit) || spec.blockLimit < 1 || spec.blockLimit > 2000000)) errors.push('blockLimit 必须是 1–2000000 的整数');
     if (spec?.entryAgent && !names.includes(spec.entryAgent)) errors.push('团队入口必须是已有成员');
     if (!Array.isArray(spec?.edges ?? [])) return { ok: false, errors: [...errors, 'edges 必须是数组'] };
@@ -315,9 +319,10 @@ const PRESET_INSTRUCTIONS = {
         ].join('\n'),
         builder: (router, specialty) => [
             '你的委托包含完整原始建筑任务及独立工地。读取 team.assignment.site 的世界坐标 region 和 origin，核对自己的地面支撑与空间，用 update_plan 制定本建筑的计划。',
-            specialty,
-            '调用 design_blueprint 发布自己的蓝图。设计原点是委托的 origin，所有建筑方块与有意保留的空位都要落在本工地。发布后通过 inspect_part 和施工工具完成本建筑。',
-            '验收自己整座建筑，标记计划完成，再用 complete_task 向 ' + router + ' 提交建筑特征和现场证据。若发现边界或支撑条件无法满足原始要求，报告具体坐标和原因。'
+            '原始题卡的尺寸、材料、功能与场地约束优先。在题卡允许的设计空间内，按以下专长确定构件布局、施工顺序和自检重点。',
+            ...specialty,
+            '调用 design_blueprint 时，在 args.brief 中简明写入实际选定的构件关系、用材和关键留空，让设计模型据此生成蓝图。设计原点是委托的 origin，所有建筑方块与有意保留的空位都要落在本工地。发布后通过 inspect_part 和施工工具按计划完成本建筑。',
+            '验收整座建筑及适用的专长检查项，标记计划完成，再用 complete_task 向 ' + router + ' 提交建筑特征和现场证据。若发现边界或支撑条件无法满足原始要求，报告具体坐标和原因。'
         ].join('\n')
     },
     competitive: {
@@ -544,14 +549,38 @@ function swarmPreset(names = ['entry', 'builder_1', 'builder_2', 'builder_3']) {
 
 
 const ROUTER_BUILDERS = [
-    { specialty: '你的专长是石材与砖类建筑：圆石、石砖、红砖、砂岩等砌体材料，擅长城墙、塔楼、石砌房屋等稳固的砖石结构。',
-      summary: '石材与砖类（圆石、石砖、红砖、砂岩）砌体结构，如城墙、塔楼、石屋' },
-    { specialty: '你的专长是木质建筑：橡木、云杉、白桦等原木与木板材料，擅长木屋、农舍、木桥等木质结构。',
-      summary: '木质（橡木、云杉、白桦）结构，如木屋、农舍、木桥' },
-    { specialty: '你的专长是现代材料与装饰：玻璃、混凝土、石英、羊毛与照明，擅长现代建筑、室内装饰和灯光布置。',
-      summary: '现代材料与装饰（玻璃、混凝土、石英、羊毛、照明），如现代建筑、室内装潢' },
-    { specialty: '你的专长是景观与综合：路径、庭院、园林与混合材料，擅长庭院铺装、绿化和小品等室外环境。',
-      summary: '景观与综合（路径、庭院、园林、混合材料），如庭园、铺装、绿化' }
+    {
+        summary: '石材与砖类（圆石、石砖、红砖、砂岩）砌体结构，如城墙、塔楼、石屋',
+        specialty: [
+            '砌体设计：先定主轴、落地基座与各层主体，再定收分、台阶或开口。用主砌材组织体量，题卡允许时用同系列石材强调边缘与转折。',
+            '砌体施工：从基座向上分层建造，先定每层的外缘和开口，再填实需要的部分，按蓝图保留通道及踏步。',
+            '砌体自检：逐层核对边线、层高和构件与基座的连通，复核开口净空及台阶能否连续通行。'
+        ]
+    },
+    {
+        summary: '木质（橡木、云杉、白桦）结构，如木屋、农舍、木桥',
+        specialty: [
+            '木作设计：先确定立柱间距、主梁走向和填充面。题卡允许时用原木表达骨架、木板组织表面，长跨和挑出部分考虑加设节点支撑。',
+            '木作施工：先放立柱、主梁和必要的支撑，再按分段布置铺面、填充和收边。',
+            '木作自检：检查梁柱相接位置、重复构件间距和铺面接缝，按现场坐标核对是否有漏接或断档。'
+        ]
+    },
+    {
+        summary: '现代材料与装饰（玻璃、混凝土、石英、羊毛、照明），如现代建筑、室内装潢',
+        specialty: [
+            '现代材料设计：从主要观赏方向确定剪影和视觉焦点。题卡允许时用石英或混凝土明确实体，用玻璃组织通透区，在轮廓和转折处安排发光方块。',
+            '现代材料施工：先搭可辨认的主体，再装透光面与灯带，按设计给发光面留下朝向观赏侧的可见空间。',
+            '现代材料自检：对照蓝图和现场方块坐标核对透明区、灯带断点以及发光面是否被实体遮挡。'
+        ]
+    },
+    {
+        summary: '景观与综合（路径、庭院、园林、混合材料），如庭园、铺装、绿化',
+        specialty: [
+            '景观设计：先依据入口、必经路线和观赏位置决定主体朝向与留空，再选择主景、前景和边界的体量与用材。题卡允许时再加铺装或配景。',
+            '景观施工：优先标出通行留空与观赏空间，先做主景，再在授权范围内补铺装或配景。',
+            '景观自检：从入口沿题卡要求走到各观赏点，检查通行净空、视线遮挡和施工边界。'
+        ]
+    }
 ];
 
 function routerPreset(names = ['router', 'builder_1', 'builder_2', 'builder_3', 'builder_4']) {

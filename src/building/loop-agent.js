@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { coordinates, prepareAssignment, MATERIALS } from './blueprint.js';
-import { createBlueprintSkill } from './planner.js';
+import { blueprintRepairErrors, createBlueprintSkill } from './planner.js';
 import { compactResult, createBuildingTools, requiredText } from './tools.js';
 import { PLACEMENT_ACTIONS } from './placement-actions.js';
 import { addTokenUsage, emptyTokenUsage, restoreTokenUsage } from './token-usage.js';
@@ -8,7 +8,7 @@ import { parseAction, protocolError, validateBatchStep } from './action-protocol
 import { DEMOLITION_ACTIONS, validateDemolitionTarget } from './demolition.js';
 import { createProgressTracker, failureFingerprint } from './progress.js';
 
-import { checklistParts } from './checklist.js';
+import { checklistParts, inspectPart } from './checklist.js';
 import { decisionInstructions, recentModelEvents, compactDecisionContext, actionStats } from './decision-context.js';
 import { roleOf, actionAllowed } from './team-state.js';
 import { scopeSummary, taskScope } from './task-scope.js';
@@ -38,7 +38,29 @@ function waitForRecovery(job, reason) {
     return { status: 'waiting_user', reason, teamRecovery: { taskState: recoveryTaskState(job) } };
 }
 
-export function createDecisionRequest(job, world, budget, agentName = 'builder', team = null) {
+export function validateFinishReview(plan, benchmarkRequirements, review) {
+    const required=benchmarkRequirements??plan.requirements;
+    const byId=new Map((review??[]).map(item=>[item.requirementId,item]));
+    const missing=required.filter(({id})=>{
+        const answer=byId.get(id);
+        return benchmarkRequirements ? typeof answer?.satisfied!=='boolean' : answer?.satisfied!==true;
+    }).map(({id})=>id);
+    const ids=required.map(({id})=>id);
+    const unexpected=benchmarkRequirements?[...byId.keys()].filter(id=>!ids.includes(id)):[];
+    const duplicates=Boolean(benchmarkRequirements&&review?.length>byId.size);
+    if(missing.length||unexpected.length||duplicates) throw Object.assign(new Error(
+        [missing.length?'尚未确认原始需求 '+missing.join('、'):'',unexpected.length?'非题卡指标 '+unexpected.join('、'):'',
+            duplicates?'验收指标 ID 重复':''].filter(Boolean).join('；')),{
+        code:'FINISH_REVIEW_INCOMPLETE',field:'requirementReview',
+        expected:{missing,unexpected,required:ids},
+        recovery:'Call finish again with exactly the requirement IDs listed in finishRequirements when supplied. Give an honest true/false and evidence for each; do not repeat site inspection unless conditions changed.'
+    });
+    return required.map(({id})=>({requirementId:id,satisfied:byId.get(id).satisfied,
+        evidence:requiredText(byId.get(id).evidence,'需求完成依据')}));
+}
+
+export function createDecisionRequest(job, world, budget, agentName = 'builder', team = null, finishRequirements) {
+    const pendingRepair = job.benchmarkDesignRepair?.feedback;
     const context = {
         ORIGINAL_GOAL: job.request, agentName, owner: job.owner, messages: job.messages,
         userClarifications: job.clarifications ?? [],
@@ -49,18 +71,24 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
         planProtocol: { existingRequirements: 'read-only; omit requirements when updating steps', progress: 'steps[].status and steps[].evidence' },
         origin: job.origin, originLocked: job.originLocked, siteIssue: job.siteIssue,
         plan: job.plan, world, observation: job.observation, blockObservations: job.blockObservations ?? [],
+        ...(finishRequirements ? {finishRequirements:finishRequirements.map(({id,text})=>({id,text}))} : {}),
         materialCatalog: { lookup: 'list_materials', policy: 'Any registry block item is allowed (gravity and special-placement blocks included; list_materials returns placementNotes). On failure read the hints in the result, analyze and fix it yourself (substitute an equivalent block, adjust order/stance), retry up to 2 times, and only then report to teammates/the user.' },
         constructionChecklist: job.teamTask && job.checklist ? { ...job.checklist,
             parts: job.checklist.parts.filter(p => job.teamTask.partIds.includes(p.id)),
-            nextPartId: job.checklist.parts.find(p => job.teamTask.partIds.includes(p.id) && p.status !== 'verified')?.id ?? null } : job.checklist ?? null,
+            nextPartId: job.checklist.nextPartId } : job.checklist ?? null,
         demolition: job.demolition ? { targets: Object.keys(job.demolition.targets).length,
             sample: Object.entries(job.demolition.targets).slice(0, 32).map(([pos, originalBlock]) => ({ pos, originalBlock })),
             details: 'All registered cells must be air. inspect_build returns remaining differences.' } : null,
         blueprint: job.assignment ? { version: job.assignmentVersion, bounds: job.assignment.blueprint.bounds,
             blocks: job.assignment.blueprint.blocks.length, design: job.design } : null,
+        ...(pendingRepair?.code === 'BENCHMARK_SITE_BOUNDS' ? {
+            blueprintBoundsRepair: { message: pendingRepair.message, outsideCount: pendingRepair.expected?.outsideCount }
+        } : {}),
         team: team?.spec() ? { self: team.self, role: roleOf(team.spec(), team.self).name,
             edges: team.spec().edges,
             runtime: team.runtime ?? false,
+            ...(team.spec().benchmarkWork ? {workMode:team.spec().benchmarkWork} : {}),
+            ...(job.teamContext?.parallelReview ? {parallelReview:job.teamContext.parallelReview} : {}),
             // 紧凑任务视图：完整记录（长描述/凭据/scope）由 list_tasks 按需读取。
             tasks: (job.teamContext?.tasks ?? []).map(task => {
                 const view = { id: task.id, key: task.key, to: task.to, partIds: task.partIds, status: task.status,
@@ -79,7 +107,7 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
             unallocatedWork: !job.teamTask ? job.teamContext?.allocation?.filter(part => part.unallocated > 0 &&
                 job.checklist?.parts.some(item => item.id === part.partId && item.remaining > 0)) : undefined,
             proposals: job.teamContext?.proposals ?? [],
-            assignment: job.teamTask ? { id: job.teamTask.id, partIds: job.teamTask.partIds, success: job.teamTask.success,
+            assignment: job.teamTask ? { id: job.teamTask.id, kind:job.teamTask.kind, partIds: job.teamTask.partIds, success: job.teamTask.success,
                 from: job.teamTask.from, teamGoal: job.teamGoal, ...(job.teamTask.site ? { site: job.teamTask.site } : {}), scope: scopeSummary(job.teamTask.scope),
                 workScope: scopeSummary(taskScope(job.teamTask)), parentId: job.teamTask.parentId,
                 helpers: job.teamContext?.tasks?.filter(task => task.parentId === job.teamTask.id) ?? [] } : null,
@@ -212,6 +240,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
         !Number.isFinite(modelWaitReportMs) || modelWaitReportMs <= 0) throw new Error('Agent 循环预算无效');
     let job;
     let active;
+    let teamWaitTimer;
     let saves = Promise.resolve();
     const history = new Map();
 
@@ -219,7 +248,8 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
         if (!team?.runtime || job.teamTask || job.teamCoordination || job.teamPaused || job.teamContext?.paused) return false;
         const tasks = job.teamContext?.tasks ?? [];
         return tasks.some(task => task.status === 'running' || (task.status === 'queued' &&
-            (task.dependsOn ?? []).every(id => tasks.some(dependency => dependency.id === id && dependency.status === 'completed')) &&
+            [...(task.dependsOn ?? []), ...(task.supportTasks ?? [])]
+                .every(id => tasks.some(dependency => dependency.id === id && dependency.status === 'completed')) &&
             !task.claimStalled && job.teamContext.peers?.some(peer => peer.name === task.to && peer.online && peer.canAcceptTask)));
     }
 
@@ -238,6 +268,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
 
     async function run() {
         if (active) throw new Error('当前任务仍在运行，请先暂停或取消');
+        clearTimeout(teamWaitTimer);
         const session = { abort: new AbortController(), stop: null, requests: 0, finishing: false };
         session.done = new Promise(resolve => { session.resolveDone = resolve; });
         active = session;
@@ -248,6 +279,9 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
         let repeatedFailure = '';
         let repeatCount = 0;
         let invalidDecisions = 0;
+        const nativeProtocol = (model.decisionProtocol ?? (model.provider === 'DeepSeek' ? 'native_functions' : 'json_action')) === 'native_functions';
+        const benchmarkNativeRecovery = nativeProtocol && Boolean(world.benchmarkFinishRequirements);
+        const invalidDecisionLimit = benchmarkNativeRecovery ? 4 : 3;
         let decisionTeamRevision = job.teamEventRevision ?? 0;
         const waitForWorkers = reason => {
             session.waitRevision = decisionTeamRevision;
@@ -339,9 +373,10 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                     const request = createDecisionRequest(job, world.snapshot(), {
                         remainingModelRequests: maxModelRequests - session.requests,
                         remainingMs: Math.max(0, timeLimitMs - (Date.now() - started))
-                    }, agentName, team);
-                    const nativeProtocol = (model.decisionProtocol ?? (model.provider === 'DeepSeek' ? 'native_functions' : 'json_action')) === 'native_functions';
-                    const instructions = nativeProtocol ? request.nativeInstructions : request.instructions;
+                    }, agentName, team, world.benchmarkFinishRequirements);
+                    const instructions = (nativeProtocol ? request.nativeInstructions : request.instructions) +
+                        (benchmarkNativeRecovery && invalidDecisions > 0 ?
+                            '\nRECOVER THIS CALL: Select one function from the current function catalog and call it once. Its arguments must be one complete JSON object matching that function schema. Do not call a function from another phase. Read the result before calling another function.' : '');
                     const text = await countedModel.sendRequest(request.turns, instructions,
                         null, { signal, runId: job.id, purpose: 'decision', nativeFunctions: request.nativeFunctions,
                             contextMetrics: { ...request.contextMetrics, instructionsChars: instructions.length } });
@@ -401,6 +436,8 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             { steps: [{ id: 's1', title: '设计并验收', success: '现场与蓝图一致', status: 'running' }] },
                             'INVALID_PLAN');
                         output = await tools.useSkill(action.name, action.args, signal);
+                        if (output.status==='draft_submitted')
+                            result={status:'completed',submittedDraft:true,draftId:output.draftId,summary:output.summary};
                     }
                     if (action.action === 'blocked') {
                         result = { status: 'blocked', reason: requiredText(action.reason, '阻塞原因') };
@@ -416,19 +453,16 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             const remaining = tools.remainingInTask();
                             if (!remaining) throw new Error('本委托范围内的部件已全部现场验收通过，没有等待中的协作者；请直接 complete_task 结束本任务。任务描述中超出 workScope 的后续层属于其他排队任务，不是本任务的完成条件');
                             if ((job.teamEventRevision ?? 0) === teamRevision) {
-                                session.waitTimeout = setTimeout(() => {
-                                    // waiting_team 挂起时 active 已释放；仅当任务仍在
-                                    // 等待且未被其他入口唤醒/接管时重启决策循环。
-                                    if (active || job.status !== 'waiting_team') return;
-                                    record('feedback', 'team_wait_timeout', {},
-                                        { status: 'received', message: '等待团队事件超时：队友任务结果事件不会发送给执行者。检查 constructionChecklist/inspect_part——workScope 内工作（剩余 ' + remaining + ' 格）未完成时继续施工；已全部验收则 complete_task' });
-                                    run().catch(error => report('team_error', { reason: error.message }));
-                                }, 45000);
-                                session.waitTimeout.unref?.();
+                                if (job.teamWaitRetry?.revision === teamRevision && job.teamWaitRetry.remaining === remaining) {
+                                    result = { status: 'blocked', reason: '未收到可推进施工的团队事件，复查后仍有 ' + remaining + ' 格未验收；释放当前委托，由协调者检查支撑与派工顺序' };
+                                    output = result;
+                                } else session.waitRemaining = remaining;
                             }
                         }
                         const recovery = dispatchedBlockers(job,team);
-                        if (!job.teamTask && recovery.length) {
+                        if (result?.status === 'blocked') {
+                            // After a retry with no progress, settle the task and notify its dispatcher.
+                        } else if (!job.teamTask && recovery.length) {
                             output = {status:'recovery_required',taskIds:recovery.map(task=>task.id),
                                 message:'你派出的任务仍 blocked，其他 running 成员可能也在等它提供支撑。请核对当前事实和成员状态，用 reassign_task 恢复原任务；消息不能改变 scope。若条件确实无法解除，向用户说明，不要继续等待同一事件。'};
                         } else if (!job.teamTask && !coordinatorHasWork()) {
@@ -471,22 +505,18 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                         // 通过后由运行时随 finish_run 一并结算，无需先 complete_task。
                         const gate = team?.spec() ? roleOf(team.spec(), team.self).finishGate : false;
                         if (job.teamTask && !gate) throw new Error('请用 complete_task 完成自己的委托部件');
-                        if (!gate) throw new Error('缺少全局验收权限，请向团队入口汇报完成情况');
-                        const inspection = tools.inspect();
+                        if (team?.spec() && !gate) throw new Error('缺少全局验收权限，请向团队入口汇报完成情况');
+                        const inspection = tools.inspect({project:Boolean(world.benchmarkFinishRequirements)});
                         if (inspection.differences.length) throw Object.assign(
                             new Error('现场验收尚未通过：' + JSON.stringify(compactResult(inspection))),
                             { code: 'SITE_DIFFERENCES', recovery: 'Read differences: missing cells -> place via inspect_part suggestions; occupied/wrong-material cells -> dig_block(expectedBlock=observed) then place. Re-run inspect_build before finishing.' });
                         if (job.assignment && job.checklist.parts.some(part => part.status !== 'verified')) throw Object.assign(
                             new Error('部件验收尚未全部通过，请查看施工清单'),
                             { code: 'PARTS_UNVERIFIED', recovery: 'get_build_checklist -> inspect_part(nextPartId) -> execute suggestions; every part reaches verified before finish.' });
-                        if (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done')) throw Object.assign(
+                        if (!job.plan.steps.length || (!world.benchmarkFinishRequirements && job.plan.steps.some(step => step.status !== 'done'))) throw Object.assign(
                             new Error('整体计划仍有未完成步骤：' + job.plan.steps.filter(step => step.status !== 'done').map(step => step.id).join(', ')),
                             { code: 'PLAN_INCOMPLETE', recovery: 'Steps with observed evidence should be marked done via update_plan {patch:true, steps:[{id, status:"done", evidence:"observed fact"}]}; genuinely unfinished steps need construction or inspection first.' });
-                        const review = job.plan.requirements.map(requirement => {
-                            const entry = action.requirementReview?.find(item => item?.requirementId === requirement.id);
-                            if (entry?.satisfied !== true) throw new Error('尚未确认原始需求 ' + requirement.id);
-                            return { requirementId: requirement.id, satisfied: true, evidence: requiredText(entry.evidence, '需求完成依据') };
-                        });
+                        const review = validateFinishReview(job.plan,world.benchmarkFinishRequirements,action.requirementReview);
                         const summary = requiredText(action.summary, '完成说明');
                         if (team?.runtime) await team.finish(job);
                         result = { ...inspection, status: 'completed', summary,
@@ -509,8 +539,10 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                         ((model.decisionProtocol === 'native_functions' || model.provider === 'DeepSeek') ?
                             'Correct the named field using expected, then call the provided native function directly. No submit_action/tool/batch wrapper or action field. Tool calls and update_plan may share a response; design/wait/finish must be called alone. New plan steps require id,title,success; patch=true updates existing steps and appends new IDs in order.' :
                             'Correct the named field using expected. The response must be ONE JSON object with a top-level "action" field — using the action name as the only top-level key (e.g. {"update_plan":{...}}) is invalid; write {"action":"update_plan",...} instead. Tool example: {"action":"tool","name":"inspect_build","args":{}}. New plan step requires id,title,success; patch=true updates existing steps and appends new IDs in order.') : null;
-                    const blueprintRecovery = ['INVALID_BLUEPRINT_JSON', 'INVALID_BLUEPRINT_GEOMETRY'].includes(error.code) ?
-                        'The design model could not compile its draft after repair. Use the reported field/message to correct the brief or choose a buildable origin only if needed, then call design_blueprint again. Tool help alone does not change the draft.' : null;
+                    const blueprintRecovery = error.code === 'BENCHMARK_SITE_BOUNDS' && action?.name === 'blueprint_blackboard' ?
+                        'Have the authorized designer revise the reviewed draft against every boundary issue and request review again before publish.' :
+                        blueprintRepairErrors.has(error.code) ?
+                        'Retry design_blueprint directly with args={} at the fixed origin to reuse the original goal and the validation feedback. Use a short repair hint in brief only if needed. Tool help alone does not change the draft.' : null;
                     const recovery = protocolRecovery ?? blueprintRecovery ?? error.recovery;
                     output = { status: error instanceof InputChangedError ? 'superseded' : 'error', message: error.message,
                         ...(error.code ? { code: error.code } : {}),
@@ -527,8 +559,9 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                 await checkpoint();
                 if (job.inputRevision !== decisionRevision) result = null;
                 invalidDecisions = ['INVALID_DECISION', 'INVALID_ARGUMENT', 'INVALID_PLAN', 'API_INVALID_RESPONSE'].includes(output?.code) ? invalidDecisions + 1 : 0;
-                if (!result && invalidDecisions >= 3) result = { status: 'paused',
-                    reason: '模型连续三次返回不符合当前函数或动作协议的调用，已保存进度及 response 原始响应日志。可发送“继续”重试' };
+                if (!result && invalidDecisions >= invalidDecisionLimit) result = { status: 'paused',
+                    reason: '模型连续'+(benchmarkNativeRecovery?'四':'三')+'次返回不符合当前函数或动作协议的调用，已保存进度及 response 原始响应日志。可发送“继续”重试' };
+                const protocolRetryPending = benchmarkNativeRecovery && invalidDecisions > 0;
                 const progress = trackProgress(action, output);
                 const recovery = dispatchedBlockers(job,team);
                 if (!result && progress.idle>=3 && recovery.length) {
@@ -553,8 +586,8 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                 const fingerprint = failureFingerprint(action, output);
                 repeatCount = fingerprint && fingerprint === repeatedFailure && !progress.progressed ? repeatCount + 1 : (fingerprint ? 1 : 0);
                 repeatedFailure = fingerprint;
-                if (!result && repeatCount >= 3) result = { status: 'blocked', reason: '相同操作连续三次没有进展，请检查现场或补充条件' };
-                if (!result && progress.idle >= 6) result = { status: 'paused',
+                if (!result && !protocolRetryPending && repeatCount >= 3) result = { status: 'blocked', reason: '相同操作连续三次没有进展，请检查现场或补充条件' };
+                if (!result && !protocolRetryPending && progress.idle >= 6) result = { status: 'paused',
                     reason: '连续六次决策没有获得新现场信息或推进施工，已保存进度，避免重复更新计划和空转；可补充要求后继续' };
             }
         } catch (error) {
@@ -572,12 +605,26 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
         } finally {
             session.finishing = true;
             clearTimeout(timer);
-            clearTimeout(session.waitTimeout);
             if (tools && (job.assignment || job.demolition) && result?.status !== 'completed') {
                 try { result = { ...tools.inspect(), ...result }; }
                 catch { /* A disconnect or dimension change can make final inspection unavailable. */ }
             }
             job.elapsedMs += Date.now() - started;
+            if (job.teamTask && ['paused','blocked'].includes(result?.status) && !session.stop && !job.teamPaused) {
+                const priorInspection = job.events.filter(event => event.kind === 'feedback')
+                    .flatMap(({output}) => [output, ...(output?.steps ?? []).map(step => step.result)])
+                    .findLast(output => output?.id && output.assignmentVersion === job.assignmentVersion && output.outsideSupport?.length);
+                let dependency;
+                if (priorInspection) {
+                    try { dependency = inspectPart(job, world, priorInspection.id).outsideSupport; }
+                    catch { /* Do not defer work based on stale or unavailable observations. */ }
+                }
+                if (dependency?.length) result.supportPositions = dependency.flatMap(support => support.sampleWorld);
+                const detail = dependency ? '相邻支撑未施工：'+dependency.map(support=>
+                    support.partId+' @ '+support.sampleWorld.map(pos=>pos.join(',')).join(' / ')).join('；') :
+                    job.lastPlacement?.unreachable && '最近不可达的放置坐标 '+job.lastPlacement.unreachable.join(',');
+                if (detail) result.reason = [result.reason,detail].filter(Boolean).join('；');
+            }
             if (job.teamTask && result?.status === 'paused' && !session.stop && !job.teamPaused) {
                 result = { ...result, status: 'blocked', reason: result.reason + '；已报告协调者，可重派此任务' };
             }
@@ -615,6 +662,16 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             run().catch(error => report('team_error', { reason: error.message }));
                         }
                     });
+                } else if (job.status === 'waiting_team' && session.waitRemaining !== undefined) {
+                    const waitingJob = job;
+                    teamWaitTimer = setTimeout(() => {
+                        if (active || job !== waitingJob || job.status !== 'waiting_team' || job.teamPaused) return;
+                        job.teamWaitRetry = { revision: session.waitRevision, remaining: session.waitRemaining };
+                        record('feedback', 'team_wait_timeout', {}, { status: 'received',
+                            message: '未收到团队事件。复查自身范围的支撑和剩余方块；能施工则继续，无法施工则报告具体阻塞，已验收则完成委托。' });
+                        run().catch(error => report('team_error', { reason: error.message }));
+                    }, 45000);
+                    teamWaitTimer.unref?.();
                 }
             }
         }
@@ -792,6 +849,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
         },
         async stop(status) {
             if (!['paused', 'cancelled'].includes(status)) throw new Error('无效的停止状态');
+            clearTimeout(teamWaitTimer);
             if (status === 'paused' && job?.teamRunId && !job.teamTask && !job.teamCoordination && !['completed', 'cancelled', 'failed'].includes(job.status)) {
                 try { await team?.pause?.(job); } catch (error) { report('team_error', { reason: error.message }); }
             }

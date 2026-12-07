@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>建筑 Benchmark</title>
+<style>
+:root{color-scheme:light;--ink:#272b28;--muted:#5e685f;--line:#d8ded3;--accent:#355d4b;--paper:#f5f5ee}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:15px system-ui,sans-serif}
+header,main{max-width:1320px;margin:auto;padding:18px 24px}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line)}
+h1{font-size:24px;margin:0}h2{font-size:18px;margin:0 0 12px}a{color:var(--accent)}
+main{display:grid;grid-template-columns:minmax(330px,.82fr) minmax(0,1.6fr);gap:26px}
+section,form{min-width:0}fieldset{margin:0 0 14px;padding:10px 12px;border:1px solid var(--line);border-radius:6px}
+legend{font-weight:600}.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(142px,1fr));gap:6px}
+.row{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin:0 0 12px}.field{display:grid;gap:4px;min-width:86px;flex:1}input,select,button{font:inherit}
+input[type=number],select,button{max-width:100%;padding:6px 8px;border:1px solid #a5b0a4;border-radius:5px;background:#fff}
+button{cursor:pointer}button:disabled{opacity:.55;cursor:default}.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.line{display:block;margin:9px 0}.muted{color:var(--muted)}#message{min-height:2.1em;color:#8b3427;white-space:pre-wrap}
+#plots,#runs{overflow:auto;background:#fff;border:1px solid var(--line);border-radius:6px;margin:12px 0}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:13px;white-space:nowrap}td,th{border-bottom:1px solid var(--line);padding:7px 8px}
+td:last-child{white-space:normal}th{background:#ecf0e8}.running{background:#e9f1fb}.completed{background:#e7f1e4}
+.judge_pending,.graded_with_gaps,.infrastructure_error{background:#f9e8cf}caption{text-align:left;padding:8px}
+.details{overflow:auto;margin-top:16px;padding-top:10px;border-top:1px solid var(--line)}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;padding:10px}
+#views{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}#views img{width:100%;display:block}
+@media(max-width:840px){main{grid-template-columns:1fr;padding:14px}header{padding:14px}#views{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header><h1>建筑 Benchmark</h1><a href="/">团队控制台</a></header>
+<main>
+<form id="config">
+    <fieldset><legend>题目</legend><button type="button" id="allTasks">全选</button> <button type="button" id="clearTasks">清空</button><div class="choices" id="tasks"></div><details><summary>题卡与验收</summary><pre id="cards"></pre></details></fieldset>
+    <fieldset><legend>协作范式</legend><button type="button" id="allPresets">全选</button> <button type="button" id="clearPresets">清空</button><div class="choices" id="presets"></div></fieldset>
+    <div class="row">
+        <label class="field">施工 Profile<select id="profile" required></select></label>
+        <label class="field">视觉 Judge<select id="judge"></select></label>
+    </div>
+    <div class="row">
+        <label class="field">Minecraft 端口<input id="port" type="number" min="1" max="65535" required></label>
+        <label class="field">重复次数<input id="repeats" type="number" value="1" min="1" max="20" required></label>
+        <label class="field">施工时限（秒）<input id="seconds" type="number" min="1" max="86400" value="1800" required></label>
+    </div>
+    <fieldset><legend>园区选址</legend>
+        <label class="line"><input id="nearSpawn" type="checkbox" checked> 自动选在世界出生点附近并检测沙面高度</label>
+        <div class="row">
+        <label class="field">首格 X<input id="x" type="number" value="128" required disabled></label>
+        <label class="field">原沙面 Y<input id="y" type="number" value="-61" required disabled></label>
+        <label class="field">首格 Z<input id="z" type="number" value="128" required disabled></label>
+    </div></fieldset>
+    <label class="line">参考定价口径 <select id="pricing"><option value="reported-cache">使用接口缓存数据</option><option value="all-input-uncached">输入按未命中价估算</option></select></label>
+    <label class="line"><input id="reset" type="checkbox" required> 确认使用专用试验区，允许清理植被、流体并铺砂岩地基</label>
+    <label class="line"><input id="structures" type="checkbox"> 此区域是未建造的专用沙漠世界，允许清理自然结构并补平沙地</label>
+    <label class="line"><input id="decoratePark" type="checkbox" checked> 按范式布置沙漠公园、道路和工地标牌</label>
+    <p id="selectionCount" aria-live="polite"></p>
+    <button class="primary" id="start">开始评测</button> <button type="button" id="stop">暂停批次</button>
+    <p id="message" role="status" aria-live="polite"></p>
+</form>
+<section>
+    <h2>批次结果</h2>
+    <div class="row"><label class="field">历史批次<select id="history"></select></label>
+    <button id="load">查看</button><button id="follow">当前批次</button><button id="resume">继续队列</button></div>
+    <div id="status" class="muted"></div><div id="plots"></div><div id="runs"></div><div id="exports"></div><div id="detail" class="details"></div>
+</section>
+</main>
+<script>
+const el=(name)=>document.getElementById(name);
+const api=(path)=>'/api/benchmark/'+path;
+const digits=(value,places=2)=>Number.isFinite(value)?value.toFixed(places):'NA';
+const states={queued:'排队',preparing:'布场',running:'施工',capturing:'验收',judging:'评分',completed:'已评分',paused_trial:'暂停待续跑',
+    judge_pending:'待补评',graded_with_gaps:'已出区间',completed_with_gaps:'已结束 · 部分评分有缺项',
+    cancelled:'已停止',infrastructure_error:'环境失败',awaiting_judge:'等待评分',paused:'已暂停'};
+const constructionStates={completed:'施工完成',construction_failed:'施工失败',blocked:'施工阻塞',acceptance_blocked:'施工完成，团队验收阻塞',
+    budget_exhausted:'施工超时',paused:'施工暂停',failed:'施工失败'};
+let catalog, current, selectedBatch, focusId, portEdited=false, batchRunning=false;
+let loading=false;
+
+async function call(path,body) {
+    const response=await fetch(api(path),body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const data=await response.json();
+    if(!response.ok)throw new Error(data.error??response.statusText);
+    return data;
+}
+function msg(text){el('message').textContent=text??'';}
+function node(tag,text) {
+    const element=document.createElement(tag);
+    if(text!=null)element.textContent=text;
+    return element;
+}
+function checkbox(id,text,checked) {
+    const label=node('label'),input=node('input');
+    input.type='checkbox';input.value=id;input.checked=checked;
+    label.append(input,' '+text);
+    return label;
+}
+function option(value,label) {
+    const item=node('option',label);
+    item.value=value;
+    return item;
+}
+const selected=(id)=>[...el(id).querySelectorAll('input:checked')].map(({value})=>value);
+const num=(id)=>Number(el(id).value);
+function updateSelection() {
+    const tasks=selected('tasks').length, presets=selected('presets').length;
+    el('selectionCount').textContent=tasks+' 道题 × '+presets+' 种范式 × '+num('repeats')+' 轮，共 '+tasks*presets*num('repeats')+' 次';
+    el('start').disabled=batchRunning||!(tasks && presets);
+}
+for (const [group,suffix] of [['tasks','Tasks'],['presets','Presets']]) {
+    el(group).addEventListener('change',updateSelection);
+    for (const [action,checked] of [['all',true],['clear',false]]) el(action+suffix).onclick=()=>{
+        for (const input of el(group).querySelectorAll('input')) input.checked=checked;
+        updateSelection();
+    };
+}
+el('repeats').addEventListener('input',updateSelection);
+function table(headers,rows) {
+    const result=node('table'),top=node('thead'),head=node('tr'),body=node('tbody');
+    headers.forEach((header)=>head.append(node('th',header)));
+    top.append(head);
+    for(const {values,status} of rows) {
+        const row=node('tr');
+        if(status)row.className=status;
+        for(const value of values) {
+            const cell=node('td');
+            cell.append(value instanceof HTMLElement?value:node('span',value??'—'));
+            row.append(cell);
+        }
+        body.append(row);
+    }
+    result.append(top,body);
+    return result;
+}
+function draw(batch) {
+    current=batch;
+    if(!batch){el('status').textContent='暂无批次';return;}
+    const venue=batch.venues?.[batch.parkNow];
+    const parkStatus=venue ? ' · 正在布场 '+batch.parkNow+' '+venue.completed+'/'+venue.total
+        :['parks-v1','parks-v2','parks-v3','parks-v4','parks-v5','parks-v6','parks-v7'].includes(batch.config?.layout)&&batch.config.decoratePark
+          ? ' · 已备公园 '+Object.values(batch.venues??{}).filter(v=>v.ready).length
+        :batch.config?.decoratePark && !batch.parkReady
+        ? ' · 公园布景 '+(batch.parkSteps??0)+'/'+(batch.parkStepTotal??'…') : '';
+    const spawnStatus=batch.worldSpawn?' · 出生点 '+batch.worldSpawn.join(', '):'';
+    el('status').textContent=(states[batch.status]??batch.status)+' · '+batch.jobs.length+' 次 · LAN '+batch.config?.port
+        +' · 矩阵起点 '+batch.matrixOrigin?.join(', ')+spawnStatus+parkStatus
+        +' · Judge '+(batch.config?.judgeProfile??'待补评')+(batch.error?' · '+batch.error:'');
+    const taskIds=batch.catalog?.tasks ?? ['T01','T02','T03','T04','T05','T06','T07'];
+    const range=(job)=>job.status==='graded_with_gaps'&&job.metrics?.scoreRange
+        ? digits(job.metrics.scoreRange.min)+'–'+digits(job.metrics.scoreRange.max) : null;
+    const presets=batch.catalog?.presets ?? catalog.presets.filter((preset)=>preset!=='parallel');
+    el('plots').replaceChildren(table(['范式',...taskIds],presets.map((preset)=>({
+        values:[preset,...taskIds.map((id)=>{
+            const items=batch.jobs.filter((j)=>j.taskId===id&&j.preset===preset);
+            const scores=items.map((j)=>j.metrics?.score).filter(Number.isFinite);
+            const results=[scores.length?digits(scores.reduce((a,b)=>a+b,0)/scores.length)+' / n='+scores.length:null,
+                ...items.map(range)].filter(Boolean);
+            return results.length ? results.join(' / ') : items.length ? states[items.at(-1).status]??items.at(-1).status : '未选';
+        })],
+    }))));
+    el('runs').replaceChildren(table(['试验','施工 / 团队验收','评测状态','P','A','S','秒','施工 Token','Judge Token','成本 ¥','MVPTP','进展'],batch.jobs.map((j)=>{
+        const button=node('button',j.taskId+' · '+j.preset+' #'+j.repeat);
+        button.onclick=()=>view(batch.id,j.id).catch((error)=>msg(error.message));
+        const m=j.metrics??{};
+        return {status:j.status,values:[button,constructionStates[j.constructionStatus]??j.constructionStatus??'—',states[j.status]??j.status,digits(m.completionScore),
+            m.aestheticsApplicable===false?'—':digits(m.aestheticsScore),range(j)??digits(m.score),digits(m.seconds),
+            m.tokens??'NA',j.judgeCost?.tokens??'—',digits(m.cost,6),digits(m.mvptp),[j.error,j.diagnostics?.summary,j.constructionReason].filter(Boolean).join(' · ')
+                ||(j.progress?.changedBlocks==null?'':j.progress.changedBlocks+' 格') ]};
+    })));
+    const names=['runs.json','runs.csv','completion-matrix.csv','aesthetics-matrix.csv','score-matrix.csv','time-matrix.csv',
+        'token-matrix.csv','cost-matrix.csv','mvptp-matrix.csv','freedom-summary.csv'];
+    if(batch.catalog) names.push('park.json');
+    el('exports').replaceChildren(...names.map((name)=>{
+        const a=node('a',name+' ');a.href=api('export/'+batch.id+'/'+name);return a;
+    }));
+}
+async function view(batchId,jobId) {
+    focusId=jobId;
+    const job=current.jobs.find((item)=>item.id===jobId);
+    const box=el('detail');
+    const path='evidence/'+batchId+'/'+jobId+'/';
+    const images=node('div'); images.id='views';
+    const pre=node('pre',JSON.stringify({ origin:job.origin, status:job.status, constructionStatus:job.constructionStatus,
+        error:job.error, diagnostics:job.diagnostics, progress:job.progress },null,2));
+    const links=node('p');
+    for(const file of ['task.json','clearance.json','evidence.json','walking.json','architecture.json','judge.json','runtime.json','result.json']) {
+        const a=node('a',file+' ');a.href=api(path+file);a.target='_blank';a.rel='noopener';links.append(a);
+    }
+    const retry=node('button','用所选 Profile 重评');
+    retry.disabled=!job.metrics;
+    retry.onclick=async()=>{try{
+        retry.disabled=true; await call('rejudge',{id:batchId,jobId,judgeProfile:el('judge').value||undefined}); await refresh();
+        if(focusId===jobId)await view(batchId,jobId);
+    }catch(error){msg(error.message);}finally{retry.disabled=false;}};
+    box.replaceChildren(node('h2',job.taskId+' · '+job.preset),links,retry,images,pre);
+    if(job.judgment) {
+        const details=await call('calculation/'+batchId+'/'+jobId);
+        pre.textContent=JSON.stringify(details,null,2);
+    }
+    if(job.metrics) for(let i=1;i<=4;i++){
+        const img=node('img');img.alt='成品视角 '+i;img.loading='lazy';img.src=api(path+'view_0'+i+'.png');img.onerror=()=>img.remove();images.append(img);
+    }
+}
+async function refresh() {
+    if(loading)return;
+    loading=true;
+    try {
+        const data=await call('status');
+        batchRunning=data.running;
+        updateSelection();
+        el('stop').disabled=!data.running;
+        const displayId=selectedBatch??(!data.batch?el('history').value:null);
+        const batch=displayId&&displayId!==data.batch?.id?await call('batch/'+displayId):data.batch;
+        draw(batch);
+    } finally {loading=false;}
+}
+async function history() {
+    const items=await call('batches');
+    items.sort((left,right)=>right.createdAt.localeCompare(left.createdAt));
+    el('history').replaceChildren(...items.map(({id,status,createdAt})=>option(id,createdAt+' · '+(states[status]??status))));
+}
+async function action(fn){try{msg('');await fn();await refresh();}catch(error){msg(error.message);}}
+
+el('nearSpawn').onchange=()=>{
+    el('x').disabled=el('y').disabled=el('z').disabled=el('nearSpawn').checked;
+};
+
+el('config').onsubmit=(event)=>{
+    event.preventDefault();
+    action(async()=>{
+        selectedBatch=null;
+        await call('start',{tasks:selected('tasks'),presets:selected('presets'),profile:el('profile').value,
+            judgeProfile:el('judge').value||undefined,port:num('port'),origin:['x','y','z'].map(num),nearSpawn:el('nearSpawn').checked,repeats:num('repeats'),
+            budget:{seconds:num('seconds')},pricingMode:el('pricing').value,
+            confirmReset:el('reset').checked,allowGeneratedStructures:el('structures').checked,decoratePark:el('decoratePark').checked});
+        await history();
+    });
+};
+el('stop').onclick=()=>action(()=>call('stop',{}));
+el('port').addEventListener('input',()=>{portEdited=true;});
+el('resume').onclick=()=>action(async()=>{if(current){await call('resume',{id:current.id,...(portEdited?{port:num('port')}:{})});selectedBatch=null;}});
+el('follow').onclick=()=>action(()=>{selectedBatch=null;el('detail').replaceChildren();});
+el('load').onclick=()=>action(()=>{selectedBatch=el('history').value;el('detail').replaceChildren();});
+(async()=>{
+    catalog=await call('catalog');
+    el('tasks').append(...catalog.tasks.map((task,i)=>checkbox(task.id,task.id+' '+task.title,i===0)));
+    el('presets').append(...catalog.presets.map((preset,i)=>checkbox(preset,preset,i===0)));
+    updateSelection();
+    el('cards').textContent=catalog.tasks.map((t)=>[t.id+' '+t.title,t.brief,...t.criteria.map((c)=>c.id+' '+c.text)].join('\n')).join('\n\n');
+    const profiles=catalog.profiles.filter(({api})=>['deepseek_responses','course_responses'].includes(api)).map(({path})=>path);
+    el('profile').append(...profiles.map((name)=>option(name,name)));
+    const defaultProfile=profiles.find((path)=>path.endsWith('deepseek-flash.json'));
+    if(defaultProfile)el('profile').value=defaultProfile;
+    el('judge').append(option('','稍后补评'),...catalog.profiles.filter(({api})=>['course_responses','openai_chat','openai'].includes(api)).map(({path,model})=>option(path,path+' · '+model)));
+    if([...el('judge').options].some(item=>item.value==='profiles/qwen3-vl-plus-judge.json'))
+        el('judge').value='profiles/qwen3-vl-plus-judge.json';
+    el('port').value=catalog.port??25565;
+    await history();
+    await refresh();
+    setInterval(()=>refresh().catch((error)=>msg(error.message)),2000);
+})().catch((error)=>msg(error.message));
+</script>
+</body>
+</html>

@@ -20,12 +20,13 @@ export const TOOL_CATALOG = Object.freeze([
     { name: 'get_tool_help', description: 'Read exact arguments and usage for a named tool. Read-only; grants no additional permissions.' },
     { name: 'prepare_parallel_build', description: 'OPTIONAL coordinator tool for a site where X/Z strips make sense: split blueprint metadata into vertical zones and dispatch builders. Never automatic or mandatory. Usually prefer delegate_task with whole modules or chosen scope, preserving module identities. Requires no unfinished tasks/leases and clear independent supports. Final global verification stays with lead.' },
     { name: 'delegate_site', description: 'Parallel entry only. Reserve one independent site per Builder using absolute world coordinates: recipient, origin (the first building layer), region.min and region.max. X/Z footprints cannot intersect. Each Builder receives the full user goal and designs and builds their own complete structure. Call once per Builder, then wait_for_team.' },
+    { name: 'parallel_drafts', description: 'Benchmark Parallel lead only. Use operation read to list the three independent drafts. Read by draftId with offset/limit for design shapes. After all three are submitted, select one draftId and give a comparison reason. Only its original author will receive a building lease.' },
     { name: 'delegate_task', description: 'Assign a whole module or selected cells. Permitted task holders can delegate ONLY their current workScope to connected members; this atomically transfers writes, shrinks their local workScope, and creates a child task. Parent completion still verifies the original full scope. Optional scope={region:{min,max}} or {positions:[[x,y,z],...]}; omit for whole modules. coordinateSpace defaults to world; blueprint uses design.origin. Use disjoint scopes and a stable key for retries. Supply recipient, partIds, description, success; dependsOn uses returned task IDs, never ancestors or tasks waiting for you.' },
     { name: 'propose_task_share', description: 'Propose sharing part of your CURRENT workScope with a connected capable teammate. Supply stable key, recipient, partIds, explicit scope (region or positions), coordinateSpace, description and success. Does NOT transfer writes yet. Teammate must respond_task_share, then YOU commit_task_share between actions. Keep original goal; shared work remains part of your final responsibility.' },
     { name: 'respond_task_share', description: 'Accept or decline a proposal addressed to you using proposalId and accept. Inspect list_tasks proposals first. Acceptance does not start construction: finish this conversation with end_turn and wait for a runtime assignment. Do not accept work you cannot take.' },
     { name: 'commit_task_share', description: 'Original builder commits an accepted proposal between physical actions. Atomically releases the chosen cells from your local work and queues a scoped task for the available helper. Original goal is unchanged; complete_task waits for helpers and verifies your full original scope. Retry the same proposalId after a lost response. Use list_tasks and wait_for_team to follow results.' },
     { name: 'list_tasks', description: 'Read the current shared task queue, results and dependencies. Use wait_for_team while tasks execute; avoid polling in a model loop.' },
-    { name: 'reassign_task', description: 'Reassign your existing blocked or queued task to a connected capable member. Running tasks cannot be reassigned until stopped. Never reassign to an ancestor waiting on it or to an unfinished descendant.' },
+    { name: 'reassign_task', description: 'Reassign your existing blocked or queued task to a connected capable member. For shared construction with no fixed workflow order, supply dependsOn with the corrected prerequisite task IDs (an empty list removes explicit prerequisites). Only change the order when verified site support permits it. Running tasks cannot be reassigned until stopped.' },
     { name: 'send_message', args: '{text:"消息内容",recipient?:"玩家名或其他agent名"}',
         description: 'Send a private message to the requesting user (default), another player in this conversation, or a teammate agent (delivery is direct when online, queued to its mailbox otherwise). Reply, ask a clarification question, report progress or coordinate work. Does not finish the task. No blueprint or creative mode required.' },
     { name: 'broadcast', args: '{text:"消息内容"}',
@@ -170,7 +171,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         return job.assignment;
     }
 
-    function inspect() {
+    function inspect({project=false}={}) {
         snapshot();
         if (!job.assignment) {
             if (!job.demolition) throw ruleError('NO_ACCEPTANCE_TARGET', '没有验收目标：建造请先设计蓝图，纯拆除请先 set_demolition_target 注册完整目标',
@@ -178,14 +179,15 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             job.lastInspection = inspectDemolition(job.demolition, world);
             return job.lastInspection;
         }
-        const expected = job.teamTask ? taskChecklistParts(job).flatMap(part => part.cells) : prepareAssignment(assignment()).expected;
+        const expected = job.teamTask && !project ? taskChecklistParts(job).flatMap(part => part.cells) : prepareAssignment(assignment()).expected;
         const planned = new Set(expected.map(cell => cell.pos.join(',')));
         const extraAir = Object.keys(job.teamTask ? {} : job.removed ?? {}).filter(pos => !planned.has(pos))
             .map(pos => ({ pos: pos.split(',').map(Number), block: 'air' }));
         const result = inspectCells([...expected, ...extraAir], world);
         const checklist = refreshChecklist(job, world);
         job.lastInspection = { ...result, status: result.differences.length ? 'blocked' : 'completed',
-            assignmentVersion: job.assignmentVersion, verifiedParts: checklist.verifiedParts, totalParts: checklist.totalParts };
+            assignmentVersion: job.assignmentVersion, verifiedParts: checklist.verifiedParts, totalParts: checklist.totalParts,
+            ...(project?{project:true}:{}) };
         return job.lastInspection;
     }
 
@@ -297,6 +299,8 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         async useSkill(name, args, signal) {
             if (job.teamCoordination) throw new Error('队友协调回合不能设计或修改建筑');
             const assignedSite = job.teamTask?.site;
+            const partial = job.teamTask?.kind === 'swarm_construction';
+            const validationOptions = partial ? {partial:true} : undefined;
             if (team?.runtime && job.teamTask && !assignedSite) throw new Error('子任务共享已有蓝图，请向团队入口提出设计修改');
             if (assignedSite && job.assignment) throw new Error('本工地已有发布的蓝图');
             if (name !== 'design_blueprint') throw new Error('未知 skill：' + name);
@@ -314,9 +318,13 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             if (job.originLocked && origin.some((n, i) => n !== job.origin[i])) throw new Error('用户指定的施工原点不能移动');
             const preserve = completedCells();
             const proposed = await design({ request: args.brief == null ? job.request : requiredText(args.brief, '设计要求'),
+                validate: world.benchmarkDesignFrame && world.validateBlueprint ? blueprint => world.validateBlueprint(blueprint,origin,assignedSite?.region,validationOptions) : undefined,
+                previousRepair: job.benchmarkDesignRepair?.origin?.join(',')===origin.join(',') ? job.benchmarkDesignRepair : undefined,
                 origin, signal, runId: job.id, context: {
+                    ...(world.benchmarkDesignFrame ? { benchmarkFrame: { ...world.benchmarkDesignFrame(origin, assignedSite?.region), ...(partial?{partial:true}:{}) } } : {}),
                     ...(assignedSite ? { assignedSite: { ...assignedSite,
-                        constraint: 'Design the complete goal. Use this origin exactly. Every planned block and clearance cell must stay inside region (absolute world coordinates).' } } : {}),
+                        constraint: (partial?'Design only your own contribution to the shared goal.':'Design the complete goal.') +
+                            ' Use this origin exactly. Every planned block and clearance cell must stay inside region (absolute world coordinates).' } } : {}),
                     originalGoal: job.request, requirements: job.plan.requirements, userClarifications: job.clarifications ?? [], supportedMaterials: supportedMaterials(),
                     constructionChecklist: refreshChecklist(job, world),
                     observation: job.observation ?? null, blockObservations: job.blockObservations ?? [],
@@ -327,7 +335,10 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                         differences: event.output?.differences?.slice(0, 8)
                     })), completedCount: preserve.size,
                     completedCells: [...preserve].slice(0, 64).map(([pos, block]) => ({ pos: pos.split(',').map(Number), block }))
-                } });
+                } }).catch(error=>{
+                    if(error.blueprintRepair) job.benchmarkDesignRepair={...error.blueprintRepair,origin};
+                    throw error;
+                });
             signal?.throwIfAborted();
             const coverage = job.plan.requirements.map(requirement => {
                 const entry = proposed.coverage.find(item => item?.requirementId === requirement.id);
@@ -372,17 +383,25 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 });
             }
             const nextDesign = { summary: proposed.summary, shapes: proposed.shapes, coverage, origin };
+            await world.validateBlueprint?.(candidate.blueprint,origin,assignedSite?.region,validationOptions);
             const published = team?.runtime ? await team.publish(job, candidate, nextDesign) : null;
+            if (published?.draftSubmitted) {
+                delete job.benchmarkDesignRepair;
+                await checkpoint('proposal', { draftId:published.draftId, assignment:candidate, design:nextDesign });
+                return {status:'draft_submitted',draftId:published.draftId,summary:proposed.summary};
+            }
             job.assignment = candidate;
             job.assignmentVersion = published?.assignmentVersion ?? job.assignmentVersion + 1;
             job.design = nextDesign;
+            delete job.benchmarkDesignRepair;
             delete job.parallelRequest;
             job.lastInspection = null;
             refreshChecklist(job, world);
             await checkpoint('assignment', candidate);
             return { status: 'designed', assignmentVersion: job.assignmentVersion, bounds: candidate.blueprint.bounds,
                 blocks: candidate.blueprint.blocks.length, summary: proposed.summary, coverage,
-                ...(team?.runtime ? { next: '蓝图已发布；由 lead 根据现场和成员情况选择整模块或模块内范围派单。系统不会自动分区或派单。' } : {}) };
+                ...(team?.runtime ? { next:partial?'自己的局部已发布。只施工并核验当前委托内的部件。':
+                    '蓝图已发布；由 lead 根据现场和成员情况选择整模块或模块内范围派单。系统不会自动分区或派单。' } : {}) };
         },
         async call(name, args = {}, signal) {
             signal?.throwIfAborted();
@@ -390,9 +409,16 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             args = absoluteArgs(args);
             teamGate(name);
             if (BLACKBOARD_TOOLS.has(name)) return executeBlackboardTool({name,args:{...args,signal},job,world,team,design:blackboardDesign,checkpoint});
+            if (name === 'parallel_drafts') {
+                if (!team?.runtime || team.spec().benchmarkWork!=='parallel' || job.teamTask || job.teamCoordination)
+                    throw new Error('只有 Benchmark Parallel 的 Lead 可以审阅和选案');
+                return team.parallelDrafts(job,args);
+            }
             if (name === 'get_tool_help') {
                 if (args.name === 'design_blueprint') return { status: 'observed', name: args.name,
-                    description: job.teamTask?.site
+                    description: job.teamTask?.kind==='swarm_construction' ? 'Design only your contribution to the one shared work; use the original site coordinates and leave other occupied cells unchanged.' :
+                        job.teamTask?.kind==='blueprint_draft' ? 'Generate one complete candidate at the assigned origin. A successful submission closes this design turn. No construction is authorized until selection.' :
+                        job.teamTask?.site
                         ? 'Plan first. Design the complete structure at the assigned origin and keep all blocks and clearance within team.assignment.site.region. After publication, inspect_part, construct and verify.'
                         : 'Plan first; reuse sufficient observations or block inspections, and choose additional reads only for missing or uncertain facts. No mandatory scan before each design. Origin may move at most 16 blocks from the task origin unless locked by the user. Design alone; publication checks all target and explicit air cells for conflicts. Builders cannot redesign. After success delegate independent tasks before waiting.',
                     parameters: ACTION_SCHEMAS.skill.properties.args };
@@ -498,9 +524,12 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 rememberObservation(job, observation);
                 return observation;
             }
-            if (name === 'inspect_build') return inspect();
+            if (name === 'inspect_build') return inspect({project:Boolean(world.benchmarkFinishRequirements &&
+                team?.spec() && roleOf(team.spec(),team.self).finishGate)});
             if (name === 'get_build_checklist') return { status: 'observed', checklist: refreshChecklist(job, world) };
             if (name === 'inspect_part') {
+                if(args.assignmentVersion!=null&&args.assignmentVersion!==job.assignmentVersion)
+                    throw new Error('蓝图版本已变化，请使用当前施工清单版本');
                 const result = inspectPart(job, world, args.partId, args);
                 refreshChecklist(job, world);
                 return { ...result, differenceReasons: result.reasons };
@@ -561,6 +590,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 if (team?.runtime) await team.assertWrite(job, args.partId, primitive.cells.map(cell => cell.pos));
                 for (const cell of primitive.cells) {
                     nearSite(cell.pos);
+                    world.assertBenchmarkWrite?.(cell.pos,job.teamTask?.site?.region);
                     if (job.demolition && !Object.hasOwn(job.demolition.targets, cell.pos.join(','))) throw ruleError('OUTSIDE_DEMOLITION_TARGET',
                         '删除坐标不在已登记拆除目标内：' + cell.pos.join(','),
                         'Digging requires prior registration: observe_environment over the full intended region, then set_demolition_target(region), then dig. Re-registering only appends; shrinking an unfinished target is not allowed.');
@@ -609,6 +639,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 const partKeys = selectedPart && new Set(selectedPart.cells.map(cell => cell.pos.join(',')));
                 for (const cell of primitive.cells) {
                     nearSite(cell.pos);
+                    world.assertBenchmarkWrite?.(cell.pos,job.teamTask?.site?.region);
                     if (partKeys && !partKeys.has(cell.pos.join(','))) throw new Error('动作超出所选部件 ' + args.partId + '，请按 inspect_part 的最终格子拆分');
                     if (planned.get(cell.pos.join(',')) !== cell.block) {
                         const error = new Error('动作必须符合当前蓝图：' + cell.pos.join(',') + '，蓝图材料=' +
@@ -650,7 +681,9 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                     job.lastInspection = null;
                     markObservationsStale(job, 'placement_attempt');
                 }
-                job.lastPlacement = compactResult(result);
+                const failure = result.differences.find(cell => cell.reason === 'unreachable');
+                job.lastPlacement = compactResult({ ...result, assignmentVersion: job.assignmentVersion,
+                    ...(failure ? { unreachable: failure.pos } : {}) });
                 refreshChecklist(job, world);
                 result.completedParts = job.checklist.parts.filter(part => part.status === 'verified' && beforeParts.get(part.id) !== 'verified')
                     .map(({ id, title, total }) => ({ id, title, total }));
@@ -658,10 +691,15 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 // 失败反馈附材料提示：agent 先自分析（换等价方块/调整站位），
                 // 自行重试仍不行才上报队友或用户。
                 if (result.status === 'blocked') {
+                    if (selectedPart && result.differences.some(cell => ['missing_reference', 'unreachable'].includes(cell.reason))) {
+                        const inspection = inspectPart(job, world, selectedPart.id, { limit: 1 });
+                        const {suggestions,supportingParts,outsideSupport,recovery,movementRecovery} = inspection;
+                        Object.assign(result,{suggestions,supportingParts,outsideSupport,recovery,movementRecovery});
+                    }
                     const hints = [...new Set(result.differences?.map(cell => cell.block) ?? [])]
                         .flatMap(block => placementNotes(block)).filter(Boolean);
                     if (hints.length) result.hints = [...new Set(hints)];
-                    result.selfHelp = '先根据 hints 自行分析并修正（换等价方块、调整顺序或站位）后重试；自行处理 2 次仍失败再上报队友/用户';
+                    result.selfHelp = '按当前蓝图和 hints 调整顺序或站位。重复失败时，向分派者报告精确坐标、原因及缺少的支撑部件。';
                 }
                 return result;
             }

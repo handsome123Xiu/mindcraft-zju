@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mock } from 'node:test';
 import { createTeamRuntime } from '../src/building/team-runtime.js';
 import { createTeamClient } from '../src/building/team-client.js';
 import { createBuildingLoop } from '../src/building/loop-agent.js';
@@ -194,5 +195,36 @@ for (const preset of ['centralized','peers']) for (const mode of ['polling', 'qu
         }
         assert.deepEqual(errors, []);
     } finally { client.close(); runtime.close(); }
+}
+// A worker without children receives no completion events from its siblings.
+// Unchanged work after the timed recheck must release the existing lease.
+for (const mode of ['blocks-on-recheck', 'manual-pause']) {
+    const spec = TEAM_PRESETS.centralized(['lead', 'a', 'b']);
+    const assignment = { version: 1, dimension: 'overworld', blueprint: compileBlueprint({ shapes: [
+        { kind: 'point', part: 'upper', at: [0, 1, 0], block: 'white_wool' }
+    ] }, [0, 0, 0]) };
+    const run = { id: 'worker-wait', origin: [0, 0, 0], dimension: 'overworld', request: 'sculpture',
+        owner: 'tester', assignment, blueprintVersion: 1, design: { origin: [0, 0, 0] } };
+    const task = { id: 'upper', partIds: ['part-1'], to: 'a', from: 'lead', status: 'running',
+        description: 'Build upper part', success: 'verified' };
+    const results = [];
+    let attempts = 0;
+    const controller = createBuildingLoop({ agentName: 'a',
+        team: { runtime: true, self: 'a', spec: () => spec,
+            async refresh(job) { job.teamContext = { tasks: [task], peers: [] }; },
+            async settle(job, { status }) { results.push(status); } },
+        world: { snapshot: () => ({ dimension: 'overworld', position: [0, 0, 4], gameMode: 'creative' }), read: () => 'air' },
+        model: { async sendRequest() { attempts++; return JSON.stringify({ action: 'wait_for_team', reason: 'missing support' }); } },
+        async save() {} });
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+        assert.equal((await controller.acceptTask({ task, run })).status, 'waiting_team');
+        if (mode === 'manual-pause') assert(await controller.stop('paused'));
+        mock.timers.tick(45000);
+        await new Promise(setImmediate);
+        assert.equal(attempts, mode === 'manual-pause' ? 1 : 2);
+        assert.equal(controller.status(), mode === 'manual-pause' ? 'paused' : 'blocked');
+        assert.deepEqual(results, mode === 'manual-pause' ? ['waiting_team'] : ['waiting_team', 'blocked']);
+    } finally { mock.timers.reset(); }
 }
 console.log('Coordinator waiting checks passed (centralized and peers): polling and budgets preserve worker leases, event-race wakeup, manual pause and blocked dependency handling.');

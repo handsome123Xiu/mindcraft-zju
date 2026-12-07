@@ -55,7 +55,9 @@
     "check:setup": "node scripts/check-setup.mjs",
     "check:publish": "node scripts/check-publish.mjs",
     "test:console-ui": "node scripts/test-console-ui.mjs",
-    "test:blackboard": "node scripts/test-blackboard.mjs"
+    "test:blackboard": "node scripts/test-blackboard.mjs",
+    "test:benchmark": "node scripts/test-benchmark-v2.mjs",
+    "benchmark": "node scripts/benchmark.mjs"
   },
   "devDependencies": {
     "patch-package": "^8.0.0"

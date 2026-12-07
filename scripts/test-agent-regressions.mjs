@@ -59,7 +59,8 @@ assert.equal(world.read([0,0,0]), 'air');
 assert(inspectPart(job, world, 'part-1').suggestions.actions.some(a => a.name.startsWith('place_')));
 
 // Startup wrapper -> real loop -> real Responses transport (mock HTTP), including
-// an invalid native response and budget exhaustion followed by one design retry.
+// the T04 sequence of unavailable functions and malformed arguments, then a
+// separate blueprint response that exhausts its output budget and gets retried.
 const directory = await mkdtemp(join(tmpdir(), 'mindcraft-regressions-'));
 const previousCwd = process.cwd(), previousFetch = globalThis.fetch;
 try {
@@ -73,7 +74,7 @@ try {
     assert.equal(model.decisionProtocol, 'native_functions'); assert.equal(created, 0);
     const plan = done => ({ steps: [{ id: 'build', title: 'Build', success: 'both cells verified',
         status: done ? 'done' : 'running', evidence: done ? 'observed both stone cells' : '' }] });
-    const calls = [ ['batch', {}], ['update_plan', plan(false)],
+    const calls = [ ['batch', {}], ['delegate_task', {}], ['update_plan', '{'], ['update_plan', plan(false)],
         ['observe_environment', { region: { min: [0,-1,0], max: [1,1,0] } }], ['design_blueprint', {}],
         ['inspect_part', { partId: 'part-1' }],
         ['place_row', { start: [0,0,0], end: [1,0,0], block: 'stone', partId: 'part-1', assignmentVersion: 1 }],
@@ -85,10 +86,14 @@ try {
             assert(body.instructions.includes('Call the provided native functions directly'));
             assert(!body.instructions.includes('ACTIONS (fields'));
             assert.equal(body.reasoning.effort, 'none');
-            if (decisions === 1) assert(body.input[0].content.includes('call the provided native function directly'));
+            if (decisions < 4) assert(!body.instructions.includes('call delegate_task once per task in this response'));
+            if (decisions > 0 && decisions < 4) {
+                assert(body.input[0].content.includes('call the provided native function directly'));
+                assert(body.instructions.includes('Select one function from the current function catalog'));
+            }
             const [name, args] = calls[decisions++];
-            if (name !== 'batch') assert(body.tools.some(fn => fn.name === name), name + ' must be offered');
-            data = { status: 'completed', output: [{ type: 'function_call', name, arguments: JSON.stringify(args) }] };
+            assert.equal(body.tools.some(fn => fn.name === name), !['batch','delegate_task'].includes(name));
+            data = { status: 'completed', output: [{ type: 'function_call', name, arguments: typeof args === 'string' ? args : JSON.stringify(args) }] };
         } else {
             designs++;
             assert.equal(body.max_output_tokens, 8192);
@@ -101,7 +106,8 @@ try {
         }
         return { ok: true, status: 200, json: async () => data };
     };
-    const controller = createBuildingLoop({ model, world, save: async () => {} });
+    const controller = createBuildingLoop({ model, world:{...world,benchmarkFinishRequirements:[{id:'goal',text:'Build two stone cells'}]},
+        save: async () => {} });
     const result = await controller.start({ request: 'Build two stone cells', origin: [0,0,0], dimension: 'overworld', owner: 'tester' });
     assert.equal(result.status, 'completed', result.reason);
     assert.equal(result.verified, 2); assert.equal(designs, 2); assert.equal(created, 1);

@@ -7,9 +7,10 @@ import { validateTeamSpec } from '../src/building/team-state.js';
 import { BUILDING_MODEL_APIS } from '../src/building/model.js';
 import { createTeamTranscript } from './team-transcript.js';
 
-export function createTeamSupervisor({ root, log = () => {}, launch = spawn }) {
+export function createTeamSupervisor({ root, log = () => {}, launch = spawn, workdir = root, environment = {}, benchmark = false }) {
     const children = new Map();
-    let runtime, sweep, starting = false;
+    const ready = new Set();
+    let runtime, sweep, currentSpec, starting = false;
     function profilePath(value) {
         const path = resolve(root, value);
         const rel = relative(root, path);
@@ -18,11 +19,26 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn }) {
     }
     const supervisor = {
         running: () => starting || children.size > 0,
+        ready: () => children.size > 0 && ready.size === children.size,
+        submitBenchmark(input) {
+            if (!benchmark || !supervisor.ready()) throw new Error('评测团队尚未就绪');
+            const child = children.get(entryAgent(currentSpec))?.child;
+            if (!child?.connected) throw new Error('入口进程已断开');
+            child.send({ type: 'benchmark_task', input }, error => { if (error) log('[Benchmark] ' + error.message); });
+        },
+        resumeBenchmark() {
+            if (!benchmark || !supervisor.ready()) throw new Error('评测团队尚未就绪');
+            const child=children.get(entryAgent(currentSpec))?.child;
+            if (!child?.connected) throw new Error('入口进程已断开');
+            child.send({type:'benchmark_resume'},(error)=>{if(error) log('[Benchmark] '+error.message);});
+        },
+        benchmarkBlueprints: (runId) => benchmark ? runtime?.benchmarkBlueprints(runId) : null,
         snapshot: () => ({ running: supervisor.running(), processes: [...children].map(([name, { child }]) => ({ name, pid: child.pid })),
             ...(runtime?.snapshot() ?? { agents: [], runs: [], tasks: [], claims: {} }) }),
         async start({ spec, settings, port, profile, fresh = false }) {
             if (supervisor.running()) throw new Error('团队已在运行');
             starting = true;
+            currentSpec = spec; ready.clear();
             try {
                 const validation = validateTeamSpec(spec);
                 if (!validation.ok) throw new Error(validation.errors.join('；'));
@@ -38,7 +54,7 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn }) {
                     configs.push({ name, file });
                 }
                 runtime?.close();
-                runtime = createTeamRuntime({ spec, path: join(root, 'bots', 'team-runtime.sqlite'), pauseOnRestore: true, archiveLegacyRuns: fresh });
+                runtime = createTeamRuntime({ spec, path: join(workdir, 'bots', 'team-runtime.sqlite'), pauseOnRestore: true, archiveLegacyRuns: fresh });
                 // Reconcile legacy/crash-interrupted failures before topology checks.
                 for (const run of runtime.snapshot().runs.filter(run => run.status === 'active')) {
                     if (fresh) {
@@ -47,7 +63,7 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn }) {
                         continue;
                     }
                     try {
-                        const saved = JSON.parse(await readFile(join(root, 'bots', run.root, 'builds', run.id + '.state.json'), 'utf8'));
+                        const saved = JSON.parse(await readFile(join(workdir, 'bots', run.root, 'builds', run.id + '.state.json'), 'utf8'));
                         const failed = ['failed', 'blocked'].includes(saved.status) || ['failed', 'blocked'].includes(saved.result?.status) ||
                             (saved.result?.status === 'paused' && saved.result.stopRequested === false && !saved.teamPaused);
                         if (failed) {
@@ -71,18 +87,20 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn }) {
                 for (const { name, file } of configs) {
                     const args = [join(root, 'main.js'), '--name', name, '--profile', file];
                     if (name === entry && previous) {
-                        const state = join(root, 'bots', name, 'builds', previous.id + '.state.json');
+                        const state = join(workdir, 'bots', name, 'builds', previous.id + '.state.json');
                         try {
                             const saved = JSON.parse(await readFile(state, 'utf8'));
                             if (!['completed', 'cancelled'].includes(saved.status)) { args.push('--resume', state); log(`[${name}] 已恢复工程状态，发送“继续”恢复协调`); }
                         } catch (error) { if (error.code !== 'ENOENT') throw error; }
                     }
-                    const child = launch(process.execPath, args, { cwd: root, windowsHide: true,
-                        env: { ...process.env, MINECRAFT_PORT: String(mcPort), MINDCRAFT_TEAM_SPEC: JSON.stringify(spec) },
+                    const child = launch(process.execPath, args, { cwd: workdir, windowsHide: true,
+                        env: { ...process.env, ...environment, ...(benchmark ? { MINDCRAFT_BENCHMARK: '1' } : {}), MINECRAFT_PORT: String(mcPort), MINDCRAFT_TEAM_SPEC: JSON.stringify(spec) },
                         stdio: ['ignore', 'pipe', 'pipe', 'ipc'], shell: false });
                     const session = runtime.connect(name);
                     children.set(name, { child, session });
                     child.on('message', message => {
+                        if (benchmark && message?.type === 'benchmark_ready') { ready.add(name); return; }
+                        if (benchmark && message?.type === 'benchmark_error') { log('[Benchmark] ' + name + ': ' + message.error); return; }
                         if (message?.type !== 'team_request') return;
                         let response;
                         try { response = { result: runtime.request(name, session, message.method, message.args) }; }
@@ -96,7 +114,7 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn }) {
                     for (const stream of [child.stdout, child.stderr]) if (stream) createInterface({ input: stream }).on('line', line => log(`[${name}] ${line}`));
                     const cleanup = () => {
                         if (children.get(name)?.child !== child) return;
-                        children.delete(name); runtime.disconnect(name, session);
+                        children.delete(name); ready.delete(name); runtime.disconnect(name, session);
                         log(`[${name}] 进程退出；未完成任务已交回运行时`);
                     };
                     child.once('exit', cleanup);
@@ -118,8 +136,12 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn }) {
             clearInterval(sweep);
             await Promise.all([...children.values()].map(({ child }) => new Promise((resolveExit, reject) => {
                 if (child.exitCode != null) return resolveExit();
-                const timer = setTimeout(() => reject(new Error('成员进程未退出：' + child.pid)), 5000);
-                child.once('exit', () => { clearTimeout(timer); resolveExit(); });
+                let forced;
+                const timer = setTimeout(() => {
+                    child.kill('SIGKILL');
+                    forced = setTimeout(() => reject(new Error('成员进程未退出：' + child.pid)), 5000);
+                }, 5000);
+                child.once('exit', () => { clearTimeout(timer); clearTimeout(forced); resolveExit(); });
                 child.kill();
             })));
             return { stopped: true };

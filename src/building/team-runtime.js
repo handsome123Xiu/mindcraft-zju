@@ -6,12 +6,14 @@ import { openTeamStore } from './team-store.js';
 import { validateTeamSpec, capabilities, actionAllowed, edgeAllows, isReadOnlyFinisher } from './team-state.js';
 export { edgeAllows } from './team-state.js';
 import { checklistParts } from './checklist.js';
-import { bounds, coordinates } from './blueprint.js';
+import { bounds, coordinates, prepareAssignment } from './blueprint.js';
 import { partitionBuilding, independentBuilding, containsPosition, enclosingBounds } from './parallel-building.js';
 import { normalizeScope, scopedParts, taskScope, scopeSummary } from './task-scope.js';
 
 const initial = () => ({ runs: {}, tasks: {}, claims: {}, messages: [], proposals: {} });
 const terminal = task => ['completed', 'cancelled', 'superseded'].includes(task.status);
+const dependencies = task => [...task.dependsOn, ...(task.supportTasks ?? [])];
+const faces = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
 const text = (value, label, max = 1000) => {
     if (typeof value !== 'string' || !value.trim() || value.length > max) throw new Error(label + ' 无效');
     return value.trim();
@@ -52,7 +54,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         if (id === target) return true;
         if (seen.has(id) || !state.tasks[id] || terminal(state.tasks[id])) return false;
         seen.add(id);
-        return [...state.tasks[id].dependsOn, ...Object.values(state.tasks).filter(t => t.parentId === id && !terminal(t)).map(t => t.id)]
+        return [...dependencies(state.tasks[id]), ...Object.values(state.tasks).filter(t => t.parentId === id && !terminal(t)).map(t => t.id)]
             .some(next => waitsFor(state, next, target, seen));
     };
     const resetClaimWait = task => {
@@ -82,6 +84,29 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         const other = b.find(p => p.id === part.id);
         return other && part.cells.some(cell => other.keys?.has(cell.pos.join(',')) ?? other.cells.some(c => c.pos.join(',') === cell.pos.join(',')));
     });
+    function queuedSupportTasks(state, run, task, positions) {
+        if (!Array.isArray(positions) || !positions.length || positions.length > 16 ||
+            task.site || task.kind === 'acceptance' || !capabilities(run.spec, task.to).canBuild) return [];
+
+        const cells = taskParts(run, task).flatMap(part => part.cells);
+        const workKeys = new Set(cells.map(({pos}) => pos.join(',')));
+        const solids = new Set(cells.filter(cell => cell.block !== 'air').map(({pos}) => pos.join(',')));
+        const samples = new Set(positions.filter(pos => Array.isArray(pos) && pos.length === 3 &&
+            pos.every(Number.isSafeInteger) && !workKeys.has(pos.join(',')) &&
+            faces.some(face => solids.has(pos.map((n, axis) => n + face[axis]).join(','))))
+            .map(pos => pos.join(',')));
+        if (!samples.size) return [];
+
+        // Yield only to work already assigned to this builder. Never discard
+        // explicit dependencies, change task scope, or skip an authored phase.
+        return Object.values(state.tasks).filter(other => other.runId === run.id &&
+            other.blueprintVersion === task.blueprintVersion && other.to === task.to &&
+            other.status === 'queued' && other.parentId === task.parentId && other.kind !== 'acceptance' &&
+            !waitsFor(state, other.id, task.id) &&
+            dependencies(other).every(id => state.tasks[id]?.status === 'completed') &&
+            taskParts(run, other).some(part => part.cells.some(cell => cell.block !== 'air' && samples.has(cell.pos.join(',')))))
+            .map(other => other.id);
+    }
     const claimParts = (state, claim) => {
         const run = state.runs[claim.runId];
         return (claim.taskId ? taskParts(run, state.tasks[claim.taskId]) : parts(run)).filter(part => part.id === claim.partId);
@@ -102,6 +127,37 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         scope: scopeSummary(scope), workScope: scopeSummary(workScope ?? scope) });
     const taskRun = (run, task) => task.site ? { ...run, origin: task.site.origin, assignment: task.assignment ?? null,
         design: task.design ?? null, blueprintVersion: task.blueprintVersion } : run;
+    const runTasks = (state, run) => Object.values(state.tasks).filter(task => task.runId === run.id);
+    const parallelDrafts = (state, run) => runTasks(state, run).filter(task => task.kind === 'blueprint_draft');
+    const draftHeader = task => ({ id: task.id, author: task.to, status: task.status, version: task.blueprintVersion,
+        ...(task.assignment ? { blocks: task.assignment.blueprint.blocks.length, bounds: task.assignment.blueprint.bounds,
+            summary: task.design?.summary, shapeCount: task.design?.shapes?.length ?? 0 } : {}) });
+    function queueBenchmarkSite(state, run, to, kind, draft = null) {
+        const site = run.spec.benchmarkSites[0];
+        const task = { id: randomUUID(), runId: run.id, from: run.root, to, kind, site,
+            scope: { region: site.region }, partIds: draft?.partIds ?? [], dependsOn: [],
+            blueprintVersion: draft?.blueprintVersion ?? 0, description: run.request,
+            success: kind === 'blueprint_draft' ? '提交一份覆盖整道题的蓝图' :
+                kind === 'swarm_construction' ? '仅施工并核验你自主设计的局部' : '按获选蓝图施工并核验全部目标',
+            status: 'queued', attempt: 0, createdAt: now(),
+            ...(draft ? { assignment: draft.assignment, design: draft.design, draftId: draft.id } : {}) };
+        state.tasks[task.id] = task;
+        return task;
+    }
+    function checkSwarmCells(state, run, task, assignment) {
+        const peers = runTasks(state, run).filter(other => other.id !== task.id && other.assignment);
+        const total = peers.reduce((n,other)=>n+other.assignment.blueprint.blocks.length, assignment.blueprint.blocks.length);
+        if (run.spec.blockLimit && total > run.spec.blockLimit)
+            throw new Error('所有局部合计 ' + total + ' 格，超过同一作品上限 ' + run.spec.blockLimit + ' 格，请缩小自己的局部');
+        const occupied = new Map(peers.flatMap(other => prepareAssignment(other.assignment).expected)
+            .map(({pos,block}) => [pos.join(','),block]));
+        const conflicts = prepareAssignment(assignment).expected.filter(({pos,block}) => {
+            const current = occupied.get(pos.join(','));
+            return current !== undefined && (current !== 'air' || block !== 'air');
+        });
+        if (conflicts.length) throw new Error('自己的局部有 ' + conflicts.length + ' 格与既有占用冲突。请重新观察并调整。示例坐标：' +
+            conflicts.slice(0,4).map(({pos})=>pos.join(',')).join(' / '));
+    }
     const publicProposal = ({ scope, sourceToken, signature, ...proposal }) => ({ ...proposal, scope: scopeSummary(scope) });
     function allocation(state, run) {
         if (!run.assignment || run.spec.blueprintMode === 'independent') return [];
@@ -129,7 +185,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         while (parent && !task.reportTo) { recipients.add(parent.to); parent = state.tasks[parent.parentId]; }
         recipients.delete(task.to);
         for (const to of recipients) notify(state, run, task.to, to, kind, {
-            taskId: task.id, status: task.status, partIds: task.partIds, summary: task.summary ?? task.reason ?? '', ...detail
+            taskId: task.id, status: task.status,
+            ...(run.spec.benchmarkWork==='swarm' ? {} : { partIds:task.partIds, summary:task.summary??task.reason??'', ...detail })
         });
     };
     function releaseTask(state, task) {
@@ -210,7 +267,19 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         for (const task of Object.values(state.tasks)) {
             if (task.status !== 'queued') continue;
             const run = state.runs[task.runId];
-            if (run.status !== 'active' || run.paused || !task.dependsOn.every(id => state.tasks[id]?.status === 'completed')) {
+            if (run.status !== 'active' || run.paused) {
+                delete task.claimWaitSince;
+                continue;
+            }
+            if (task.supportTasks?.some(id => !['queued', 'running', 'completed'].includes(state.tasks[id]?.status))) {
+                task.status = 'blocked';
+                task.summary = '等待的相邻支撑委托未完成，请检查支撑任务后重派原委托。';
+                delete task.supportTasks;
+                resetClaimWait(task);
+                report(state, task, 'task_result');
+                continue;
+            }
+            if (!dependencies(task).every(id => state.tasks[id]?.status === 'completed')) {
                 delete task.claimWaitSince;
                 continue;
             }
@@ -274,6 +343,18 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
             for (const [name, peer] of live) if (peer.status !== 'starting' && now() - peer.lastSeen > leaseMs) live.delete(name);
             return mutate(() => ({ status: 'ok' }));
         },
+        benchmarkBlueprints(runId) {
+            const run = current.runs[runId];
+            if (!run) return null;
+            return structuredClone({
+                shared: run.assignment ?? null,
+                sites: runTasks(current,run).filter(task => task.site && task.kind !== 'blueprint_draft')
+                    .map(({ to, site, assignment }) => ({ to, site, assignment: assignment ?? null })),
+                ...(run.spec.benchmarkWork==='parallel' ? { parallelDrafts: parallelDrafts(current,run).map(task=>({
+                    ...draftHeader(task), assignment:task.assignment??null, design:task.design??null
+                })), selection:run.parallelSelection??null } : {}),
+            });
+        },
         snapshot() {
             const state = current;
             return { agents: Object.entries(spec.agents).map(([name, config]) => ({ name, ...config,
@@ -295,7 +376,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 const run = args.runId && state.runs[args.runId];
                 const permission = { delegate_site: 'delegate_site', delegate: 'delegate_task', prepare_parallel: 'prepare_parallel_build', reassign: 'reassign_task',
                     propose_share: 'propose_task_share', respond_share: 'respond_task_share', commit_share: 'commit_task_share',
-                    publish: 'design_blueprint', claim: 'claim_part', release: 'release_part',
+                    publish: 'design_blueprint', claim: 'claim_part', release: 'release_part', parallel_drafts: 'parallel_drafts',
                     message: args.recipient ? 'send_message' : 'broadcast' }[method];
                 if (permission && !actionAllowed(run?.spec ?? spec, name, permission).allowed) throw new Error('权限不足：' + permission + '；请调整协作方案或由用户修改权限');
                 const independent = run?.spec.blueprintMode === 'independent';
@@ -328,9 +409,13 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 if (method === 'open_run') {
                     if (name !== entryAgent(spec)) throw new Error('请向团队入口提交整体任务');
                     const id = text(args.id, '工程 ID', 80);
-                    if (!state.runs[id]) state.runs[id] = { id, root: name, owner: text(args.owner, '用户', 16),
-                        request: text(args.request, '工程目标'), origin: coordinates(args.origin, '施工原点'),
-                        dimension: text(args.dimension, '维度', 100), spec, status: 'active', blueprintVersion: 0 };
+                    if (!state.runs[id]) {
+                        const opened = state.runs[id] = { id, root: name, owner: text(args.owner, '用户', 16),
+                            request: text(args.request, '工程目标'), origin: coordinates(args.origin, '施工原点'),
+                            dimension: text(args.dimension, '维度', 100), spec, status: 'active', blueprintVersion: 0 };
+                        if (spec.benchmarkWork) for (const member of Object.keys(spec.agents).filter(member=>member!==name))
+                            queueBenchmarkSite(state,opened,member,spec.benchmarkWork==='swarm'?'swarm_construction':'blueprint_draft');
+                    }
                     const opened=state.runs[id];
                     if (blackboardEnabled(opened.spec) && !opened.blackboard) {
                         boardFor(opened);
@@ -343,7 +428,14 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     requireRun();
                     const task = args.taskId ? requireTask() : null;
                     const view = task?.site ? task : independent && name !== run.root ? {} : run;
-                    return { ...(blackboardPermission(run.spec,name,'read_blackboard') ? {blackboard:boardDigest(run)} : {}), tasks: Object.values(state.tasks).filter(t => t.runId === run.id).map(publicTask),
+                    const tasks=runTasks(state,run);
+                    const privateSwarm=run.spec.benchmarkWork==='swarm';
+                    const visibleTasks=privateSwarm ? (name===run.root?tasks.map(({id,to,status,attempt})=>({id,to,status,attempt,dependsOn:[]})):
+                        task?[publicTask(task)]:[]) : tasks.map(publicTask);
+                    return { ...(blackboardPermission(run.spec,name,'read_blackboard') ? {blackboard:boardDigest(run)} : {}), tasks:visibleTasks,
+                        ...(run.spec.benchmarkWork==='parallel' && name===run.root ? {
+                            parallelReview:{drafts:parallelDrafts(state,run).map(draftHeader),selection:run.parallelSelection??null}
+                        } : {}),
                         ...(name === run.root ? { allocation: allocation(state, run) } : {}),
                         ...(view.assignment ? { blueprint: { version: view.blueprintVersion,
                             bounds: view.assignment.blueprint.bounds, blocks: view.assignment.blueprint.blocks.length },
@@ -366,12 +458,15 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 }
                 if (method === 'delegate_site') {
                     requireRun();
+                    if (run.spec.benchmarkWork) throw new Error('Benchmark 已向三个成员发放同一工地和原题');
                     if (!independent || name !== run.root) throw new Error('只有独立蓝图工程的入口可以分配工地');
                     if (run.paused) throw new Error('团队工程已暂停');
                     const to = args.recipient;
                     if (!edgeAllows(run.spec, name, to)) throw new Error('执行者需要与入口直连');
                     const region = bounds(args.region, '工地边界');
                     const origin = coordinates(args.origin, '施工原点');
+                    if (run.spec.benchmarkSites && !run.spec.benchmarkSites.some(site => isDeepStrictEqual(site,{region,origin})))
+                        throw new Error('委托工位必须使用题卡列出的园内 region 和 origin');
                     if (!containsPosition(region, origin)) throw new Error('施工原点必须在工地内');
                     const tasks = Object.values(state.tasks).filter(t => t.runId === run.id);
                     const existing = tasks.find(task => task.to === to);
@@ -404,6 +499,11 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         throw new Error('蓝图方块数 ' + args.assignment.blueprint.blocks.length + ' 超过上限 ' + blockLimit + '，请缩小设计');
                     }
                     if (independent) {
+                        const saved = state.tasks[args.taskId];
+                        if (saved?.runId === run.id && saved.to === name && saved.kind === 'blueprint_draft' &&
+                            saved.status === 'completed' && args.token && saved.finishedToken === args.token &&
+                            isDeepStrictEqual(args.assignment,saved.assignment) && isDeepStrictEqual(args.design,saved.design))
+                            return { assignmentVersion:saved.blueprintVersion, draftSubmitted:true, draftId:saved.id };
                         const task = requireTask();
                         if (run.paused) throw new Error('团队工程已暂停');
                         if (task.assignment) {
@@ -419,10 +519,18 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         if (!containsPosition(task.site.region, blueprintBounds.min) || !containsPosition(task.site.region, blueprintBounds.max)) {
                             throw new Error('蓝图及预留空位必须在自己的工地内');
                         }
+                        if (task.kind === 'swarm_construction') checkSwarmCells(state,run,task,args.assignment);
                         task.partIds = checklistParts({ assignment: args.assignment }).map(part => part.id);
                         task.assignment = args.assignment;
                         task.design = args.design;
                         task.blueprintVersion = 1;
+                        if (task.kind === 'blueprint_draft') {
+                            task.status='completed';
+                            task.finishedToken=task.token;
+                            releaseTask(state,task);
+                            report(state,task,'task_result');
+                            return { assignmentVersion:1,draftSubmitted:true,draftId:task.id };
+                        }
                         leaseTask(state, run, task, session);
                         return { assignmentVersion: task.blueprintVersion, currentTask: taskForWorker(task) };
                     }
@@ -437,6 +545,33 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     delete run.parallel;
                     for (const task of Object.values(state.tasks)) if (task.runId === run.id && task.status === 'completed') task.status = 'superseded';
                     return { assignmentVersion: run.blueprintVersion };
+                }
+                if (method === 'parallel_drafts') {
+                    requireRun();
+                    if (run.spec.benchmarkWork !== 'parallel' || name !== run.root) throw new Error('只有 Benchmark Parallel 的 Lead 可以审阅和选案');
+                    const drafts=parallelDrafts(state,run);
+                    const draft=drafts.find(candidate=>candidate.id===args.draftId);
+                    if (args.operation==='read') {
+                        if (!args.draftId) return {status:'observed',drafts:drafts.map(draftHeader),selection:run.parallelSelection??null};
+                        if (!draft?.assignment) throw new Error('指定草案尚未提交');
+                        const offset=args.offset??0, shapes=draft.design?.shapes??[];
+                        const slice=shapes.slice(offset,offset+Math.min(args.limit??24,32));
+                        return {status:'observed',draft:draftHeader(draft),coverage:draft.design?.coverage,
+                            shapes:slice,nextOffset:offset+slice.length<shapes.length?offset+slice.length:null};
+                    }
+                    if (args.operation!=='select') throw new Error('无效的 Parallel 草案操作');
+                    if (run.paused) throw new Error('团队工程已暂停');
+                    if (run.parallelSelection) {
+                        if (run.parallelSelection.draftId===args.draftId) return {status:'selected',...run.parallelSelection};
+                        throw new Error('胜出蓝图已锁定');
+                    }
+                    if (drafts.length!==3 || drafts.some(d=>d.status!=='completed'||!d.assignment))
+                        throw new Error('先等三名子 Agent 各自提交一份完整蓝图');
+                    if (!draft) throw new Error('必须选定一份已提交的蓝图 ID');
+                    const reason=text(args.reason,'选择理由');
+                    const task=queueBenchmarkSite(state,run,draft.to,'selected_construction',draft);
+                    run.parallelSelection={draftId:draft.id,author:draft.to,version:draft.blueprintVersion,reason,taskId:task.id};
+                    return {status:'selected',...run.parallelSelection};
                 }
                 if (method === 'prepare_parallel') {
                     requireRun();
@@ -605,10 +740,11 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (Object.values(state.tasks).some(t => t.to === name && t.status === 'running')) return null;
                     const task = Object.values(state.tasks).find(t => t.to === name && t.status === 'queued' && state.runs[t.runId].status === 'active' && !state.runs[t.runId].paused &&
                         !ancestorOwns(state, t, name) &&
-                        t.dependsOn.every(id => state.tasks[id]?.status === 'completed') && !Object.values(state.claims).some(c => c.runId === t.runId && overlaps(taskParts(state.runs[t.runId], t), claimParts(state, c))));
+                        dependencies(t).every(id => state.tasks[id]?.status === 'completed') && !Object.values(state.claims).some(c => c.runId === t.runId && overlaps(taskParts(state.runs[t.runId], t), claimParts(state, c))));
                     if (!task) return null;
                     const assignedRun = state.runs[task.runId];
                     task.status = 'running'; task.token = randomUUID(); task.attempt++;
+                    delete task.supportTasks;
                     resetClaimWait(task);
                     peer.canAcceptTask = false;
                     leaseTask(state, assignedRun, task, session);
@@ -651,6 +787,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (!capabilities(run.spec, name).canBuild) throw new Error('缺少施工权限');
                     if (run.paused) throw new Error('团队工程已暂停');
                     const task = args.taskId ? requireTask() : null;
+                    if (task?.kind==='blueprint_draft') throw new Error('Parallel 草案阶段没有施工授权');
                     if (independent && !task?.assignment) throw new Error('请先发布本工地的独立蓝图');
                     if (args.blueprintVersion !== (task?.blueprintVersion ?? run.blueprintVersion)) throw new Error('拒绝旧蓝图施工');
                     if (task && !task.partIds.includes(args.partId)) throw new Error('超出委托部件范围');
@@ -671,7 +808,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 }
                 if (method === 'task_result') {
                     const previous = state.tasks[args.taskId];
-                    if (previous?.runId === args.runId && previous.to === name && previous.finishedToken === args.token && previous.status === args.status) return { status: previous.status, ...(previous.acceptanceTaskId ? { acceptanceTaskId: previous.acceptanceTaskId } : {}) };
+                    if (args.token && previous?.runId === args.runId && previous.to === name && previous.finishedToken === args.token &&
+                        (previous.finishedStatus ?? previous.status) === args.status)
+                        return { status: previous.status, ...(previous.acceptanceTaskId ? { acceptanceTaskId: previous.acceptanceTaskId } : {}) };
                     const task = requireTask();
                     if (!['completed', 'blocked', 'cancelled'].includes(args.status)) throw new Error('任务结果无效');
                     if (args.status === 'completed' && task.site && (!task.assignment || args.blueprintVersion !== task.blueprintVersion)) {
@@ -682,6 +821,17 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         !args.evidence.some(e => e.partId === id && e.remaining === 0 && e.total === taskParts(run, task, true).find(p => p.id === id)?.cells.length)))) throw new Error('缺少任务范围现场验收证据');
                     task.status = args.status; task.summary = text(args.summary, '任务结果'); task.evidence = args.evidence ?? [];
                     task.finishedToken = task.token;
+                    task.finishedStatus = args.status;
+                    const supports = task.status === 'blocked' ? queuedSupportTasks(state, run, task, args.supportPositions) : [];
+                    if (supports.length) {
+                        task.status = 'queued';
+                        task.supportTasks = supports;
+                        resetClaimWait(task);
+                        task.summary = '现场缺少相邻支撑。先执行已排队的支撑委托，验收后恢复原委托。';
+                        releaseTask(state, task);
+                        report(state, task, 'task_requeued', { supportTasks: supports });
+                        return { status: task.status };
+                    }
                     releaseTask(state, task); report(state, task, 'task_result');
                     if (task.status === 'completed') {
                         const acceptanceTaskId = handoffAcceptance(state, run, task);
@@ -689,10 +839,14 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     }
                     if (task.site && task.status === 'completed') {
                         // 独立蓝图：所有已委托的工地都完工即可汇总验收（不要求每个非入口成员都有工地）。
-                        const sites = Object.values(state.tasks).filter(t => t.runId === run.id && t.site);
+                        const sites = runTasks(state,run).filter(t => t.site && t.kind!=='blueprint_draft');
                         if (sites.length > 0 && sites.every(t => t.status === 'completed')) {
-                            run.assignment = independentBuilding(run.dimension, sites);
-                            run.design = { origin: run.origin, summary: '已完工的独立蓝图汇总' };
+                            if (run.spec.benchmarkWork==='swarm') {
+                                endRun(state,run,'completed');
+                                return {status:'completed'};
+                            }
+                            run.assignment = task.kind==='selected_construction'?task.assignment:independentBuilding(run.dimension, sites);
+                            run.design = task.kind==='selected_construction'?task.design:{ origin: run.origin, summary: '已完工的独立蓝图汇总' };
                             run.blueprintVersion++;
                         }
                     }
@@ -710,6 +864,18 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         if (parent.to === args.recipient && !terminal(parent)) throw new Error('不能把协作任务派给正在等待它的上级任务执行者');
                         parent = parent.parentId && state.tasks[parent.parentId];
                     }
+                    if (args.dependsOn !== undefined) {
+                        if (task.site || task.kind === 'acceptance' || task.blueprintVersion !== run.blueprintVersion ||
+                            run.spec.agents[task.to].taskAfter || run.spec.agents[args.recipient].taskAfter)
+                            throw new Error('不能改变独立工地、验收、旧版本或固定流程任务的依赖');
+                        if (!Array.isArray(args.dependsOn) || args.dependsOn.length > 200 || args.dependsOn.some(id => {
+                            const predecessor = state.tasks[id];
+                            return typeof id !== 'string' || !predecessor || predecessor.runId !== run.id ||
+                                predecessor.blueprintVersion !== task.blueprintVersion || ['cancelled', 'superseded'].includes(predecessor.status) ||
+                                waitsFor(state, id, task.id);
+                        })) throw new Error('任务依赖无效或形成循环等待');
+                        task.dependsOn = [...new Set(args.dependsOn)];
+                    }
                     if (task.kind === 'acceptance') {
                         if (!isReadOnlyFinisher(run.spec, args.recipient)) throw new Error('验收任务只能重派给只读验收成员');
                         task.dependsOn = Object.values(state.tasks).filter(candidate => candidate.runId === run.id &&
@@ -718,11 +884,13 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     }
                     task.to = args.recipient; task.status = 'queued'; task.reason = null;
                     resetClaimWait(task);
-                    report(state, task, 'task_reassigned');
-                    return { taskId: task.id, status: task.status, recipient: peerState(task.to) };
+                    report(state, task, 'task_reassigned', args.dependsOn !== undefined ? { dependsOn: task.dependsOn } : {});
+                    return { taskId: task.id, status: task.status, recipient: peerState(task.to), dependsOn: task.dependsOn };
                 }
                 if (method === 'message') {
                     requireRun();
+                    if (run.spec.benchmarkWork==='swarm' && (!args.recipient || args.text.trim()!=='请让路'))
+                        throw new Error('Swarm 成员之间只允许点对点发送「请让路」');
                     const recipients = args.recipient ? [args.recipient] : Object.keys(run.spec.agents).filter(to => edgeAllows(run.spec, name, to));
                     for (const to of recipients) {
                         if (!edgeAllows(run.spec, name, to)) throw new Error('画布没有允许此消息的连线');

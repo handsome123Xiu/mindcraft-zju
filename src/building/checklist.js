@@ -1,6 +1,13 @@
 import { coordinates, prepareAssignment } from './blueprint.js';
 import { inspectCells } from './inspection.js';
 import { scopedParts, taskScope } from './task-scope.js';
+import { attachmentFailure } from './placement-actions.js';
+
+const faces = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+const isReady = (cell, world) => cell.block !== 'air' && world.read(cell.pos) === 'air'
+    && !attachmentFailure(cell, world);
+const unreachableCell = job => job.lastPlacement?.assignmentVersion === job.assignmentVersion
+    ? job.lastPlacement?.unreachable?.join(',') : undefined;
 
 export function taskChecklistParts(job, full = false) {
     const parts = checklistParts(job);
@@ -66,10 +73,13 @@ export function refreshChecklist(job, world) {
     const parts = taskChecklistParts(job);
     const origin = job.design?.origin ?? job.origin;
     const summaries = parts.map(part => describePart(part, world, origin));
+    const deferred = unreachableCell(job);
     job.checklist = { assignmentVersion: job.assignmentVersion, origin,
         verifiedParts: summaries.filter(part => part.status === 'verified').length, totalParts: summaries.length,
         remainingCells: summaries.reduce((n, part) => n + part.remaining, 0),
-        nextPartId: summaries.find(part => part.status !== 'verified')?.id ?? null, parts: summaries };
+        nextPartId: parts.find(part => part.cells.some(cell =>
+            cell.pos.join(',') !== deferred && isReady(cell, world)))?.id
+            ?? summaries.find(part => part.status !== 'verified')?.id ?? null, parts: summaries };
     return job.checklist;
 }
 
@@ -77,10 +87,11 @@ export function refreshChecklist(job, world) {
 // replacement/opening operations. They are never executed by this function.
 // Extra/wrong-material blocks become dig suggestions with the
 // actually observed material as expectedBlock.
-export function suggestPartActions(part, world, origin, assignmentVersion, limit = 8) {
+export function suggestPartActions(part, world, origin, assignmentVersion, limit = 8, deferred = new Set()) {
     const pending = new Map(part.cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
         .sort((a, b) => a.pos[1] - b.pos[1] || a.pos[0] - b.pos[0] || a.pos[2] - b.pos[2])
         .map(cell => [cell.pos.join(','), cell.block]));
+    const deferredCells = [...deferred].filter(key => pending.delete(key));
     const extra = new Map(part.cells.filter(cell => world.read(cell.pos) != null &&
         world.read(cell.pos) !== 'air' && world.read(cell.pos) !== cell.block)
         .sort((a, b) => b.pos[1] - a.pos[1] || a.pos[0] - b.pos[0] || a.pos[2] - b.pos[2])
@@ -100,14 +111,25 @@ export function suggestPartActions(part, world, origin, assignmentVersion, limit
             : { start: [x, y, z].map((n, i) => n - origin[i]), end: [x + width - 1, y, z].map((n, i) => n - origin[i]) });
         actions.push({ action: 'tool', name, args });
     }
+    const scheduled = new Set();
     while (pending.size && actions.length < limit) {
-        const [key, block] = pending.entries().next().value;
+        const seed = [...pending].find(([key, block]) => {
+            const pos = key.split(',').map(Number);
+            return !attachmentFailure({ pos, block }, world)
+                || faces.some(step => scheduled.has(pos.map((n, i) => n + step[i]).join(',')));
+        });
+        if (!seed) break;
+        const [key, block] = seed;
         const [x, y, z] = key.split(',').map(Number);
         let width = 1, depth = 1;
         while (width < 256 && pending.get([x + width, y, z].join(',')) === block) width++;
         while (depth < 256 && width * (depth + 1) <= 32768 && Array.from({ length: width }, (_, dx) => dx)
             .every(dx => pending.get([x + dx, y, z + depth].join(',')) === block)) depth++;
-        for (let dx = 0; dx < width; dx++) for (let dz = 0; dz < depth; dz++) pending.delete([x + dx, y, z + dz].join(','));
+        for (let dx = 0; dx < width; dx++) for (let dz = 0; dz < depth; dz++) {
+            const coordinate = [x + dx, y, z + dz].join(',');
+            pending.delete(coordinate);
+            scheduled.add(coordinate);
+        }
         const min = [x, y, z].map((n, i) => n - origin[i]);
         const max = [x + width - 1, y, z + depth - 1].map((n, i) => n - origin[i]);
         const args = { block, coordinateSpace: 'blueprint', partId: part.id, assignmentVersion };
@@ -115,17 +137,63 @@ export function suggestPartActions(part, world, origin, assignmentVersion, limit
         Object.assign(args, name === 'place_block' ? { position: min } : name === 'place_row' ? { start: min, end: max } : { min, max });
         actions.push({ action: 'tool', name, args });
     }
-    return { actions, moreMissingCells: pending.size + extra.size,
+    return { actions, moreMissingCells: pending.size + extra.size + deferredCells.length,
+        ...(deferredCells.length ? { deferredUnreachable: deferredCells.map(key => key.split(',').map(Number)) } : {}),
         note: '缺失格子给出 place，多余或材料错误的占位给出 dig（expectedBlock 为现场材料，自上而下）。dig 后重新 inspect_part 确认空气再放置；未知区块先观察。建议不是拆除授权，执行仍受任务范围、租约及站位核验。逐项调用对应函数，不要调用 batch。' };
 }
 
+function outsideSupportFor(job, world, parts, neighbors) {
+    const local = new Set(parts.flatMap(({ cells }) => cells.map(cell => cell.pos.join(','))));
+    return checklistParts(job).flatMap(({id, cells}) => {
+        const missing = cells.filter(cell => cell.block !== 'air' && neighbors.has(cell.pos.join(',')) &&
+            !local.has(cell.pos.join(',')) && world.read(cell.pos) === 'air');
+        if (!missing.length) return [];
+        const owners = (job.teamContext?.tasks ?? []).filter(task => task.id !== job.teamTask.id && task.kind !== 'acceptance' &&
+            task.blueprintVersion === job.assignmentVersion && ['queued','running','blocked'].includes(task.status) &&
+            task.partIds.includes(id) && missing.some(({ pos }) => {
+                const scope = task.workScope ?? task.scope;
+                return scope?.kind === 'whole-module' || scope?.bounds &&
+                    pos.every((v,i) => v >= scope.bounds.min[i] && v <= scope.bounds.max[i]);
+            }));
+        return [{partId:id, missingNeighborCells:missing.length, sampleWorld:missing.slice(0,4).map(cell=>cell.pos),
+            possibleOwners:owners.map(({id,to,status})=>({id,to,status}))}];
+    }).sort((a,b)=>b.missingNeighborCells-a.missingNeighborCells).slice(0,4);
+}
+
 export function inspectPart(job, world, partId, { offset = 0, limit = 32, fullTask = false } = {}) {
-    const part = taskChecklistParts(job, fullTask).find(entry => entry.id === partId);
+    const parts = taskChecklistParts(job, fullTask);
+    const part = parts.find(entry => entry.id === partId);
     if (!part) throw new Error('未知部件 ' + partId + '；请先 get_build_checklist 查看当前版本的部件 ID');
     const origin = job.design?.origin ?? job.origin;
     const result = inspectCells(part.cells, world);
+    const unreachable = unreachableCell(job);
+    const deferred = new Set(unreachable ? [unreachable] : []);
+    const suggestions = suggestPartActions(part, world, origin, job.assignmentVersion, 8, deferred);
+    const supportingParts = [];
+    let outsideSupport = [];
+    if (result.differences.some(cell => cell.reason === 'missing') && !suggestions.actions.length) {
+        const positions = new Set(part.cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
+            .flatMap(cell => faces.map(step => cell.pos.map((n, i) => n + step[i]).join(','))));
+        const others = parts.filter(other => other.id !== partId);
+        const candidates = others.filter(other => other.cells.some(cell => cell.block !== 'air'
+            && world.read(cell.pos) === 'air' && positions.has(cell.pos.join(','))));
+        for (const other of [...candidates, ...others.filter(other => !candidates.includes(other))]) {
+            const actions = suggestPartActions(other, world, origin, job.assignmentVersion, 1, deferred).actions;
+            if (actions.length) supportingParts.push({ partId: other.id, title: other.title, actions });
+            if (supportingParts.length === 2) break;
+        }
+        if(job.teamTask && !fullTask && !candidates.some(other => supportingParts.some(support=>support.partId===other.id)))
+            outsideSupport = outsideSupportFor(job, world, parts, positions);
+    }
     return { ...describePart(part, world, origin), assignmentVersion: job.assignmentVersion,
         differences: result.differences.slice(offset, offset + limit), differenceCount: result.differences.length,
         nextOffset: offset + limit < result.differences.length ? offset + limit : null,
-        suggestions: suggestPartActions(part, world, origin, job.assignmentVersion) };
+        suggestions, supportingParts,
+        ...(outsideSupport.length ? { outsideSupport } : {}),
+        ...(suggestions.deferredUnreachable?.length ? {
+            movementRecovery: 'deferredUnreachable 是上一次放置未能抵达的世界坐标。先做其余可执行格，或者观察站位后从另一侧接近，确认路径变化再单格重试。'
+        } : {}),
+        ...(outsideSupport.length ? {
+            recovery: 'outsideSupport 是其他委托范围内尚未建好的相邻蓝图方块。把部件、坐标和可能负责的任务 ID 发给分派者，由团队决定施工顺序或重派。'
+        } : supportingParts.length ? { recovery: '先执行 supportingParts 中本委托范围内可推进施工的动作，再复查当前部件。' } : {}) };
 }

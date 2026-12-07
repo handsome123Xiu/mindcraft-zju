@@ -2,6 +2,7 @@ node_modules/
 bots/
 logs/
 keys.json
+profiles/qwen3-vl-plus-judge.json
 andy.json
 .env
 .env.*

@@ -35,7 +35,7 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
     const scope = job => ({ runId: job.teamRunId, blueprintVersion: job.assignmentVersion,
         ...(job.teamTask ? { taskId: job.teamTask.id, token: job.teamTask.token } : {}) });
     async function settle(job, result) {
-        if (!job?.teamRunId || job.teamCoordination || result.status === 'waiting_user' || result.status === 'waiting_team') return;
+        if (!job?.teamRunId || job.teamCoordination || result.submittedDraft || result.status === 'waiting_user' || result.status === 'waiting_team') return;
         // User/team pauses retain their lease for explicit resume. Autonomous
         // failure pauses must release work and wake the coordinator for recovery.
         if (result.status === 'paused' && (result.stopRequested || job.teamPaused)) return;
@@ -47,7 +47,8 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
             return;
         }
         results.set(job.teamTask.id, { ...scope(job), status: result.status === 'completed' ? 'completed' : result.status === 'cancelled' ? 'cancelled' : 'blocked',
-            summary: result.summary ?? result.reason ?? result.status, evidence: result.teamEvidence });
+            summary: result.summary ?? result.reason ?? result.status, evidence: result.teamEvidence,
+            supportPositions: result.supportPositions });
         try { await flushResults(); } catch (error) { onError(error); }
     }
     async function flushResults() {
@@ -134,6 +135,7 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
         },
         blackboard: (job, operation, args = {}) => send('blackboard_' + operation, { ...scope(job), ...args }),
         delegateSite: (job, args) => send('delegate_site', { ...scope(job), ...args }),
+        parallelDrafts: (job, args) => send('parallel_drafts', { ...scope(job), ...args }),
         async delegate(job, args) {
             const { currentTask, ...result } = await send('delegate', { ...scope(job), ...args });
             if (currentTask) job.teamTask = currentTask;

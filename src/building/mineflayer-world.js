@@ -13,6 +13,7 @@ const { GoalPlaceBlock, GoalNear, GoalBlock, GoalCompositeAny } = goals;
 const BELOW = new Vec3(0, -1, 0);
 const AIR = new Set(['air', 'cave_air', 'void_air']);
 const isAir = block => block && AIR.has(block.name);
+export const isSpectator = ({gamemode} = {}) => gamemode === 3 || gamemode === 'spectator';
 
 export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions = {}, onNavigation = () => {} } = {}) {
     const materials = materialNames(bot.registry);
@@ -58,6 +59,7 @@ export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions
         return [...new Set([bot.entity, ...Object.values(bot.entities)])].filter(entity => {
             if (!entity.position || entity.isValid === false ||
                 (entity !== bot.entity && !['player', 'mob', 'animal', 'hostile'].includes(entity.type))) return false;
+            if (entity !== bot.entity && entity.type === 'player' && isSpectator(bot.players?.[entity.username])) return false;
             const { x, y, z } = entity.position;
             const halfWidth = (entity.width || 0.6) / 2;
             return x + halfWidth > target.x && x - halfWidth < target.x + 1 &&

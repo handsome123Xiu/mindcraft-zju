@@ -7,6 +7,7 @@ export function createProgressTracker(job, world) {
     let idle = 0;
     let maxDone = 0;
     let planned = false;
+    const bestDesignErrors=new Map();
     function observe(key, value) {
         if (value == null) return false;
         const hash = createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -49,6 +50,19 @@ export function createProgressTracker(job, world) {
         if (!planned && job.plan.steps.length) { planned = true; facts.push(true); }
         const done = job.plan.steps.filter(step => step.status === 'done').length;
         if (done > maxDone) { maxDone = done; facts.push(true); }
+        if(['design_blueprint','blueprint_blackboard'].includes(action?.name) && output?.expected) {
+            const {missingCount,extraCount,unsupported,overBy,outsideCount}=output.expected;
+            const remaining=output.code==='BENCHMARK_TASK_GEOMETRY'?missingCount+extraCount:
+                output.code==='BENCHMARK_BLOCK_LIMIT'?overBy:
+                output.code==='BENCHMARK_SITE_BOUNDS'?outsideCount:unsupported;
+            if(Number.isFinite(remaining)) {
+                const best=bestDesignErrors.get(output.code)??Infinity;
+                if(remaining<best) {
+                    bestDesignErrors.set(output.code,remaining);
+                    facts.push(true);
+                }
+            }
+        }
         if (output?.status === 'superseded') facts.push(true);
         return facts.some(Boolean);
     }

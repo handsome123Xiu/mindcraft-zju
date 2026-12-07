@@ -96,6 +96,14 @@ export async function startBuildingAgent() {
                     tell('检测到行走受阻，正在重新选择路线。');
                 }
             } });
+            if (process.env.MINDCRAFT_BENCHMARK === '1' && process.env.MINDCRAFT_BENCHMARK_SITE) {
+                const { benchmarkDesignFrame, benchmarkWriteGuard, validateBenchmarkBlueprint } = await import('../../benchmark/design-validation.js');
+                const trialSite = JSON.parse(process.env.MINDCRAFT_BENCHMARK_SITE);
+                world.validateBlueprint = (blueprint, origin, region, options) => validateBenchmarkBlueprint(blueprint, world, trialSite, origin, region, options);
+                world.benchmarkDesignFrame = (origin, region) => benchmarkDesignFrame(trialSite, origin, region);
+                world.benchmarkFinishRequirements = trialSite.task?.criteria;
+                world.assertBenchmarkWrite=benchmarkWriteGuard(trialSite);
+            }
             // 队友通信：直投优先，离线队友写入其文件信箱，由对方决策间隙取信。
             const {
                 registerPeer, unregisterPeer, listPeers, peerMessage,
@@ -259,8 +267,8 @@ export async function startBuildingAgent() {
             };
             controller = createBuildingLoop({
                 ...options, model, agentName: name, peers, team,
-                maxModelRequests: settings.building_agent?.max_model_requests ?? 30,
-                timeLimitMs: (settings.building_agent?.time_limit_mins ?? 20) * 60 * 1000
+                maxModelRequests: process.env.MINDCRAFT_BENCHMARK === '1' ? Number.MAX_SAFE_INTEGER : (settings.building_agent?.max_model_requests ?? 30),
+                timeLimitMs: process.env.MINDCRAFT_BENCHMARK_SECONDS ? Number(process.env.MINDCRAFT_BENCHMARK_SECONDS) * 1000 : (settings.building_agent?.time_limit_mins ?? 20) * 60 * 1000
             });
             if (resumeState) controller.restore(resumeState);
             apiChecking = true;
@@ -270,6 +278,22 @@ export async function startBuildingAgent() {
             apiChecking = false;
             if (connectionAbort.signal.aborted) return;
             teamClient?.attach(controller);
+            if (process.env.MINDCRAFT_BENCHMARK === '1' && managedSpec && process.send) {
+                const onBenchmarkTask = message => {
+                    if (name !== entryAgent(managedSpec)) return;
+                    const report=error=>process.connected && process.send({type:'benchmark_error',error:error.message});
+                    if (message?.type === 'benchmark_resume') {
+                        if (!resumeState) { report(new Error('缺少入口 Agent 的施工 checkpoint')); return; }
+                        Promise.resolve(controller.resume()).catch(report);
+                    } else if (message?.type === 'benchmark_task') {
+                        controller.receiveMessage({ ...message.input, originLocked: true, dimension: bot.game.dimension }).catch(report);
+                    }
+                };
+                process.on('message', onBenchmarkTask);
+                bot.once('end', () => process.off('message', onBenchmarkTask));
+                if (checked.ok) process.send({ type: 'benchmark_ready' });
+                else process.send({ type: 'benchmark_error', error: '启动API检测未通过' });
+            }
             if (checked.ok) tell(name + ' 已就绪，可直接聊天、提问或描述任务；私聊可用 /msg ' + name + ' 你好');
             else tell('机器人仍在线；请检查 API 配置和服务状态，后续消息会再次尝试调用 API。');
             if (resumeState) tell('已载入任务进度，请确认进入原实验世界后发送“继续建造”');
@@ -281,6 +305,7 @@ export async function startBuildingAgent() {
     });
 
     async function onMessage(username, message, isWhisper = false) {
+        if (process.env.MINDCRAFT_BENCHMARK === '1') return;
         if (!controller || username === name ||
             (settings.only_chat_with.length && !settings.only_chat_with.includes(username))) return;
         if (managedSpec?.agents[username]) return;

@@ -14,6 +14,15 @@ const blueprint = compileBlueprint({ shapes: [
 ] }, [10,0,10]);
 const differences = Array.from({ length: 128 }, (_, x) => ({ pos: [x,0,0], block: 'stone', actual: 'air', reason: 'missing' }));
 const suggestions = { actions: [{ name: 'place_block', args: { position: [10,0,10], block: 'stone', partId: 'part-1', assignmentVersion: 1 } }] };
+{
+    const repeated=Array.from({length:7},()=>({kind:'feedback',name:'inspect_part',output:{remaining:31,suggestions}}));
+    const original=structuredClone(repeated);
+    const first=recentModelEvents(repeated);
+    assert.equal(first.at(-1).repeats,7);
+    assert.deepEqual(first.at(-1).output.suggestions,suggestions,'重复检查仍须保留最新可执行建议');
+    assert.deepEqual(repeated,original,'压缩不能修改原始事件');
+    assert.deepEqual(recentModelEvents(repeated),first,'同一历史重复压缩必须稳定');
+}
 const observation = { region: { min: [0,0,0], max: [128,0,0] }, scanned: 129, counts: { stone: 128, unloaded: 1 },
     occupied: differences.map(d => ({ pos: d.pos, block: 'stone' })), occupiedTruncated: false,
     offset: 20, nextOffset: null, matched: 148, filter: { blocks: ['stone'] }, unloaded: [[128,0,0]] };

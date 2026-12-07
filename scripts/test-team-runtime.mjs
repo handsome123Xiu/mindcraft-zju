@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createTeamRuntime } from '../src/building/team-runtime.js';
 import { TEAM_PRESETS, queryClaims } from '../src/building/team-state.js';
 import { compileBlueprint } from '../src/building/blueprint.js';
+import { inspectPart } from '../src/building/checklist.js';
 import { createTeamSupervisor } from '../console/team-supervisor.js';
 import { createBuildingTools } from '../src/building/tools.js';
 
@@ -18,12 +19,12 @@ const assignment = { version: 1, dimension: 'overworld', blueprint: compileBluep
     { kind: 'point', part: 'a', at: [0, 0, 0], block: 'stone' },
     { kind: 'point', part: 'b', at: [2, 0, 0], block: 'stone' }
 ] }, [0, 0, 0]) };
-const open = runtime => {
+const open = (runtime, blueprint = assignment) => {
     const sessions = Object.fromEntries(['lead', 'alpha', 'beta'].map(name => [name, runtime.connect(name)]));
     const call = (name, method, args = {}) => runtime.request(name, sessions[name], method, args);
     for (const name of Object.keys(sessions)) call(name, 'heartbeat', { status: 'idle', canAcceptTask: true });
     call('lead', 'open_run', { id: 'run', request: 'Build', owner: 'tester', origin: [0, 0, 0], dimension: 'overworld' });
-    call('lead', 'publish', { runId: 'run', previousVersion: 0, assignment, design: { origin: [0, 0, 0] } });
+    call('lead', 'publish', { runId: 'run', previousVersion: 0, assignment: blueprint, design: { origin: [0, 0, 0] } });
     return { sessions, call };
 };
 const delegate = (key, recipient, partIds, dependsOn = []) => ({ runId: 'run', blueprintVersion: 1, key, recipient, partIds, dependsOn, description: 'Build ' + key, success: 'Matches blueprint' });
@@ -75,6 +76,83 @@ const scoped = task => ({ runId: task.runId, taskId: task.id, token: task.token,
         call('beta', 'task_result', { ...scoped(next.task), status: 'completed', summary: 'verified', evidence: [{ partId: 'part-2', total: 1, remaining: 0 }] });
         call('lead', 'finish_run', { runId: 'run' });
     } finally { runtime.close(); }
+}
+
+// A dispatcher can fix a bad order without creating replacement scopes.
+{
+    const runtime = createTeamRuntime({ spec });
+    try {
+        const { call } = open(runtime);
+        const upper = call('lead', 'delegate', delegate('upper', 'alpha', ['part-1']));
+        const support = call('lead', 'delegate', delegate('support', 'beta', ['part-2'], [upper.taskId]));
+        const reassign = (taskId, recipient, dependsOn) => call('lead', 'reassign', { runId: 'run', taskId, recipient, dependsOn });
+        assert.equal(call('beta', 'take_task'), null);
+        assert.throws(() => reassign(upper.taskId, 'alpha', [support.taskId]), /循环等待/);
+        assert.throws(() => reassign(support.taskId, 'beta', ['unknown']), /任务依赖无效/);
+        assert.deepEqual(reassign(support.taskId, 'beta', undefined).dependsOn, [upper.taskId]);
+        reassign(support.taskId, 'beta', []);
+        reassign(upper.taskId, 'alpha', [support.taskId]);
+        assert.equal(call('alpha', 'take_task'), null);
+        const { task } = call('beta', 'take_task');
+        assert.equal(task.id, support.taskId);
+        assert.deepEqual(task.partIds, ['part-2']);
+        call('beta', 'task_result', { ...scoped(task), status: 'completed', summary: 'verified', evidence: [{ partId: 'part-2', total: 1, remaining: 0 }] });
+        assert.equal(call('alpha', 'take_task').task.id, upper.taskId);
+    } finally { runtime.close(); }
+}
+
+// T03: the upper assignment and its support were queued for the same builder.
+{
+    const upper = [0, 1, 0], lower = [0, 0, 0];
+    const blueprint = { ...assignment, blueprint: compileBlueprint({ shapes: [
+        { kind: 'point', part: 'upper', at: upper, block: 'stone' },
+        { kind: 'point', part: 'lower', at: lower, block: 'stone' }
+    ] }, [0, 0, 0]) };
+    const field = new Set();
+    const world = { read: pos => pos[1] < 0 || field.has(pos.join(',')) ? 'stone' : 'air' };
+    for (const mode of ['resume', 'support-blocked', 'explicit-dependency', 'unrelated-position']) {
+        const runtime = createTeamRuntime({ spec });
+        try {
+            field.clear();
+            const { call } = open(runtime, blueprint);
+            const first = call('lead', 'delegate', delegate('upper', 'alpha', ['part-1']));
+            const second = call('lead', 'delegate', delegate('lower', 'alpha', ['part-2'],
+                mode === 'explicit-dependency' ? [first.taskId] : []));
+            const { task, run } = call('alpha', 'take_task');
+            assert.equal(task.id, first.taskId);
+            const job = { ...run, teamTask: task, assignmentVersion: 1, removed: {} };
+            const observation = inspectPart(job, world, 'part-1');
+            const positions = observation.outsideSupport.flatMap(part => part.sampleWorld);
+            assert.deepEqual(positions, [lower]);
+            const blocked = { ...scoped(task), status: 'blocked', summary: 'Support is missing',
+                supportPositions: mode === 'unrelated-position' ? [[3, 0, 0]] : positions };
+            const result = call('alpha', 'task_result', blocked);
+            if (mode === 'explicit-dependency' || mode === 'unrelated-position') {
+                assert.equal(result.status, 'blocked', mode);
+                continue;
+            }
+            assert.equal(result.status, 'queued');
+            assert.equal(call('alpha', 'task_result', blocked).status, 'queued', 'requeue is idempotent');
+            const support = call('alpha', 'take_task').task;
+            assert.equal(support.id, second.taskId);
+            assert.throws(() => call('alpha', 'assert_write', { ...scoped(task), partId: 'part-1', positions: [upper] }), /失效/);
+            if (mode === 'support-blocked') {
+                call('alpha', 'task_result', { ...scoped(support), status: 'blocked', summary: 'No placement possible' });
+                assert.equal(call('alpha', 'take_task'), null);
+                assert(call('lead', 'inbox').some(m => m.payload.taskId === task.id && m.payload.status === 'blocked'));
+                continue;
+            }
+            field.add(lower.join(','));
+            call('alpha', 'task_result', { ...scoped(support), status: 'completed', summary: 'Lower verified',
+                evidence: [{ partId: 'part-2', total: 1, remaining: 0 }] });
+            const retried = call('alpha', 'take_task').task;
+            assert.equal(retried.id, task.id);
+            assert.notEqual(retried.token, task.token);
+            assert.deepEqual(retried.dependsOn, task.dependsOn);
+            assert.equal(inspectPart({ ...job, teamTask: retried }, world, 'part-1').suggestions.actions.length, 1);
+            assert.equal(call('alpha', 'assert_write', { ...scoped(retried), partId: 'part-1', positions: [upper] }).status, 'allowed');
+        } finally { runtime.close(); }
+    }
 }
 
 // Tool layer cannot bypass a lease by omitting partId, or certify missing cells.

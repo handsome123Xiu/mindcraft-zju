@@ -1,0 +1,11 @@
+{
+  "name": "qwen3-vl-plus Judge",
+  "model": {
+    "api": "openai_chat",
+    "model": "qwen3-vl-plus",
+    "url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  },
+  "judge": {
+    "keyName": "DASHSCOPE_API_KEY"
+  }
+}
