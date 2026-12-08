@@ -1,3 +1,5 @@
+> 上游参考文档：以下内容保留上游说明，部分版本、安装步骤和默认设置与当前项目不同。当前安装与启动请以[根目录 README](../../README.md) 为准；文中的命令均在仓库根目录执行。
+
 <h1 align="center">🧠mindcraft⛏️</h1>
 <h1 align="center">
   <a href="https://trendshift.io/repositories/14816" target="_blank"><img src="https://trendshift.io/api/badge/repositories/14816" alt="mindcraft-bots%2Fmindcraft | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
@@ -49,7 +51,7 @@ If you encounter issues, check the [FAQ](https://github.com/mindcraft-bots/mindc
 # Configuration
 ## Model Customization
 
-You can configure project details in `settings.js`. [See file.](settings.js)
+You can configure project details in `settings.js`. [See file.](../../settings.js)
 
 You can configure the agent's name, model, and prompts in their profile like `andy.json`. The model can be specified with the `model` field, with values like `model: "gemini-2.5-pro"`. You will need the correct API key for the API provider you choose. See all supported APIs below.
 
@@ -150,13 +152,13 @@ or simply
 docker-compose up --build
 ```
 
-When running in docker, if you want the bot to join your local minecraft server, you have to use a special host address `host.docker.internal` to call your localhost from inside your docker container. Put this into your [settings.js](settings.js):
+When running in docker, if you want the bot to join your local minecraft server, you have to use a special host address `host.docker.internal` to call your localhost from inside your docker container. Put this into your [settings.js](../../settings.js):
 
 ```javascript
 "host": "host.docker.internal", // instead of "localhost", to join your local minecraft from inside the docker container
 ```
 
-To connect to an unsupported minecraft version, you can try to use [viaproxy](services/viaproxy/README.md)
+To connect to an unsupported minecraft version, you can try to use [viaproxy](../../services/viaproxy/README.md)
 
 # Bot Profiles
 

@@ -76,6 +76,8 @@ npm start
 
 当前使用方式见 [建筑版说明](BUILDING.md)。[旧版规划说明](docs/PLANNING.zh-CN.md) 仅作历史记录，不适用于当前默认入口。
 
+完整文档入口见 [文档目录](docs/README.md)。上游其他功能见 [原 README](docs/upstream/README.upstream.md)；其 Docker、其他模型及其他 Minecraft 版本流程未在本次整理中重新验证。
+
 ## 验证
 
 ```powershell
@@ -93,8 +95,12 @@ npm run check:publish
 | `profiles/` | 保留的上游模型配置 |
 | `patches/` | 固定依赖版本对应的修复补丁 |
 | `scripts/` | 配置生成、启动检查、回归测试和发布检查 |
+| `main.js`、`settings.js` | 程序入口与全局设置 |
 | `andy.example.json`、`keys.example.json` | 无密钥配置模板 |
 | `package.json`、`package-lock.json` | 依赖声明、锁定版本和命令 |
-| `docs/` | 使用、发布及来源记录 |
+| `Dockerfile`、`docker-compose.yml` | 常规 Docker 部署入口 |
+| `docker/` | 保留的上游任务实验 Dockerfile 与构建说明 |
+| `docs/` | 文档索引、规划说明、发布及来源记录 |
+| `docs/upstream/` | 上游 README、FAQ 和 MineCollab 实验说明 |
 
 许可证见 [LICENSE](LICENSE)，原作者声明保留。源码来源和整理边界见 [PROVENANCE.json](docs/PROVENANCE.json)。

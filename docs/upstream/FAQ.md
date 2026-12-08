@@ -1,3 +1,5 @@
+> 上游参考文档：以下内容未针对当前版本重新验证。当前项目要求 Node.js 22，并使用 `npm ci` 安装、保留 `package-lock.json`；安装与启动请以[根目录 README](../../README.md) 为准。
+
 # Common Issues
 - `Error: connect ECONNREFUSED`: Minecraft refused to connect with mindcraft program. Most likely due to:
   - you have not opened your game to LAN in game settings
