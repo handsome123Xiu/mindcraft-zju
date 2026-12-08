@@ -358,22 +358,26 @@ flowchart TD
 
 每个成员有独立名字、profile、模型上下文、预算、状态文件与 Minecraft 实体。supervisor 使用同一个 `main.js`，通过 `--name / --profile` 和 `MINDCRAFT_TEAM_SPEC` 注入团队身份。
 
-角色体系支持内置 lead / builder / inspector 及自定义角色。成员可内联 permissions（allow/deny、whitelistOnly、blueprintAuthority、finishGate）；角色名使用小写字母、数字、横线或下划线。权限锚定具体能力，改名不授予能力。入口必须具有蓝图设计和全局验收权限。关系为 {from,to,description,label?}，表示双向协作通道；说明直接进入模型上下文，不会提升权限。控制台提供明亮的 Minecraft 工作台、像素头像、关系侧栏和折叠权限分组。租约与施工范围不随关系文字改变。
+角色体系支持内置 lead / builder / inspector 及自定义角色。成员可内联 permissions（allow/deny、whitelistOnly、finishGate）；角色名使用小写字母、数字、横线或下划线。权限锚定具体能力，改名不授予能力。入口不再要求蓝图设计权限：共享蓝图不是前置，任何没有蓝图的成员都可以发布自己的局部蓝图。全局验收权限（finishGate）由组织者指定，可以只给 lead，也可以全员持有；所有持有者都提交 finish 后工程才结束，超时未表态视为弃权。关系为 {from,to,description,label?}，表示双向协作通道；说明直接进入模型上下文，不会提升权限。控制台提供明亮的 Minecraft 工作台、像素头像、关系侧栏和折叠权限分组。租约与施工范围不随关系文字改变。
 
 团队有三类内置角色：lead 可设计、派单、全局验收，也可亲自施工；builder 执行分配范围并可协商局部分享；inspector 是观察/检查工具白名单角色，但当前没有完整的独立验收任务调度流程。
 
-画布描述成员如何协作，不是每次工程的固定步骤 DAG。有权限的子任务成员可以继续委托自己的 workScope；派单会原子转移范围和租约。任务依赖与父子关系由实际运行记录表达，程序拒绝循环依赖和向等待中的祖先派单。旧 type/kind 连线只能通过一次性转换入口导入，不能直接启动。
+画布描述成员如何协作，不是每次工程的固定步骤 DAG。有权限的子任务成员可以继续委托：按共享蓝图派单会原子转移范围和租约（原执行者的 workScope 相应缩小，交付时要等下级任务完成）；没有共享蓝图时按区域委托，接收者自己设计局部蓝图，原执行者的范围不变、也不必等待。任务依赖与父子关系由实际运行记录表达，程序拒绝循环依赖和向等待中的祖先派单。旧 type/kind 连线只能通过一次性转换入口导入，不能直接启动。
 
 一次团队工程通常经历：
 
-1. 玩家向 lead 描述需求，lead 创建工程、观察、计划、设计并发布共享蓝图。
-2. lead 主动选择 `delegate_task`；系统不会在蓝图发布后自动平均切分或自动派单。
-3. 派单包含稳定 key、recipient、partIds、description、success，可选范围 scope 和任务依赖 dependsOn。
-4. scope 可取区域或坐标集合，并与所选部件求交。不同任务可共享同一 partId，但实际写范围不能重叠；多格方块不能被拆成不完整占位。
+1. 玩家向入口成员描述需求，入口成员创建工程、观察并做计划。共享蓝图不是前置：可以直接 `delegate_task` + `scope.region` 划范围，由接收者各自发布局部蓝图；也可以先 `design_blueprint` 发布共享蓝图再按 partIds 派工。
+2. 派单由成员主动选择；系统不会自动平均切分或自动派单。
+3. 派单包含稳定 key、recipient、description、success，可选范围 scope 和任务依赖 dependsOn。没有共享蓝图时必须用 `scope.region` 划范围；有共享蓝图时带 partIds，可用坐标或区域把范围收窄。
+4. scope 可取区域或坐标集合。不同任务范围允许重叠：冲突格按后写者胜出直接覆盖。覆盖留痕记录坐标、原写入者、新写入者、原材料和最终材料（先拆再放算一次覆盖）；被覆盖的格子记为 superseded，从原写入者的差异与建议中剔除，写回会被拒绝，避免互相拆成活锁。
 5. builder 每秒轮询收件箱和可领取任务；只有 `canAcceptTask=true` 才尝试领取，API 启动检测结束前不领取。
-6. 任务 `queued → running` 时获得执行 token 和范围租约。builder 使用共享蓝图，但只在自己的 workScope 内行动。
-7. builder 完成自身计划并现场验收后提交 `complete_task`；运行时保存结果、释放租约，解锁依赖并通知 lead。
-8. lead 确认覆盖完整，重新全局验收后 `finish`。
+6. 任务 `queued → running` 时获得执行 token 和范围租约。builder 使用本任务可见的蓝图，但只在自己的 workScope 内行动；按范围委托的任务在成员发布局部蓝图之前没有蓝图，也不会把团队蓝图当成自己的施工目标。
+7. builder 完成自身计划并现场取证后提交 `complete_task`；运行时保存结果、释放租约，解锁依赖并通知派工人。全部施工任务终结后，运行时把各份局部蓝图汇总成一份参考蓝图（冲突格取后发布者），它只用于验收对照，不回写任何人的施工目标。
+8. 持有 finishGate 的成员用 `inspect_build` 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），自行判断整体建筑是否可接受后 `finish`；现场与蓝图的差异只是证据，不再阻断提交，证据随上下文保留到提交 finish 的那一轮。所有 finishGate 成员都提交后工程结束，超时未表态视为弃权（默认 180 秒）。
+
+finish 表态有三个入口：全部任务终结后入口被任务事件唤醒，取证据后投出第一票；空闲成员被队友的 finish 通知唤醒，在协调回合里取证并单独 `finish`；仍在施工的成员交付时如果已有人投票，交付当场转入表态，不必等新的通知。末棒也可以在自己的部分建完后直接 `finish`，运行会自动结算它自己的任务。已提交 finish 的成员不能再领取任务或施工。
+
+接力式交接不转交蓝图。持任务的成员用 `delegate_task` 给下一棒登记其负责的 `scope.region`（必须在自己被委托的范围内），并在 description 里写清三件事：总目标、自己目前做到哪、下一步该做什么；下一棒读到这段说明后自己设计并发布局部蓝图。接棒任务标记 `handoff`，交棒人交付自己的部分时不必等下一棒完成，也不对下一棒的范围负责。写权限仍然只来自正式登记的任务，消息本身不转移施工权。
 
 `prepare_parallel_build` 是可选工具：lead 明确选择时，才尝试按 X/Z 切分并派单；它要求满足独立支撑、场地与现有任务条件，不能理解为默认调度器。
 
@@ -383,7 +387,7 @@ flowchart TD
 
 运行时是共享任务状态的唯一写入者。SQLite 使用事务和 WAL，状态整体保存在 JSON 记录中，另有运行时进程所有权检查。并不是每个 builder 自己修改同一个 team.json 来领取正式任务。
 
-写权限至少检查工程有效且未暂停、蓝图版本匹配、任务有效、执行 token、成员 IPC session、租约未过期、partId 和精确坐标范围；跨工程在同维度发生范围冲突也会拒绝。校验既发生在工具入口，也发生在逐格执行及真正写入前。聊天中的一句“你去建那里”不授予施工权限。
+写权限至少检查工程有效且未暂停、蓝图版本匹配、任务有效、执行 token、成员 IPC session、租约未过期、partId 和精确坐标范围；跨工程在同维度发生范围冲突也会拒绝，同一工程内不再按部件互斥，只有被队友覆盖的格子会被拒绝写回。校验既发生在工具入口，也发生在逐格执行及真正写入前。聊天中的一句“你去建那里”不授予施工权限。
 
 心跳默认每 2 秒一次，租约默认 15 秒。在线与能接单分开记录，避免把显式暂停的机器人误认为可用。依赖满足且工程运行时，queued 超过 15 秒未领取会标记 `claimStalled` 并发送一次 `task_unclaimed`；lead 可使用原 taskId 重派，不能靠改 key 重复创建冲突任务。
 
@@ -501,4 +505,4 @@ History 在消息达到上限时取旧片段调用模型总结，保留自然语
 7. [team-supervisor.js](../console/team-supervisor.js)、[team-client.js](../src/building/team-client.js)、[team-runtime.js](../src/building/team-runtime.js)：理解独立进程、通信与授权。
 8. [course_responses.js](../src/models/course_responses.js)、[deepseek_responses.js](../src/models/deepseek_responses.js)：理解传输、超时、原生工具调用与用量记录。
 
-仓库已有 `npm test` 和 `npm run test:team` 等离线回归入口，覆盖模型协议、任务循环、施工、移动、恢复和多进程协作。观察改动的 `test-observation-choice.mjs` 覆盖不同任务的显式范围、恢复时保留记录、移动后直接设计、单格检查复用、等待用户后无需重复扫描、发布时拒绝现场冲突、旧状态兼容、未知格计数及纯聊天不扫描。测试使用模拟模型和模拟世界，不等同于真实 Minecraft 联调结果。
+仓库已有 `npm test` 和 `npm run test:team` 等离线回归入口，覆盖模型协议、任务循环、施工、移动、恢复和多进程协作。团队机制的回归分三层：`test-team-presets.mjs` 固化十种预设的校验、验收权持有者和提示词体积；`test-solo-strict.mjs` 保证没有团队时三道硬闸与单人提示词不变；`test-unified-mechanics.mjs` 用真实运行时、真实 team client 和真实建筑循环（只替换模型与世界）端到端跑通局部蓝图、覆盖、接力交接、全员 finish、超时兜底和带差异的判断式验收。观察改动的 `test-observation-choice.mjs` 覆盖不同任务的显式范围、恢复时保留记录、移动后直接设计、单格检查复用、等待用户后无需重复扫描、发布时拒绝现场冲突、旧状态兼容、未知格计数及纯聊天不扫描。测试使用模拟模型和模拟世界，不等同于真实 Minecraft 联调结果。

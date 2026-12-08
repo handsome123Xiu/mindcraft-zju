@@ -8,7 +8,7 @@
 
     npm run console
 
-浏览器打开 http://127.0.0.1:8787/benchmark 。填入 Minecraft 端口与沙面中心坐标。施工 Profile 统一作用于全队。视觉 Judge 选择支持图片输入的 Profile；未配置时，严格题可直接评分，其他题保留冻结证据等待补评。
+浏览器打开 http://127.0.0.1:8787/benchmark 。填入 Minecraft 端口与沙面中心坐标。施工 Profile 统一作用于全队。评分由裁判 agent 完成，必须选择支持图片输入的 Judge Profile；未配置或选择延后时，试验保留冻结证据等待补评，不产生分数。
 
 阿里云视觉 Judge 可从 `profiles/qwen3-vl-plus-judge.example.json` 复制为本地的 `profiles/qwen3-vl-plus-judge.json`。有专属兼容接口时在本地 Profile 填写 `model.url`。`DASHSCOPE_API_KEY` 从环境变量或本地 `keys.json` 读取。
 
@@ -36,10 +36,16 @@ CLI
 
 ## 任务与结果
 
-任务按 T01–T07 排列，范式依次为 pipeline、centralized、router、competitive、voting、debating、handoff、blackboard、swarm。每个试验格 96×96，间隔 8 格。矩阵坐标按完整 7×9 排列，选择子集、执行乱序和失败不会移动同批其它试验格。
+任务按 T01–T06 排列，范式依次为 pipeline、centralized、router、competitive、voting、debating、handoff、blackboard、swarm、parallel。每个试验格 96×96，间隔 8 格。矩阵坐标按完整 10×6 排列，选择子集、执行乱序和失败不会移动同批其它试验格。
 
-施工只收到自然语言题卡、尺寸和工位。蓝图由 Agent 生成。T01 按现场尺寸、材料、数量和实际登顶规则验收；其他题使用现场规则与必要的图像完成度检查。美学请求独立，按 ArtiMuse 改写的八项观察和一个整体分执行。自动画面从冻结世界以固定镜头渲染 Minecraft 方块模型与纹理。图像渲染失败时保留方块预览，待合格图像可用再评美学。步行证据来自 Mineflayer 以非飞行方式在冻结现场走通路径。
+工位按范式分配：competitive 的两位候选各用一个工位；swarm 与 parallel 的施工成员共用题卡给出的同一工位和原点（parallel 在同一工位上三案择优，swarm 在同一工位上各自发布局部蓝图，重叠处后写者胜出）；其余范式只有一个工位。
+
+施工只收到自然语言题卡、尺寸和工位。蓝图由 Agent 生成：共享蓝图不是前置，每个成员都可以自行发布局部蓝图并施工自己的部分；蓝图与现场或队友方块冲突时直接覆盖，被覆盖的格子标记为 superseded。验收由持有 finishGate 的成员判断整体建筑是否可接受后提交 finish，不再要求现场与蓝图零差异。
+
+评分由裁判 agent 完成：全部完成度评审项都交给独立的多模态 Judge 判分，机器规则分保留在 referenceChecks 中仅作参考，不参与计分。美学请求独立，按 ArtiMuse 改写的八项观察和一个整体分执行。自动画面从冻结世界以固定镜头渲染 Minecraft 方块模型与纹理。图像渲染失败时保留方块预览，待合格图像可用再评。步行证据来自 Mineflayer 以非飞行方式在冻结现场走通路径，作为裁判的参考证据之一。
+
+未配置 Judge 或选择延后评分时，试验保留冻结证据并进入 judge_pending，不产生分数。
 
 结果目录为 results/benchmark-v2。保留题卡、现场、步行、图像、用量和评审原始输出，可导出 P、A、S、时间、token、成本、MVPTP 和分层汇总。参考价按模型匹配，缓存字段缺测时该口径成本留空，可在试验前统一选择全输入未命中价估算。历史试验保存在原目录中。
 
-运行 npm run test:benchmark 验证矩阵、题卡、沙地规则、视觉接口格式、冻结现场评分和导出。
+运行 npm run test:benchmark 验证矩阵、题卡、沙地规则、视觉接口格式、冻结现场评分和导出。范式机制本身（局部蓝图、覆盖、接力交接、全员 finish 与超时兜底）由 `npm run test:team` 中的 `test-unified-mechanics.mjs` 端到端覆盖，使用脚本模型和模拟世界，不需要 Minecraft。
