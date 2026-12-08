@@ -214,14 +214,17 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
     // 汇总只用于验收参考与冲突可见性，不回写任何人的施工目标。
     // 还有施工任务在途（含尚未发布局部蓝图的接棒任务）时不汇总：
     // 汇总一旦出现，后续委托就会按"已有共享蓝图"的部件方式处理。
+    // 汇总只是参考：之后仍可按范围继续委托，也允许再次汇总。
+    // 真正发布过的共享蓝图（或 Benchmark 选定稿）不会被汇总覆盖。
     function aggregateIfSettled(state, run) {
-        if (run.assignment && run.spec.blueprintMode !== 'independent') return false;
+        if (run.assignment && (run.blueprintSource ?? 'shared') !== 'aggregate' && run.spec.blueprintMode !== 'independent') return false;
         const construction = runTasks(state, run).filter(t => !['blueprint_draft', 'acceptance'].includes(t.kind));
         const built = construction.filter(t => t.assignment);
         if (!built.length || !built.every(t => t.status === 'completed') || construction.some(t => !t.assignment && !terminal(t))) return false;
         const aggregate = aggregateAssignments(run.dimension, built);
         if (!aggregate) return false;
         run.assignment = aggregate;
+        run.blueprintSource = 'aggregate';
         run.design = { origin: run.origin, summary: '已完工的局部蓝图汇总' };
         run.blueprintVersion++; run.blueprintAt = now();
         return true;
@@ -626,7 +629,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (args.previousVersion !== run.blueprintVersion) throw new Error('蓝图版本已变化');
                     if (args.assignment?.dimension !== run.dimension) throw new Error('蓝图维度不匹配');
                     checklistParts({ assignment: args.assignment });
-                    run.assignment = args.assignment; run.design = args.design; run.blueprintVersion++;
+                    run.assignment = args.assignment; run.design = args.design; run.blueprintSource = 'shared'; run.blueprintVersion++;
                     run.blueprintAt = now();
                     delete run.parallel;
                     for (const task of Object.values(state.tasks)) if (task.runId === run.id && task.status === 'completed') task.status = 'superseded';
@@ -691,10 +694,12 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 if (method === 'delegate') {
                     requireRun();
                     if (run.paused) throw new Error('团队工程已暂停');
-                    // 尚无共享蓝图：按范围委托，接收者自行设计并发布自己的局部蓝图。
+                    // 工程里没有任何蓝图：只能按范围委托，接收者自行设计并发布自己的局部蓝图。
+                    // 只有完工后的汇总参考蓝图、且没有指定 partIds：同样按范围委托。
                     // 入口可以直接划范围；持任务的成员也可以把自己范围内的一块交给下一棒（接力）。
                     // 交接的只有范围和说明（总目标、当前进度、下一步），不转交任何蓝图格子。
-                    if (!run.assignment) {
+                    // 已发布的共享蓝图仍按 partIds 派单：漏填 partIds 会像以前一样报错，不会悄悄变成"自己设计"。
+                    if (!run.assignment || ((run.blueprintSource ?? 'shared') === 'aggregate' && !args.partIds?.length)) {
                         const parent = name === run.root ? null : requireTask();
                         if (!parent && name !== run.root) throw new Error('局部蓝图委托只能由工程入口发起');
                         const recipient = args.recipient;
@@ -702,7 +707,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         if (!canWork(run.spec, recipient)) throw new Error('任务接收者需要施工或范围内委托权限');
                         if (recipient === run.root || (parent && (recipient === parent.to || ancestorOwns(state, parent, recipient)))) throw new Error('不能委托给正在等待它的上级任务执行者或工程入口');
                         const region = args.scope?.region ? bounds(args.scope.region, '委托范围') : null;
-                        if (!region) throw new Error('尚无共享蓝图：请用 scope.region 指定该成员负责的范围，由其自行设计局部蓝图');
+                        if (!region) throw new Error('请用 scope.region 指定该成员负责的范围，由其自行设计局部蓝图');
                         // 持任务的成员只能交出自己被委托范围内的区域。
                         const ownRegion = parent?.scope?.region;
                         if (parent && (!ownRegion || !containsPosition(ownRegion, region.min) || !containsPosition(ownRegion, region.max))) throw new Error('不能委托自己施工范围以外的方块');
@@ -995,8 +1000,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     }
                     releaseTask(state, task); report(state, task, 'task_result');
                     if (task.status === 'completed') {
-                        if (task.kind === 'selected_construction') {
-                            run.assignment = task.assignment; run.design = task.design;
+                            if (task.kind === 'selected_construction') {
+                                run.assignment = task.assignment; run.design = task.design; run.blueprintSource = 'shared';
                             run.blueprintVersion++; run.blueprintAt = now();
                         } else aggregateIfSettled(state, run);
                         const acceptanceTaskId = handoffAcceptance(state, run, task);

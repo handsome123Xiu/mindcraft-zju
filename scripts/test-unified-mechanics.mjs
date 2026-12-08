@@ -101,13 +101,15 @@ function harness(spec, scripts, { finishTimeoutMs = 180000, onResult = () => {} 
 }
 
 // 入口脚本：建计划 → 依次登记委托 → 等待 → 取证 → 标 done → finish。
-function entry(delegations, summary = '整体建筑可接受') {
+// staggered：上一批委托全部结束后才登记下一批（用于"完工汇总后再追加委托"）。
+function entry(delegations, summary = '整体建筑可接受', { staggered = false } = {}) {
     return context => {
         const tasks = context.team.tasks;
         if (!context.plan.steps.length) return { action: 'update_plan', steps: [
             { id: 'dispatch', title: '按范围分工', success: '每位成员交付自己的范围' },
             { id: 'accept', title: '现场验收', success: '对照现场证据判断整体可接受' }] };
-        if (tasks.length < delegations.length) return { action: 'tool', name: 'delegate_task', args: delegations[tasks.length] };
+        if (tasks.length < delegations.length && !(staggered && tasks.some(task => !finished(task))))
+            return { action: 'tool', name: 'delegate_task', args: delegations[tasks.length] };
         if (!tasks.every(finished)) return { action: 'wait_for_team', reason: '等待成员交付' };
         if (!context.lastInspection?.project) return { action: 'tool', name: 'inspect_build', args: {} };
         if (context.plan.steps.some(step => step.status !== 'done')) return { action: 'update_plan', patch: true, steps: [
@@ -209,9 +211,39 @@ const material = (h, x) => h.world.blocks.get(key([x, 0, 0])) ?? 'air';
         const context = call('lead', 'context', { runId: 'run' });
         assert.deepEqual(context.sharedAssignment.blueprint.blocks.map(cell => cell.block), ['stone', 'stone', 'oak_planks', 'oak_planks', 'oak_planks'],
             '汇总参考蓝图的冲突格取后发布者');
+        // 汇总只是参考：之后仍可按范围追加委托（成员自己设计），也仍可按参考蓝图的部件派返修。
+        call('lead', 'delegate', { runId: 'run', key: 'north', recipient: 'builder_1', description: '追加一格', success: 'x=9 有台面', scope: { region: region(9, 9) } });
+        const extra = runtime.snapshot().tasks.find(task => task.key === 'north');
+        assert(extra.localBlueprint && extra.blueprintVersion === 0 && extra.partIds.length === 0, '完工汇总后仍可按范围追加委托');
+        const rework = call('lead', 'delegate', { runId: 'run', key: 'rework', recipient: 'builder_2', description: '返修东侧', success: '与参考蓝图一致',
+            partIds: ['part-2'], blueprintVersion: runtime.snapshot().runs[0].blueprintVersion });
+        assert.deepEqual(rework.partIds, ['part-2'], '参考蓝图的部件仍可按 partIds 派返修');
         assert.deepEqual(call('lead', 'overwrites', { runId: 'run' }).events.map(event => [event.before, event.after]), [['stone', 'oak_planks']],
             '交付与汇总都没有新增覆盖记录');
         assert.equal(call('lead', 'finish_run', { runId: 'run', summary: '可接受' }).status, 'completed');
+        assert.deepEqual(runtime.snapshot().tasks.filter(task => ['north', 'rework'].includes(task.key)).map(task => task.status), ['cancelled', 'cancelled'],
+            '工程结束时未开始的委托被取消');
+    } finally { runtime.close(); }
+}
+
+// R2. 真正发布过的共享蓝图仍按 partIds 派单：漏填 partIds 会报错，
+//     不会被悄悄当成"接收者自己设计局部蓝图"。
+{
+    const spec = TEAM_PRESETS.pipeline(['designer', 'builder', 'acceptor']);
+    const runtime = createTeamRuntime({ spec });
+    const sessions = {}, call = (name, method, args = {}) => runtime.request(name, sessions[name], method, args);
+    try {
+        for (const name of Object.keys(spec.agents)) { sessions[name] = runtime.connect(name); call(name, 'heartbeat', { status: 'idle', canAcceptTask: true }); }
+        call('designer', 'open_run', { id: 'run', request: '铺一段台面', owner: 'tester', origin: [0, 0, 0], dimension: 'overworld' });
+        call('designer', 'publish', { runId: 'run', previousVersion: 0, assignment: { version: 1, dimension: 'overworld',
+            blueprint: compileBlueprint({ shapes: [{ kind: 'box', part: 'row', min: [0, 0, 0], max: [3, 0, 0], block: 'stone' }] }, [0, 0, 0]) },
+            design: { summary: '台面', coverage: [], shapes: [], origin: [0, 0, 0] } });
+        assert.throws(() => call('designer', 'delegate', { runId: 'run', key: 'typo', recipient: 'builder', description: '铺台面', success: '四格石头',
+            scope: { region: region(0, 3) }, blueprintVersion: 1 }), /委托包含未知部件/, '共享蓝图已发布时必须带 partIds');
+        const task = call('designer', 'delegate', { runId: 'run', key: 'row', recipient: 'builder', description: '铺台面', success: '四格石头',
+            partIds: ['part-1'], blueprintVersion: 1 });
+        assert.deepEqual(task.partIds, ['part-1']);
+        assert.equal(runtime.snapshot().tasks[0].localBlueprint, undefined, '按共享蓝图派单的任务不是局部蓝图任务');
     } finally { runtime.close(); }
 }
 
@@ -371,6 +403,41 @@ function callEvents(h) {
         assert.deepEqual(h.seen.entry.find(context => context.lastInspection?.project).team.finishWaiting, ['entry']);
         assert.deepEqual(h.errors, []);
     } finally { release(); h.close(); }
+}
+
+// E. 第一波全部完工、参考蓝图已汇总之后，入口仍可按范围追加委托：
+//    新成员拿到的是不带蓝图的范围任务（不会把汇总蓝图当成自己的施工目标），自己设计并施工，
+//    完工后参考蓝图重新汇总，入口再对照证据 finish。
+{
+    const spec = TEAM_PRESETS.centralized();
+    let settledVersion = null;
+    const h = harness(spec, {
+        lead: { design: () => { throw new Error('入口不设计'); }, decide: entry([
+            { key: 'west', recipient: 'builder_1', description: '铺西侧', success: 'x=0..1 石头', scope: { region: region(0, 1) } },
+            { key: 'east', recipient: 'builder_2', description: '再铺东侧', success: 'x=2..3 橡木木板', scope: { region: region(2, 3) } }
+        ], '整体建筑可接受', { staggered: true }) },
+        builder_1: builder(() => row('stone', 0, 1)),
+        builder_2: builder(() => row('oak_planks', 2, 3))
+    }, { onResult: (result, h) => {
+        if (result.name === 'builder_1' && result.status === 'completed') settledVersion = h.run().blueprintVersion;
+    } });
+    try {
+        h.start('x=0..3 铺一条台面');
+        await h.until(() => h.run().status === 'completed', '第二波按范围追加并验收');
+        assert.equal(settledVersion, 1, '第一波完工时参考蓝图已经汇总');
+        assert.equal(h.taken.builder_2.blueprintVersion, 0, '追加的委托不带蓝图，新任务从版本 0 开始');
+        assert.equal(h.taken.builder_2.localBlueprint, true);
+        assert.equal(h.seen.builder_2[0].blueprint, null, '汇总蓝图没有被当成 builder_2 的施工目标');
+        assert.match(h.seen.lead.find(context => context.blueprint && context.team.tasks.length === 1).nextStep, /finish|inspect_build|update_plan/,
+            '第一波完工后入口已被引导去验收，但选择继续登记委托也照常生效');
+        assert.deepEqual([0, 1, 2, 3].map(x => material(h, x)), ['stone', 'stone', 'oak_planks', 'oak_planks']);
+        assert.equal(h.run().blueprintVersion, 2, '第二波完工后参考蓝图重新汇总');
+        const evidence = h.seen.lead.find(context => context.lastInspection?.project && context.team.tasks.length === 2);
+        assert.equal(evidence.lastInspection.blueprint.differenceCount, 0);
+        assert.equal(evidence.lastInspection.blueprint.total, 4, '验收对照的是两段合并后的参考蓝图');
+        assert.equal(h.results.find(result => result.name === 'lead' && result.status === 'completed').structuralVerification, 'machine_reported');
+        assert.deepEqual(h.errors, []);
+    } finally { h.close(); }
 }
 
 // C. 超时兜底：有人被通知后不表态。其余 finishGate 成员都提交后工程仍在等待，

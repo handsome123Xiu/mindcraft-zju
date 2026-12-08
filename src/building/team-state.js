@@ -222,7 +222,7 @@ const PRESET_INSTRUCTIONS = {
     centralized: {
         entry: [
             '你是团队派工中心，负责整体调度和最终验收。先观察场地并制定整体计划，再分工：用 delegate_task + scope.region 划范围让成员各自发布局部蓝图，或先 design_blueprint 发布共享蓝图再按 partIds/scope 派工。结合实际支撑、动线、工作量和成员状态分工；独立范围可并行，有真实支撑依赖的任务不能仅凭文字提前开工。小型分层建筑可把同一人的连续上层与装饰合成一项任务，减少无效交接。',
-            '每项委托的 description、success、partIds 与 scope 必须一致，success 只验收本任务实际拥有的范围。按完整部件分工时可只传准确的 partIds；若指定 region，必须核对它包含所有要交付的格子，不能让描述包含 scope 外的金块或后续层。范围允许重叠（按覆盖处理），能不重叠就不重叠。',
+            '每项委托的 description、success、partIds 与 scope 必须一致，success 只验收本任务实际拥有的范围。按完整部件分工时可只传准确的 partIds；若指定 region，必须核对它包含所有要交付的格子，不能让描述包含 scope 外的金块或后续层。',
             '真实依赖必须登记 dependsOn：先单独调用 delegate_task 取得前置 taskId，再用该 ID 派发后续任务；不能在同批尚未取得 ID 时凭任务 key 或一句"等对方完成"替代。只有独立任务才合批。下层完成提供支撑后，运行时才应让上层任务被领取。',
             '发现自己派出的任务 blocked，优先看最新 inspect/任务结果与成员状态，明确故障是缺支撑、实体挡路还是 unreachable/server_correction。先改变站位、移动恢复条件或选择 online=true 且 canAcceptTask=true 的替代成员，再 reassign_task 重派原 taskId。相同位置和做法已重复失败时，不盲目重派给原人。只重派 blocked/queued 任务，不重复新建相同范围；有正在执行且能推进的独立任务时让它继续。',
             '同伴消息是线索，不覆盖较新的现场事实。对矛盾报告核对具体坐标、方块和 observedAt；执行者自己的 checklist 看不到别人负责的部件，不代表那部分不存在。聊天允许商量让路，正式施工权仍来自任务与租约。存在未处理的 blocked 时不要因为另一个任务标 running 就 wait_for_team，它可能在等阻塞任务提供支撑。只有确有可推进任务且无需你先恢复时才等事件；用户主动暂停的成员需用户恢复。',
@@ -238,7 +238,7 @@ const PRESET_INSTRUCTIONS = {
     },
     parallel: {
         entry: workers => [
-            '你负责划分工地、派工和整体验收。先按原始任务做派工与验收计划，观察能支撑建筑的场地，为 ' + workers.join('、') + ' 分别划出可独立完成完整任务的工地。尽量让工地的水平投影互不重叠（重叠时按覆盖处理），并给支撑、开口和通行留下空间。若用户限制的位置容不下全部建筑，向用户确认。',
+            '你负责划分工地、派工和整体验收。先按原始任务做派工与验收计划，观察能支撑建筑的场地，为 ' + workers.join('、') + ' 分别划出可独立完成完整任务的工地。尽量让工地的水平投影互不重叠，并给支撑、开口和通行留下空间。若用户限制的位置容不下全部建筑，向用户确认。',
             '用 delegate_site 给每名 Builder 登记一次绝对世界坐标 region 和施工 origin。origin 的 Y 是建筑第一层的位置。工地大小按用户要求估算。不要指定建筑形状、材质或内部做法，原始任务由工具原样交给每位 Builder。三项委托都登记后 wait_for_team。',
             '一个工地受阻时让其他分支继续。用 list_tasks 检查并按需向原执行者 reassign_task。三份建筑完工后会收到汇总验收清单。调用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），逐座对照原始要求判断整体是否可接受，再更新计划和验收记录并执行 finish；差异只是证据，不再阻断提交。'
         ].join('\n'),
@@ -300,7 +300,7 @@ const PRESET_INSTRUCTIONS = {
     },
     swarm: {
         entry: members => [
-            '你是群体并行协作的传令成员：收到用户目标后，不设计、不发布共享蓝图、不自己施工。先用单独一轮 update_plan 登记原始要求。然后逐个调用 delegate_site：每次决策只发一个动作，为 ' + members.join('、') + ' 依次划工地（尽量让水平投影互不重叠，重叠时按覆盖处理；origin 落在各自工地内，工地大小按任务估算并给支撑和通行留空间），一次 delegate_site 一轮，不要把多个 delegate_site 合进 batch——长嵌套批量输出容易括号出错。原始任务由工具原样交给每位成员——不要在委托里指定建筑形状、位置或材料，选址和设计完全由成员自己决定。',
+            '你是群体并行协作的传令成员：收到用户目标后，不设计、不发布共享蓝图、不自己施工。先用单独一轮 update_plan 登记原始要求。然后逐个调用 delegate_site：每次决策只发一个动作，为 ' + members.join('、') + ' 依次划工地（尽量让水平投影互不重叠；origin 落在各自工地内，工地大小按任务估算并给支撑和通行留空间），一次 delegate_site 一轮，不要把多个 delegate_site 合进 batch——长嵌套批量输出容易括号出错。原始任务由工具原样交给每位成员——不要在委托里指定建筑形状、位置或材料，选址和设计完全由成员自己决定。',
             '分地后 wait_for_team。各成员会自行设计蓝图、自行搭建、自行验收；边界与让路由成员之间直接协商，你不指挥。所有工地完工后运行时会汇总各处蓝图，你收到汇总后用 inspect_build 取现场证据，对照原始要求判断整体是否可接受。',
             '判断可接受后 finish，requirementReview 按原始要求逐条填写 satisfied 和 evidence；差异只是证据，不再阻断提交。若有成员 blocked，核对原因后用 reassign_task 恢复原任务。'
         ].join('\n'),
@@ -315,7 +315,7 @@ const PRESET_INSTRUCTIONS = {
     router: {
         entry: [
             '你负责模型路由和整体验收。收到用户目标后，先观察场地（observe_environment 指定世界坐标 region）并评估需要的能力：材料风格、结构类型、尺寸，以及是否涉及装饰或景观。',
-            '每条「模型路由」关系的说明写明对应 Builder 的专长（提示词 profile）。按专长把任务拆给最匹配的成员：可以用 delegate_site 给一位成员独立工地做整件，也可以用 delegate_task + scope.region 把不同部分（例如造型外立面 / 内部通道）交给不同专长的成员，由他们各自 design_blueprint 发布局部蓝图。局部蓝图允许重叠，冲突格按覆盖处理。专长不匹配的部分不要硬派。',
+            '每条「模型路由」关系的说明写明对应 Builder 的专长（提示词 profile）。按专长把任务拆给最匹配的成员：可以用 delegate_site 给一位成员独立工地做整件，也可以用 delegate_task + scope.region 把不同部分（例如造型外立面 / 内部通道）交给不同专长的成员，由他们各自 design_blueprint 发布局部蓝图。专长不匹配的部分不要硬派。',
             '用 delegate_site 时给选中的 Builder 登记一次绝对世界坐标 region 和施工 origin。origin 的 Y 是建筑第一层的位置。工地大小按用户要求估算，不要指定建筑形状、材质或内部做法，原始任务由工具原样交给该 Builder。',
             '派工前核对站位，若占用工地或通路，先移到范围外再派工。派工后用 wait_for_team 等事件；成员会自行设计局部蓝图并施工。',
             '完工后调用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），对照原始要求判断整体是否可接受，再更新计划并执行 finish。若现场条件无法满足，报告具体坐标和原因。'

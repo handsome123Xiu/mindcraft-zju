@@ -10,7 +10,7 @@ const SOLO_RULES = {
 };
 const TEAM_FINISH = 'each requirement needs a satisfied review with evidence. Team acceptance is judged: inspect_build returns site evidence and you decide whether the overall build is acceptable; differences never block finish. The run ends when every finishGate member has submitted finish (timeout abstains).';
 // 十种范式共用同一套机制：只在运行时说明一次，预设职责说明只写各自的流程。
-const TEAM_MECHANICS = 'TEAM MECHANICS (all paradigms; overrides earlier flow text): any member may publish a local blueprint for its own scope — delegate with scope.region (not partIds) when no shared blueprint exists; task holders may do the same within their own region. Overlaps are overwrites: the later writer wins (dig, then place; logged). A cell a teammate overwrote since your blueprint is superseded — gone from your differences; never dig it back.';
+const TEAM_MECHANICS = 'TEAM MECHANICS (all paradigms; overrides earlier flow text): any member may publish a local blueprint for its own scope — delegate with scope.region (not partIds) until a shared blueprint is published (a reference aggregate of finished local blueprints does not count); task holders may do the same within their own region. Overlaps are overwrites: the later writer wins (dig, then place; logged). A cell a teammate overwrote since your blueprint is superseded — gone from your differences; never dig it back.';
 
 const CORE = `You operate a Minecraft observe-plan-act-check loop. Reply in Chinese.
 Construction order is fixed: assess evidence -> update_plan (whole plan first) -> design_blueprint -> inspect/act -> verify. design_blueprint is rejected until the plan exists.
