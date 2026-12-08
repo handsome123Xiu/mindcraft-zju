@@ -38,16 +38,20 @@ let published = 0;
 const tools = createBuildingTools({ world, job, checkpoint: async () => {},
     team: { runtime: true, self: 'lead', spec: () => TEAM_PRESETS.centralized(['lead','a','b']), publish: async () => { published++; return { assignmentVersion: 1 }; } },
     design: async () => ({ blueprint, shapes, summary: 'two cakes', coverage: [{ requirementId: 'goal', evidence: 'two separate volumes' }] }) });
-blocks.set('0,0,0', 'sandstone');
+// 团队工程：目标格已有方块不再拒绝发布（覆盖语义，施工时先 dig 再 place），只有未加载格仍被拒绝。
+blocks.set('0,0,0', null);
 await assert.rejects(tools.useSkill('design_blueprint', {}), error => error.code === 'SITE_CONFLICT' && error.expected.conflictCount === 1);
 assert.equal(published, 0);
 assert.equal(job.assignment, undefined, 'failed preflight must not publish/mutate assignment');
-assert.equal(blocks.get('0,0,0'), 'sandstone');
-blocks.set('0,0,0', null);
-await assert.rejects(tools.useSkill('design_blueprint', {}), error => error.code === 'SITE_CONFLICT');
-blocks.delete('0,0,0'); blocks.set('8,0,0', 'sandstone');
+blocks.set('0,0,0', 'sandstone'); blocks.set('8,0,0', 'sandstone');
 await tools.useSkill('design_blueprint', {});
-assert.equal(published, 1, 'an existing structure in the gap is preserved');
+assert.equal(published, 1, 'occupied target cells and a structure in the gap never block a team publication');
+// 单人任务保持严格：目标格已有方块即拒绝发布，行为与改造前一致。
+const soloTools = createBuildingTools({ world, checkpoint: async () => {},
+    job: { ...job, assignment: undefined, assignmentVersion: 0, placed: {}, removed: {} }, design: async () => ({ blueprint, shapes, summary: 'two cakes',
+        coverage: [{ requirementId: 'goal', evidence: 'two separate volumes' }] }) });
+blocks.delete('8,0,0');
+await assert.rejects(soloTools.useSkill('design_blueprint', {}), error => error.code === 'SITE_CONFLICT' && error.expected.conflictCount === 1);
 assert.equal((await tools.call('get_tool_help', { name: 'design_blueprint' })).name, 'design_blueprint');
 blocks.set('0,0,0', 'sandstone');
 const repair = inspectPart(job, world, 'part-1').suggestions.actions[0];

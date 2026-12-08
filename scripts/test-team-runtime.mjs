@@ -72,7 +72,9 @@ const scoped = task => ({ runId: task.runId, taskId: task.id, token: task.token,
         assert(call('lead', 'inbox').some(m => m.kind === 'task_result' && m.payload.taskId === first.taskId));
         const next = call('beta', 'take_task');
         assert.deepEqual(next.task.partIds, ['part-2']);
-        assert.throws(() => call('lead', 'finish_run', { runId: 'run' }), /未完成/);
+        // 判断式验收：finish 由持有 finishGate 的成员决定，不再被未完成的子任务阻断；
+        // 验收权本身仍是硬限制——没有 finishGate 的施工成员不能结束工程。
+        assert.throws(() => call('beta', 'finish_run', { runId: 'run' }), /全局验收权限/);
         call('beta', 'task_result', { ...scoped(next.task), status: 'completed', summary: 'verified', evidence: [{ partId: 'part-2', total: 1, remaining: 0 }] });
         call('lead', 'finish_run', { runId: 'run' });
     } finally { runtime.close(); }
@@ -277,7 +279,9 @@ try {
             await new Promise(resolve => setTimeout(resolve, 20));
         }
         assert.equal(saved.status, 'completed');
-        assert.equal(saved.result.structuralVerification, 'machine_verified');
+        // 团队工程是判断式验收：机器只提供现场证据（machine_reported），由验收者决定是否 finish。
+        assert.equal(saved.result.structuralVerification, 'machine_reported');
+        assert.equal(saved.result.semanticVerification, 'model_reported');
         if (scenario === 'polling') assert(saved.modelRequests < 30, 'polling coordinator must suspend and finish within budget');
         else assert(saved.events.some(event => event.name === 'wait_for_team'));
     } finally { await supervisor.stop(); supervisor.close(); worldDb.close(); }

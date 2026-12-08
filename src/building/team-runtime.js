@@ -6,11 +6,11 @@ import { openTeamStore } from './team-store.js';
 import { validateTeamSpec, capabilities, actionAllowed, edgeAllows, isReadOnlyFinisher } from './team-state.js';
 export { edgeAllows } from './team-state.js';
 import { checklistParts } from './checklist.js';
-import { bounds, coordinates, prepareAssignment } from './blueprint.js';
-import { partitionBuilding, independentBuilding, containsPosition, enclosingBounds } from './parallel-building.js';
+import { bounds, coordinates } from './blueprint.js';
+import { partitionBuilding, aggregateAssignments, containsPosition, enclosingBounds } from './parallel-building.js';
 import { normalizeScope, scopedParts, taskScope, scopeSummary } from './task-scope.js';
 
-const initial = () => ({ runs: {}, tasks: {}, claims: {}, messages: [], proposals: {} });
+const initial = () => ({ runs: {}, tasks: {}, claims: {}, messages: [], proposals: {}, writes: {} });
 const terminal = task => ['completed', 'cancelled', 'superseded'].includes(task.status);
 const dependencies = task => [...task.dependsOn, ...(task.supportTasks ?? [])];
 const faces = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
@@ -24,7 +24,7 @@ export function entryAgent(spec) {
 
 // The console owns one runtime. Children never write shared JSON state. A run
 // pins its topology; editing the canvas affects the next team launch/run.
-export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, leaseMs = 15000, taskClaimTimeoutMs = 15000, onEvent = () => {}, pauseOnRestore = false, archiveLegacyRuns = false }) {
+export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, leaseMs = 15000, taskClaimTimeoutMs = 15000, finishTimeoutMs = 180000, onEvent = () => {}, pauseOnRestore = false, archiveLegacyRuns = false }) {
     const validation = validateTeamSpec(spec);
     if (!validation.ok) throw new Error(validation.errors.join('；'));
     spec = structuredClone(spec);
@@ -64,16 +64,19 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         (['blocked', 'queued'].includes(task.status) ? '请使用 reassign_task(taskId, recipient) 重派原任务，不要重复 delegate_task' : '请查看 list_tasks，不能重复委托已有范围');
     const partCache = new Map();
     const scopeCache = new Map();
+    const supersededCache = new Map();
     const parts = (run, task) => {
-        const assignment = task?.site ? task.assignment : run.assignment;
+        // 局部蓝图优先：任务自带 assignment 时只看自己的局部，不再回落到团队共享蓝图。
+        const assignment = task?.assignment ?? run.assignment;
         if (!assignment) return [];
-        const cacheKey = task?.site ? run.id + ':' + task.id + ':' + task.blueprintVersion : run.id + ':' + run.blueprintVersion;
+        const cacheKey = task?.assignment ? run.id + ':' + task.id + ':' + task.blueprintVersion : run.id + ':' + run.blueprintVersion;
         if (!partCache.has(cacheKey)) partCache.set(cacheKey, checklistParts({ assignment, removed: {} })
             .map(part => ({ ...part, keys: new Set(part.cells.map(cell => cell.pos.join(','))) })));
         return partCache.get(cacheKey);
     };
     let current, closed = false;
     const key = (run, partId, task) => `${run.id}:${task?.blueprintVersion ?? run.blueprintVersion}:${partId}${task ? ':task:' + task.id : ''}`;
+    // full=true 是任务终结时的整体验收范围（含已转给下级协作的格子）。
     const taskParts = (run, task, full = false) => {
         const cacheKey = `${task.id}:${task.blueprintVersion}:${task.scopeRevision ?? 0}:${full}`;
         if (!scopeCache.has(cacheKey)) scopeCache.set(cacheKey, scopedParts(parts(run, task), task.partIds, taskScope(task, full))
@@ -125,8 +128,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
     const publicTask = ({ token, finishedToken, scope, workScope, signature, assignment, design, ...task }) => ({ ...task,
         ...(design?.summary ? { designSummary: design.summary } : {}),
         scope: scopeSummary(scope), workScope: scopeSummary(workScope ?? scope) });
-    const taskRun = (run, task) => task.site ? { ...run, origin: task.site.origin, assignment: task.assignment ?? null,
-        design: task.design ?? null, blueprintVersion: task.blueprintVersion } : run;
+    // 局部蓝图任务在发布前没有自己的蓝图：报任务自己的版本（0），不借用团队蓝图的版本。
+    const taskRun = (run, task) => task?.site || task?.assignment || task?.localBlueprint ? { ...run, origin: task.site?.origin ?? run.origin, assignment: task.assignment ?? null,
+        design: task.design ?? null, blueprintVersion: task.blueprintVersion ?? 0 } : run;
     const runTasks = (state, run) => Object.values(state.tasks).filter(task => task.runId === run.id);
     const parallelDrafts = (state, run) => runTasks(state, run).filter(task => task.kind === 'blueprint_draft');
     const draftHeader = task => ({ id: task.id, author: task.to, status: task.status, version: task.blueprintVersion,
@@ -137,29 +141,92 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         const task = { id: randomUUID(), runId: run.id, from: run.root, to, kind, site,
             scope: { region: site.region }, partIds: draft?.partIds ?? [], dependsOn: [],
             blueprintVersion: draft?.blueprintVersion ?? 0, description: run.request,
-            success: kind === 'blueprint_draft' ? '提交一份覆盖整道题的蓝图' :
-                kind === 'swarm_construction' ? '仅施工并核验你自主设计的局部' : '按获选蓝图施工并核验全部目标',
+            success: kind === 'blueprint_draft' ? '提交一份覆盖整道题的蓝图' : '按获选蓝图施工并核验全部目标',
             status: 'queued', attempt: 0, createdAt: now(),
             ...(draft ? { assignment: draft.assignment, design: draft.design, draftId: draft.id } : {}) };
         state.tasks[task.id] = task;
         return task;
     }
-    function checkSwarmCells(state, run, task, assignment) {
+    // 局部蓝图之间允许重叠：冲突格在施工时按覆盖处理，这里只守合计方量上限。
+    function checkLocalBudget(state, run, task, assignment) {
         const peers = runTasks(state, run).filter(other => other.id !== task.id && other.assignment);
         const total = peers.reduce((n,other)=>n+other.assignment.blueprint.blocks.length, assignment.blueprint.blocks.length);
         if (run.spec.blockLimit && total > run.spec.blockLimit)
             throw new Error('所有局部合计 ' + total + ' 格，超过同一作品上限 ' + run.spec.blockLimit + ' 格，请缩小自己的局部');
-        const occupied = new Map(peers.flatMap(other => prepareAssignment(other.assignment).expected)
-            .map(({pos,block}) => [pos.join(','),block]));
-        const conflicts = prepareAssignment(assignment).expected.filter(({pos,block}) => {
-            const current = occupied.get(pos.join(','));
-            return current !== undefined && (current !== 'air' || block !== 'air');
-        });
-        if (conflicts.length) throw new Error('自己的局部有 ' + conflicts.length + ' 格与既有占用冲突。请重新观察并调整。示例坐标：' +
-            conflicts.slice(0,4).map(({pos})=>pos.join(',')).join(' / '));
     }
-    const publicProposal = ({ scope, sourceToken, signature, ...proposal }) => ({ ...proposal, scope: scopeSummary(scope) });
-    function allocation(state, run) {
+    // 写入留痕：格 -> 最后写入者。用于"被覆盖方停止返修"与验收证据。
+    // 覆盖事件记录 坐标 / 原材料 / 新材料 / 执行者；"先 dig 再 place"算一次覆盖，以最终材料为准。
+    function noteWrites(state, run, name, task, writes) {
+        const ledger = (state.writes[run.id] ??= {});
+        let recorded = 0;
+        for (const { pos, block } of writes) {
+            const key = pos.join(','), previous = ledger[key];
+            const entry = { by: name, at: now(), block, taskId: task?.id ?? null };
+            ledger[key] = entry;
+            if (previous && previous.by !== name) {
+                run.overwrites = [...(run.overwrites ?? []), { pos: [...pos], by: name, previousBy: previous.by,
+                    before: previous.block ?? null, after: block, at: entry.at }].slice(-2000);
+                // 拆掉队友方块的这一步先记为 air，等同一执行者放上新材料后回填。
+                entry.pendingOverwrite = block === 'air';
+                recorded++;
+            } else if (previous?.pendingOverwrite && previous.by === name && block !== 'air') {
+                for (let index = (run.overwrites ?? []).length - 1; index >= 0; index--) {
+                    const event = run.overwrites[index];
+                    if (event.pos.join(',') === key && event.by === name && event.after === 'air') {
+                        event.after = block; event.at = entry.at;
+                        break;
+                    }
+                }
+                entry.pendingOverwrite = false;
+            }
+        }
+        return recorded;
+    }
+    // 被队友覆盖的格子：自己负责范围内、自己先写过、之后被队友改写的格。
+    // 只看覆盖事件（previousBy === name），队友首次写入的格子不算覆盖。
+    function supersededCells(state, run, name, task) {
+        const events = run.overwrites ?? [];
+        const since = task?.blueprintAt ?? run.blueprintAt ?? null;
+        if (!events.length || since == null) return [];
+        // 任务自带局部蓝图时范围就是自己的局部蓝图；否则是委托的整体验收范围。
+        const keys = new Set((task ? taskParts(run, task, true) : parts(run)).flatMap(part => part.cells.map(cell => cell.pos.join(','))));
+        const result = new Map();
+        for (const event of events) {
+            const key = event.pos.join(',');
+            if (event.previousBy !== name || event.by === name || event.at <= since || !keys.has(key)) continue;
+            result.set(key, { pos: [...event.pos], by: event.by, at: event.at, block: event.after });
+        }
+        return [...result.values()];
+    }
+    // 被队友覆盖的格子（键集合）。大范围放置会逐格调用 assert_write，这里按覆盖日志的版本缓存。
+    const supersededKeysFor = (state, run, name, task) => {
+        const events = run.overwrites ?? [];
+        if (!events.length) return new Set();
+        const head = events[0];
+        const cacheKey = [run.id, name, task?.id ?? '-', task?.blueprintAt ?? run.blueprintAt ?? '-', events.length,
+            head.pos.join(','), head.at, head.previousBy].join(':');
+        if (!supersededCache.has(cacheKey)) supersededCache.set(cacheKey,
+            new Set(supersededCells(state, run, name, task).map(cell => cell.pos.join(','))));
+        return supersededCache.get(cacheKey);
+    };
+    const finishHolders = run => Object.keys(run.spec.agents).filter(agent => capabilities(run.spec, agent).finishGate);
+    // 局部蓝图全部完工后汇总成一份整体参考蓝图（冲突格按后发布者胜出）。
+    // 汇总只用于验收参考与冲突可见性，不回写任何人的施工目标。
+    // 还有施工任务在途（含尚未发布局部蓝图的接棒任务）时不汇总：
+    // 汇总一旦出现，后续委托就会按"已有共享蓝图"的部件方式处理。
+    function aggregateIfSettled(state, run) {
+        if (run.assignment && run.spec.blueprintMode !== 'independent') return false;
+        const construction = runTasks(state, run).filter(t => !['blueprint_draft', 'acceptance'].includes(t.kind));
+        const built = construction.filter(t => t.assignment);
+        if (!built.length || !built.every(t => t.status === 'completed') || construction.some(t => !t.assignment && !terminal(t))) return false;
+        const aggregate = aggregateAssignments(run.dimension, built);
+        if (!aggregate) return false;
+        run.assignment = aggregate;
+        run.design = { origin: run.origin, summary: '已完工的局部蓝图汇总' };
+        run.blueprintVersion++; run.blueprintAt = now();
+        return true;
+    }
+    const publicProposal = ({ scope, sourceToken, signature, ...proposal }) => ({ ...proposal, scope: scopeSummary(scope) });    function allocation(state, run) {
         if (!run.assignment || run.spec.blueprintMode === 'independent') return [];
         const owned = new Set();
         for (const task of Object.values(state.tasks)) {
@@ -186,7 +253,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         recipients.delete(task.to);
         for (const to of recipients) notify(state, run, task.to, to, kind, {
             taskId: task.id, status: task.status,
-            ...(run.spec.benchmarkWork==='swarm' ? {} : { partIds:task.partIds, summary:task.summary??task.reason??'', ...detail })
+            partIds: task.partIds, summary: task.summary ?? task.reason ?? '', ...detail
         });
     };
     function releaseTask(state, task) {
@@ -234,8 +301,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
             dependsOn: Object.values(state.tasks).filter(task => task.runId === run.id &&
                 task.blueprintVersion === run.blueprintVersion && task.kind !== 'acceptance' &&
                 !['cancelled', 'superseded'].includes(task.status)).map(task => task.id),
-            description: '全场只读验收：对照原始要求及当前共享蓝图核验全部部件与预留空位，零差异后执行 finish。',
-            success: '全场核验零差异，原始要求逐项确认，完成验收计划并 finish',
+            description: '全场只读验收：用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），对照原始要求判断整体建筑是否可接受，可接受就执行 finish。',
+            success: '现场取证后判断整体可接受，原始要求逐项确认，并 finish',
             status: 'queued', attempt: 0, createdAt: now() };
         state.tasks[task.id] = task;
         return task.id;
@@ -243,6 +310,14 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
 
     function recover(state) {
         for (const [id, claim] of Object.entries(state.claims)) if (claim.expiresAt <= now()) delete state.claims[id];
+        // 验收兜底：已有成员提交 finish，超时后未表态的 finishGate 成员视为弃权。
+        for (const run of Object.values(state.runs)) {
+            if (run.status !== 'active' || !run.finishVotes || run.finishDeadline == null || now() < run.finishDeadline) continue;
+            const abstained = finishHolders(run).filter(agent => !run.finishVotes[agent]);
+            endRun(state, run, 'completed', abstained.length
+                ? '验收超时兜底：' + abstained.join('、') + ' 未在期限内表态，视为弃权'
+                : '验收超时兜底');
+        }
         for (const task of Object.values(state.tasks)) {
             if (task.status !== 'running') continue;
             if (task.leaseUntil > now() && taskParts(state.runs[task.runId], task).every(part => state.claims[key(state.runs[task.runId], part.id, task)]?.token === task.token)) continue;
@@ -293,6 +368,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
     // A restarted supervisor cannot assume a previous worker still owns work.
     current = store.transaction('runtime', initial(), state => {
         state.proposals ??= {};
+        state.writes ??= {};
         for (const old of oldRuns) endRun(state, state.runs[old.id], 'cancelled', '用户开始新版工程，保留旧版历史记录');
         if (pauseOnRestore) for (const run of Object.values(state.runs)) if (run.status === 'active') run.paused = true;
         for (const proposal of Object.values(state.proposals)) if (['proposed', 'accepted'].includes(proposal.status)) proposal.status = 'expired';
@@ -306,7 +382,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
     function mutate(fn) {
         let changed;
         try { changed = store.transaction('runtime', initial(), state => { recover(state); return { state, result: fn(state) }; }); }
-        catch (error) { partCache.clear(); scopeCache.clear(); throw error; }
+        catch (error) { partCache.clear(); scopeCache.clear(); supersededCache.clear(); throw error; }
         const { state, result } = changed;
         current = state;
         onEvent();
@@ -350,6 +426,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 shared: run.assignment ?? null,
                 sites: runTasks(current,run).filter(task => task.site && task.kind !== 'blueprint_draft')
                     .map(({ to, site, assignment }) => ({ to, site, assignment: assignment ?? null })),
+                // 局部蓝图：成员自行发布、不绑定工位的任务蓝图，同样属于本次声明的作品范围。
+                locals: runTasks(current,run).filter(task => !task.site && task.assignment && task.kind !== 'blueprint_draft')
+                    .map(({ id, to, kind, status, assignment }) => ({ id, to, kind, status, assignment })),
                 ...(run.spec.benchmarkWork==='parallel' ? { parallelDrafts: parallelDrafts(current,run).map(task=>({
                     ...draftHeader(task), assignment:task.assignment??null, design:task.design??null
                 })), selection:run.parallelSelection??null } : {}),
@@ -370,7 +449,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 peer.status = args.status ?? 'idle';
                 peer.canAcceptTask = args.canAcceptTask === true;
             }
-            const readOnly = ['peers', 'context', 'claims', 'assert_write', 'inbox', 'blackboard_read', 'blackboard_wait', 'blackboard_draft_context'].includes(method);
+            const readOnly = ['peers', 'context', 'claims', 'assert_write', 'inbox', 'blackboard_read', 'blackboard_wait', 'blackboard_draft_context', 'superseded', 'overwrites'].includes(method);
             const execute = readOnly ? fn => structuredClone(fn(current)) : mutate;
             return execute(state => {
                 const run = args.runId && state.runs[args.runId];
@@ -380,9 +459,6 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     message: args.recipient ? 'send_message' : 'broadcast' }[method];
                 if (permission && !actionAllowed(run?.spec ?? spec, name, permission).allowed) throw new Error('权限不足：' + permission + '；请调整协作方案或由用户修改权限');
                 const independent = run?.spec.blueprintMode === 'independent';
-                if (independent && ['delegate', 'prepare_parallel', 'propose_share', 'respond_share', 'commit_share'].includes(method)) {
-                    throw new Error('独立蓝图工程通过 delegate_site 分配工地');
-                }
                 const requireRun = () => {
                     if (!run || !run.spec.agents[name] || run.status !== 'active') throw new Error('工程不存在或已结束');
                     return run;
@@ -391,7 +467,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     requireRun();
                     const task = state.tasks[args.taskId];
                     if (!task || task.runId !== run.id || task.to !== name || task.status !== 'running' ||
-                        task.token !== args.token || (!task.site && task.blueprintVersion !== run.blueprintVersion)) throw new Error('任务或执行租约已失效');
+                        task.token !== args.token || (!task.site && !task.assignment && !task.localBlueprint && task.blueprintVersion !== run.blueprintVersion)) throw new Error('任务或执行租约已失效');
                     return task;
                 };
                 if (method.startsWith('blackboard_')) {
@@ -413,8 +489,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         const opened = state.runs[id] = { id, root: name, owner: text(args.owner, '用户', 16),
                             request: text(args.request, '工程目标'), origin: coordinates(args.origin, '施工原点'),
                             dimension: text(args.dimension, '维度', 100), spec, status: 'active', blueprintVersion: 0 };
-                        if (spec.benchmarkWork) for (const member of Object.keys(spec.agents).filter(member=>member!==name))
-                            queueBenchmarkSite(state,opened,member,spec.benchmarkWork==='swarm'?'swarm_construction':'blueprint_draft');
+                        if (spec.benchmarkWork === 'parallel') for (const member of Object.keys(spec.agents).filter(member=>member!==name))
+                            queueBenchmarkSite(state,opened,member,'blueprint_draft');
                     }
                     const opened=state.runs[id];
                     if (blackboardEnabled(opened.spec) && !opened.blackboard) {
@@ -427,12 +503,12 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 if (method === 'context') {
                     requireRun();
                     const task = args.taskId ? requireTask() : null;
-                    const view = task?.site ? task : independent && name !== run.root ? {} : run;
+                    // 持任务的成员只看自己的局部蓝图；团队共享蓝图只作为只读摘要提供。
+                    // 按范围委托、尚未发布局部蓝图的任务同样不把团队蓝图当成自己的施工目标。
+                    const view = task?.assignment || task?.site ? task
+                        : (independent || task?.localBlueprint) && name !== run.root ? {} : run;
                     const tasks=runTasks(state,run);
-                    const privateSwarm=run.spec.benchmarkWork==='swarm';
-                    const visibleTasks=privateSwarm ? (name===run.root?tasks.map(({id,to,status,attempt})=>({id,to,status,attempt,dependsOn:[]})):
-                        task?[publicTask(task)]:[]) : tasks.map(publicTask);
-                    return { ...(blackboardPermission(run.spec,name,'read_blackboard') ? {blackboard:boardDigest(run)} : {}), tasks:visibleTasks,
+                    return { ...(blackboardPermission(run.spec,name,'read_blackboard') ? {blackboard:boardDigest(run)} : {}), tasks:tasks.map(publicTask),
                         ...(run.spec.benchmarkWork==='parallel' && name===run.root ? {
                             parallelReview:{drafts:parallelDrafts(state,run).map(draftHeader),selection:run.parallelSelection??null}
                         } : {}),
@@ -440,6 +516,13 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         ...(view.assignment ? { blueprint: { version: view.blueprintVersion,
                             bounds: view.assignment.blueprint.bounds, blocks: view.assignment.blueprint.blocks.length },
                             sharedAssignment: view.assignment, sharedDesign: view.design } : {}),
+                        ...(view !== run && run.assignment ? { teamBlueprint: { version: run.blueprintVersion,
+                            bounds: run.assignment.blueprint.bounds, blocks: run.assignment.blueprint.blocks.length,
+                            summary: run.design?.summary ?? null } } : {}),
+                        ...(run.overwrites?.length ? { overwrites: run.overwrites.slice(-20) } : {}),
+                        ...(run.finishVotes ? { finishVotes: Object.keys(run.finishVotes),
+                            finishWaiting: finishHolders(run).filter(agent => !run.finishVotes[agent]),
+                            finishDeadline: run.finishDeadline ?? null } : {}),
                         proposals: Object.values(state.proposals).filter(p => p.runId === run.id).map(publicProposal),
                         currentTask: task && taskForWorker(task),
                         paused: run.paused ?? false, blueprintVersion: view.blueprintVersion ?? 0, peers: Object.keys(run.spec.agents).map(peerState) };
@@ -474,12 +557,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         if (!isDeepStrictEqual(existing.site, { origin, region })) throw new Error(to + ' 已经分配了工地');
                         return { taskId: existing.id, recipient: to, site: existing.site, status: existing.status };
                     }
-                    for (const task of tasks) {
-                        const other = task.site.region;
-                        if ([0, 2].every(i => region.min[i] <= other.max[i] && other.min[i] <= region.max[i])) {
-                            throw new Error('工地的水平投影与 ' + task.to + ' 重叠');
-                        }
-                    }
+                    // 工地之间允许水平投影重叠：多人可以在同一片区域各做自己的部分，
+                    // 冲突格在施工时按覆盖处理。
                     if (Math.hypot(...run.origin.map((n, i) => Math.max(Math.abs(n - region.min[i]), Math.abs(n - region.max[i])))) > 256) {
                         throw new Error('工地超出工程原点周围 256 格的范围');
                     }
@@ -498,7 +577,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (blockLimit && (args.assignment?.blueprint?.blocks?.length ?? 0) > blockLimit) {
                         throw new Error('蓝图方块数 ' + args.assignment.blueprint.blocks.length + ' 超过上限 ' + blockLimit + '，请缩小设计');
                     }
-                    if (independent) {
+                    // 局部蓝图：任何持有施工任务的成员都可以发布或修订自己的局部蓝图，
+                    // 不再要求先有团队共享蓝图。局部之间允许重叠，冲突格在施工时按覆盖处理。
+                    if (independent || args.taskId) {
                         const saved = state.tasks[args.taskId];
                         if (saved?.runId === run.id && saved.to === name && saved.kind === 'blueprint_draft' &&
                             saved.status === 'completed' && args.token && saved.finishedToken === args.token &&
@@ -506,30 +587,34 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                             return { assignmentVersion:saved.blueprintVersion, draftSubmitted:true, draftId:saved.id };
                         const task = requireTask();
                         if (run.paused) throw new Error('团队工程已暂停');
-                        if (task.assignment) {
-                            if (args.previousVersion === 0 && isDeepStrictEqual(args.assignment, task.assignment) && isDeepStrictEqual(args.design, task.design)) {
-                                return { assignmentVersion: task.blueprintVersion, currentTask: taskForWorker(task) };
-                            }
-                            throw new Error('本工地已有发布的蓝图');
-                        }
-                        if (args.previousVersion !== 0) throw new Error('蓝图版本已变化');
                         if (args.assignment?.dimension !== run.dimension || args.assignment.region != null) throw new Error('需要当前维度的完整蓝图');
-                        if (!isDeepStrictEqual(args.design?.origin, task.site.origin)) throw new Error('设计原点必须使用工地原点');
-                        const blueprintBounds = bounds(args.assignment.blueprint?.bounds, '蓝图边界');
-                        if (!containsPosition(task.site.region, blueprintBounds.min) || !containsPosition(task.site.region, blueprintBounds.max)) {
-                            throw new Error('蓝图及预留空位必须在自己的工地内');
+                        if (task.assignment && args.previousVersion === task.blueprintVersion &&
+                            isDeepStrictEqual(args.assignment, task.assignment) && isDeepStrictEqual(args.design, task.design)) {
+                            return { assignmentVersion: task.blueprintVersion, currentTask: taskForWorker(task) };
                         }
-                        if (task.kind === 'swarm_construction') checkSwarmCells(state,run,task,args.assignment);
+                        if (args.previousVersion !== (task.blueprintVersion ?? 0)) throw new Error('蓝图版本已变化');
+                        if (task.site) {
+                            if (!isDeepStrictEqual(args.design?.origin, task.site.origin)) throw new Error('设计原点必须使用工地原点');
+                        }
+                        const region = task.site?.region ?? task.scope?.region;
+                        if (region) {
+                            const blueprintBounds = bounds(args.assignment.blueprint?.bounds, '蓝图边界');
+                            if (!containsPosition(region, blueprintBounds.min) || !containsPosition(region, blueprintBounds.max)) {
+                                throw new Error('蓝图及预留空位必须在自己被委托的范围内');
+                            }
+                        }
+                        checkLocalBudget(state, run, task, args.assignment);
                         task.partIds = checklistParts({ assignment: args.assignment }).map(part => part.id);
                         task.assignment = args.assignment;
                         task.design = args.design;
-                        task.blueprintVersion = 1;
+                        task.blueprintVersion = (task.blueprintVersion ?? 0) + 1;
+                        task.blueprintAt = now();
                         if (task.kind === 'blueprint_draft') {
                             task.status='completed';
                             task.finishedToken=task.token;
                             releaseTask(state,task);
                             report(state,task,'task_result');
-                            return { assignmentVersion:1,draftSubmitted:true,draftId:task.id };
+                            return { assignmentVersion:task.blueprintVersion,draftSubmitted:true,draftId:task.id };
                         }
                         leaseTask(state, run, task, session);
                         return { assignmentVersion: task.blueprintVersion, currentTask: taskForWorker(task) };
@@ -542,6 +627,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (args.assignment?.dimension !== run.dimension) throw new Error('蓝图维度不匹配');
                     checklistParts({ assignment: args.assignment });
                     run.assignment = args.assignment; run.design = args.design; run.blueprintVersion++;
+                    run.blueprintAt = now();
                     delete run.parallel;
                     for (const task of Object.values(state.tasks)) if (task.runId === run.id && task.status === 'completed') task.status = 'superseded';
                     return { assignmentVersion: run.blueprintVersion };
@@ -605,7 +691,43 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 if (method === 'delegate') {
                     requireRun();
                     if (run.paused) throw new Error('团队工程已暂停');
-                    if (!run.assignment || args.blueprintVersion !== run.blueprintVersion) throw new Error('请先发布当前蓝图');
+                    // 尚无共享蓝图：按范围委托，接收者自行设计并发布自己的局部蓝图。
+                    // 入口可以直接划范围；持任务的成员也可以把自己范围内的一块交给下一棒（接力）。
+                    // 交接的只有范围和说明（总目标、当前进度、下一步），不转交任何蓝图格子。
+                    if (!run.assignment) {
+                        const parent = name === run.root ? null : requireTask();
+                        if (!parent && name !== run.root) throw new Error('局部蓝图委托只能由工程入口发起');
+                        const recipient = args.recipient;
+                        if (!edgeAllows(run.spec, name, recipient)) throw new Error('画布没有允许此委托的连线');
+                        if (!canWork(run.spec, recipient)) throw new Error('任务接收者需要施工或范围内委托权限');
+                        if (recipient === run.root || (parent && (recipient === parent.to || ancestorOwns(state, parent, recipient)))) throw new Error('不能委托给正在等待它的上级任务执行者或工程入口');
+                        const region = args.scope?.region ? bounds(args.scope.region, '委托范围') : null;
+                        if (!region) throw new Error('尚无共享蓝图：请用 scope.region 指定该成员负责的范围，由其自行设计局部蓝图');
+                        // 持任务的成员只能交出自己被委托范围内的区域。
+                        const ownRegion = parent?.scope?.region;
+                        if (parent && (!ownRegion || !containsPosition(ownRegion, region.min) || !containsPosition(ownRegion, region.max))) throw new Error('不能委托自己施工范围以外的方块');
+                        const localKey = text(args.key, '委托 key', 80);
+                        const localDescription = text(args.description, '子任务目标'), localSuccess = text(args.success, '验收标准');
+                        const localDependsOn = [...new Set(args.dependsOn ?? [])];
+                        if (localDependsOn.some(id => !state.tasks[id] || state.tasks[id].runId !== run.id || ['cancelled', 'superseded'].includes(state.tasks[id].status))) throw new Error('任务依赖无效');
+                        const localSignature = JSON.stringify({ to: recipient, region, dependsOn: [...localDependsOn].sort(), description: localDescription, success: localSuccess });
+                        const localExisting = Object.values(state.tasks).find(t => t.runId === run.id && t.key === localKey && t.from === name && t.parentId === parent?.id);
+                        if (localExisting) {
+                            if (localExisting.signature !== localSignature) throw new Error('同一个 key 对应不同委托；' + conflictHint(localExisting));
+                            return { taskId: localExisting.id, status: localExisting.status, scope: scopeSummary(localExisting.scope), recipient: peerState(recipient),
+                                ...(parent ? { currentTask: taskForWorker(parent) } : {}) };
+                        }
+                        if (Object.values(state.tasks).some(t => t.to === recipient && t.status === 'running')) throw new Error('接收者仍在执行任务，请等待其空闲或选择其他成员，避免相互等待');
+                        // 接力任务标记 handoff：交棒人交付自己的部分时不必等下一棒完成。
+                        const localTask = { id: randomUUID(), key: localKey, signature: localSignature, runId: run.id, blueprintVersion: 0,
+                            ...(parent ? { parentId: parent.id, handoff: true } : {}),
+                            from: name, to: recipient, partIds: [], scope: { region }, dependsOn: localDependsOn, localBlueprint: true,
+                            description: localDescription, success: localSuccess, status: 'queued', attempt: 0, createdAt: now() };
+                        state.tasks[localTask.id] = localTask;
+                        return { taskId: localTask.id, status: localTask.status, scope: scopeSummary(localTask.scope), recipient: peerState(recipient),
+                            ...(parent ? { currentTask: taskForWorker(parent) } : {}) };
+                    }
+                    if (args.blueprintVersion !== run.blueprintVersion) throw new Error('请先发布当前蓝图');
                     if (!edgeAllows(run.spec, name, args.recipient)) throw new Error('画布没有允许此委托的连线');
                     if (!canWork(run.spec, args.recipient)) throw new Error('任务接收者需要施工或范围内委托权限');
                     const parent = name === run.root ? null : requireTask();
@@ -643,9 +765,10 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         const ownKeys = new Set(own.map(c => c.pos.join(',')));
                         if ([...transferred].some(pos => !ownKeys.has(pos))) throw new Error('不能委托自己施工范围以外的方块');
                     }
+                    // 覆盖语义：允许委托范围与在途任务/租约重叠（冲突格按后写者胜出，
+                    // 被覆盖方由 superseded 停止返修）。这里只提示，不阻断。
                     const conflicting = Object.values(state.tasks).find(t => t.id !== parent?.id && t.runId === run.id && t.blueprintVersion === run.blueprintVersion && !terminal(t) && !(t.kind === 'acceptance' && t.status === 'blocked') && overlaps(selected, taskParts(run, t)));
-                    if (conflicting) throw new Error('施工范围已有未完成委托；' + conflictHint(conflicting));
-                    if (Object.values(state.claims).some(c => (!parent || c.taskId !== parent.id) && c.runId === run.id && overlaps(selected, claimParts(state, c)))) throw new Error('请释放施工范围租约后再委托');
+                    const leased = Object.values(state.claims).some(c => (!parent || c.taskId !== parent.id) && c.runId === run.id && overlaps(selected, claimParts(state, c)));
                     const task = { id: randomUUID(), key: idempotencyKey, signature, runId: run.id, blueprintVersion: run.blueprintVersion,
                         ...(parent ? { parentId: parent.id } : {}),
                         from: name, to: args.recipient, partIds, scope, dependsOn, description, success,
@@ -664,9 +787,14 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     // 底层）。不阻止委托，但让 lead 立即看到矛盾。
                     const mentioned = [...description.matchAll(/part-\d+/gi)].map(m => m[0].toLowerCase());
                     const outside = [...new Set(mentioned)].filter(id => !partIds.includes(id) && known.some(p => p.id === id));
+                    const overlapWarnings = [
+                        ...(conflicting ? ['本范围与在途任务 ' + conflicting.id + '（' + conflicting.to + '）重叠；重叠格按后写者胜出，被覆盖方会自动停止返修。'] : []),
+                        ...(leased ? ['本范围与在途施工租约重叠；重叠格按后写者胜出。'] : []),
+                        ...(outside.length ? ['描述提到了不在本任务施工范围内的部件 ' + outside.join(', ') +
+                            '；这些格不在 workScope 内且不可写入。请让描述与范围一致，或用 scope 扩大委托'] : []),
+                    ];
                     return { taskId: task.id, status: task.status, partIds, scope: scopeSummary(scope), ...(parent ? { currentTask: parent } : {}),
-                        ...(outside.length ? { warning: '描述提到了不在本任务施工范围内的部件 ' + outside.join(', ') +
-                            '；这些格不在 workScope 内且不可写入。请让描述与范围一致，或用 scope 扩大委托' } : {}) };
+                        ...(overlapWarnings.length ? { warning: overlapWarnings.join(' ') } : {}) };
                 }
                 if (method === 'propose_share') {
                     const task = requireTask();
@@ -739,8 +867,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 if (method === 'take_task') {
                     if (Object.values(state.tasks).some(t => t.to === name && t.status === 'running')) return null;
                     const task = Object.values(state.tasks).find(t => t.to === name && t.status === 'queued' && state.runs[t.runId].status === 'active' && !state.runs[t.runId].paused &&
+                        !state.runs[t.runId].finishVotes?.[name] &&
                         !ancestorOwns(state, t, name) &&
-                        dependencies(t).every(id => state.tasks[id]?.status === 'completed') && !Object.values(state.claims).some(c => c.runId === t.runId && overlaps(taskParts(state.runs[t.runId], t), claimParts(state, c))));
+                        dependencies(t).every(id => state.tasks[id]?.status === 'completed'));
                     if (!task) return null;
                     const assignedRun = state.runs[task.runId];
                     task.status = 'running'; task.token = randomUUID(); task.attempt++;
@@ -786,17 +915,22 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     requireRun();
                     if (!capabilities(run.spec, name).canBuild) throw new Error('缺少施工权限');
                     if (run.paused) throw new Error('团队工程已暂停');
+                    if (run.finishVotes?.[name]) throw new Error('你已提交验收，不能继续施工；如需返修请等待验收结论');
                     const task = args.taskId ? requireTask() : null;
                     if (task?.kind==='blueprint_draft') throw new Error('Parallel 草案阶段没有施工授权');
-                    if (independent && !task?.assignment) throw new Error('请先发布本工地的独立蓝图');
+                    if (independent && !task?.assignment) throw new Error('请先发布自己的局部蓝图');
                     if (args.blueprintVersion !== (task?.blueprintVersion ?? run.blueprintVersion)) throw new Error('拒绝旧蓝图施工');
                     if (task && !task.partIds.includes(args.partId)) throw new Error('超出委托部件范围');
                     const held = state.claims[key(run, args.partId, task)];
                     if (!held || held.expiresAt <= now() || held.owner !== name || held.session !== session || (args.taskId && held.token !== args.token)) throw new Error('必须持有有效施工租约');
                     const selected = (task ? taskParts(run, task) : parts(run)).find(p => p.id === args.partId);
                     if (!args.positions?.length || args.positions.some(pos => !selected?.keys.has(coordinates(pos, '施工坐标').join(',')))) throw new Error('施工坐标超出认领部件');
-                    // Distinct runs can target the same physical world. Never allow
-                    // their leases to authorize overlapping writes.
+                    // 后写者胜出：自己写过、之后被队友改写的格子不再允许写回，避免互相拆改；
+                    // 重新发布自己的蓝图（blueprintAt 更新）后可以再次接手。
+                    const taken = [...new Set(args.positions.map(pos => pos.join(',')))].filter(key => supersededKeysFor(state, run, name, task).has(key));
+                    if (taken.length) throw Object.assign(new Error('施工坐标 ' + taken.slice(0, 4).join('、') + ' 已被队友覆盖（后写者胜出），不再由你施工；该格已从你的差异与建议中剔除，不要拆回。确需改回请先重新发布自己的局部蓝图'), { code: 'CELL_SUPERSEDED', field: 'args.position' });
+                    // 同一工程内允许覆盖队友的格子（后写者胜出，由 note_write 留痕）；
+                    // 不同工程仍然不允许互相踩同一片物理世界。
                     for (const claim of Object.values(state.claims)) {
                         if (claim.runId === run.id) continue;
                         const other = state.runs[claim.runId];
@@ -806,6 +940,25 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     }
                     return { status: 'allowed' };
                 }
+                if (method === 'note_write') {
+                    requireRun();
+                    const task = args.taskId ? requireTask() : null;
+                    const writes = Array.isArray(args.writes) ? args.writes.slice(0, 4096) : [];
+                    const valid = writes.filter(cell => Array.isArray(cell?.pos) && cell.pos.length === 3 &&
+                        cell.pos.every(Number.isSafeInteger) && typeof cell.block === 'string');
+                    if (!valid.length) return { status: 'ignored', overwrites: 0 };
+                    const overwrites = noteWrites(state, run, name, task, valid);
+                    return { status: 'recorded', overwrites };
+                }
+                if (method === 'superseded') {
+                    requireRun();
+                    const task = args.taskId ? requireTask() : null;
+                    return { cells: supersededCells(state, run, name, task) };
+                }
+                if (method === 'overwrites') {
+                    requireRun();
+                    return { events: (run.overwrites ?? []).slice(-(args.limit ?? 50)) };
+                }
                 if (method === 'task_result') {
                     const previous = state.tasks[args.taskId];
                     if (args.token && previous?.runId === args.runId && previous.to === name && previous.finishedToken === args.token &&
@@ -813,12 +966,20 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         return { status: previous.status, ...(previous.acceptanceTaskId ? { acceptanceTaskId: previous.acceptanceTaskId } : {}) };
                     const task = requireTask();
                     if (!['completed', 'blocked', 'cancelled'].includes(args.status)) throw new Error('任务结果无效');
-                    if (args.status === 'completed' && task.site && (!task.assignment || args.blueprintVersion !== task.blueprintVersion)) {
-                        throw new Error('需使用本工地已发布的当前蓝图提交验收');
+                    if (args.status === 'completed' && task.assignment && args.blueprintVersion !== task.blueprintVersion) {
+                        throw new Error('需使用本任务已发布的当前蓝图提交验收');
                     }
-                    if (args.status === 'completed' && Object.values(state.tasks).some(t => t.parentId === task.id && t.status !== 'completed')) throw new Error('协作子任务尚未完成，请等待或联系 lead 处理');
-                    if (args.status === 'completed' && (args.evidence?.length !== task.partIds.length || task.partIds.some(id =>
-                        !args.evidence.some(e => e.partId === id && e.remaining === 0 && e.total === taskParts(run, task, true).find(p => p.id === id)?.cells.length)))) throw new Error('缺少任务范围现场验收证据');
+                    if (args.status === 'completed' && !task.assignment && !run.assignment) {
+                        throw new Error('需先发布蓝图才能提交验收');
+                    }
+                    if (args.status === 'completed' && Object.values(state.tasks).some(t => t.parentId === task.id && !t.handoff && t.status !== 'completed')) throw new Error('协作子任务尚未完成，请等待或联系 lead 处理');
+                    if (args.status === 'completed') {
+                        if (!Array.isArray(args.evidence) || args.evidence.length !== task.partIds.length || task.partIds.some(id => {
+                            const part = taskParts(run, task, true).find(p => p.id === id);
+                            const entry = args.evidence.find(e => e.partId === id);
+                            return !part || !entry || entry.remaining !== 0 || entry.total !== part.cells.length - (entry.superseded ?? 0);
+                        })) throw new Error('缺少任务范围现场验收证据');
+                    }
                     task.status = args.status; task.summary = text(args.summary, '任务结果'); task.evidence = args.evidence ?? [];
                     task.finishedToken = task.token;
                     task.finishedStatus = args.status;
@@ -834,21 +995,12 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     }
                     releaseTask(state, task); report(state, task, 'task_result');
                     if (task.status === 'completed') {
+                        if (task.kind === 'selected_construction') {
+                            run.assignment = task.assignment; run.design = task.design;
+                            run.blueprintVersion++; run.blueprintAt = now();
+                        } else aggregateIfSettled(state, run);
                         const acceptanceTaskId = handoffAcceptance(state, run, task);
                         if (acceptanceTaskId) task.acceptanceTaskId = acceptanceTaskId;
-                    }
-                    if (task.site && task.status === 'completed') {
-                        // 独立蓝图：所有已委托的工地都完工即可汇总验收（不要求每个非入口成员都有工地）。
-                        const sites = runTasks(state,run).filter(t => t.site && t.kind!=='blueprint_draft');
-                        if (sites.length > 0 && sites.every(t => t.status === 'completed')) {
-                            if (run.spec.benchmarkWork==='swarm') {
-                                endRun(state,run,'completed');
-                                return {status:'completed'};
-                            }
-                            run.assignment = task.kind==='selected_construction'?task.assignment:independentBuilding(run.dimension, sites);
-                            run.design = task.kind==='selected_construction'?task.design:{ origin: run.origin, summary: '已完工的独立蓝图汇总' };
-                            run.blueprintVersion++;
-                        }
                     }
                     return { status: task.status, ...(task.acceptanceTaskId ? { acceptanceTaskId: task.acceptanceTaskId } : {}) };
                 }
@@ -889,8 +1041,6 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 }
                 if (method === 'message') {
                     requireRun();
-                    if (run.spec.benchmarkWork==='swarm' && (!args.recipient || args.text.trim()!=='请让路'))
-                        throw new Error('Swarm 成员之间只允许点对点发送「请让路」');
                     const recipients = args.recipient ? [args.recipient] : Object.keys(run.spec.agents).filter(to => edgeAllows(run.spec, name, to));
                     for (const to of recipients) {
                         if (!edgeAllows(run.spec, name, to)) throw new Error('画布没有允许此消息的连线');
@@ -905,24 +1055,37 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     const status = { finish_run: 'completed', cancel_run: 'cancelled', fail_run: 'failed' }[method];
                     if (run?.root === name && run.status === status) return { status }; // lost-response retry
                     requireRun();
-                    // 全局验收权独立于入口：验收成员持有 finishGate 即可结束工程。
+                    // 全局验收权独立于入口：验收成员持有 finishGate 即可提交 finish。
+                    // 判断式验收：不再要求"世界 == 蓝图"，也不再要求子任务全部终结；
+                    // 全部 finishGate 成员都提交后工程才结束，超时由 recover 兜底。
                     if (method === 'finish_run') {
-                        if(run.designRevisionRequest) throw new Error('等待设计返修，不能结束工程');
+                        if (run.designRevisionRequest) throw new Error('等待设计返修，不能结束工程');
                         if (!capabilities(run.spec, name).finishGate) throw new Error('缺少全局验收权限，请由持有 finishGate 的验收成员执行 finish');
                     } else if (run.root !== name) throw new Error('只有协调者可以取消或失败整个工程');
-                    const tasks = Object.values(state.tasks).filter(t => t.runId === run.id);
-                    // 验收者自己的验收任务在 finish 现场核验通过后随 finish_run 一并
-                    // 结算；其余成员的任务必须已经终结。
-                    const finisherTask = method === 'finish_run' ?
-                        Object.values(state.tasks).find(t => t.runId === run.id && t.to === name && t.status === 'running') : null;
-                    if (method === 'finish_run' && independent && !run.assignment) throw new Error('所有独立工地均须完工后才能整体验收');
-                    if (method === 'finish_run' && tasks.some(t => t !== finisherTask && !terminal(t))) throw new Error('仍有未完成子任务');
-                    if (finisherTask) {
-                        finisherTask.status = 'completed';
-                        finisherTask.summary = '整体验收通过，工程完成';
-                        finisherTask.finishedToken = finisherTask.token;
-                        releaseTask(state, finisherTask);
-                        report(state, finisherTask, 'task_result');
+                    if (method === 'finish_run') {
+                        const summary = typeof args.summary === 'string' ? args.summary.slice(0, 1000) : '';
+                        run.finishVotes ??= {};
+                        run.finishVotes[name] = { at: now(), summary };
+                        const finisherTask = Object.values(state.tasks).find(t => t.runId === run.id && t.to === name && t.status === 'running');
+                        if (finisherTask) {
+                            finisherTask.status = 'completed';
+                            finisherTask.summary = summary || '整体验收通过，工程完成';
+                            finisherTask.finishedToken = finisherTask.token;
+                            releaseTask(state, finisherTask);
+                            report(state, finisherTask, 'task_result');
+                            // 末棒直接 finish 结算了自己的任务：同样在全部完工后汇总参考蓝图。
+                            aggregateIfSettled(state, run);
+                        }
+                        const waiting = finishHolders(run).filter(agent => !run.finishVotes[agent]);
+                        if (!waiting.length) return endRun(state, run, 'completed', summary);
+                        run.finishDeadline ??= now() + finishTimeoutMs;
+                        for (const to of waiting) {
+                            notify(state, run, name, to, 'message', {
+                                text: '【验收】' + name + ' 已提交 finish（' + (summary || '无说明') + '）。你也有全局验收权：请核验现场后调用 finish；全部 finishGate 成员提交后工程结束。',
+                                context: { owner: run.owner, origin: run.origin, dimension: run.dimension, request: run.request } });
+                        }
+                        return { status: 'finish_pending', votes: Object.keys(run.finishVotes), waiting,
+                            deadline: run.finishDeadline, note: '已记录你的验收声明；等待其余 finishGate 成员表态，超时后未表态者视为弃权。' };
                     }
                     return endRun(state, run, status, method === 'fail_run' ? text(args.reason, '失败原因') : '');
                 }

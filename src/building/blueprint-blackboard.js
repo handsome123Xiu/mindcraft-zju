@@ -98,17 +98,18 @@ export async function executeBlackboardTool({name,args,job,world,team,design,che
             await world.prepare(job.dimension,checked.blueprint.bounds,args.signal);
             await world.validateBlueprint(checked.blueprint,context.run.origin);
         }
-        for(const [key,block] of Object.entries(job.placed??{})) if(world.read(key.split(',').map(Number))===block &&
-            !checked.blueprint.blocks.some(c=>c.pos.join(',')===key&&c.block===block)) throw new Error('新版必须保留已建部分 '+key);
         const candidate={version:1,dimension:job.dimension,blueprint:checked.blueprint};
         if(!alreadyPublished) {
-            const site=inspectCells(prepareAssignment(candidate).expected,world);
-            const conflicts=site.differences.filter(c=>c.actual==null||c.actual!=='air');
-            if(conflicts.length) throw new Error('草稿发布场地冲突或未加载：'+JSON.stringify(conflicts.slice(0,4)));
+            // 覆盖语义：目标格已有方块不再阻断发布（施工时先 dig 再 place），只有未加载格仍被拒绝。
+            const unloaded=inspectCells(prepareAssignment(candidate).expected,world).differences.filter(c=>c.actual==null);
+            if(unloaded.length) throw new Error('草稿发布场地未加载：'+JSON.stringify(unloaded.slice(0,4)));
         }
         const result=alreadyPublished ? {status:'unchanged',draftId:draft.id,assignmentVersion:context.run.blueprintVersion} :
             await team.blackboard(job,'publish',{draftId:draft.id,previousVersion:job.assignmentVersion});
         job.assignment=candidate;job.assignmentVersion=result.assignmentVersion;
+        // 新版蓝图可以覆盖或去掉已建格：已放置记录只保留仍属于新蓝图的坐标，恢复任务时才能通过校验。
+        const planned=new Map(prepareAssignment(candidate).targets.map(cell=>[cell.pos.join(','),cell.block]));
+        for(const [key,block] of Object.entries(job.placed??{})) if(planned.get(key)!==block) delete job.placed[key];
         job.design={origin:checked.origin,shapes:checked.shapes,coverage:checked.coverage,summary:checked.summary};
         job.blackboardRevisionPending=false;job.lastInspection=null;
         await checkpoint('assignment',candidate);await checkpoint();

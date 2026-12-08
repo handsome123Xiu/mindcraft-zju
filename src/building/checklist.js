@@ -8,6 +8,9 @@ const isReady = (cell, world) => cell.block !== 'air' && world.read(cell.pos) ==
     && !attachmentFailure(cell, world);
 const unreachableCell = job => job.lastPlacement?.assignmentVersion === job.assignmentVersion
     ? job.lastPlacement?.unreachable?.join(',') : undefined;
+// 被队友覆盖的格子不再返修：它们既不算缺失也不算多余，避免两人互相拆成活锁。
+const supersededKeys = job => job.superseded instanceof Set ? job.superseded : new Set(job.superseded ?? []);
+const liveCells = (cells, superseded) => superseded.size ? cells.filter(cell => !superseded.has(cell.pos.join(','))) : cells;
 
 export function taskChecklistParts(job, full = false) {
     const parts = checklistParts(job);
@@ -53,16 +56,19 @@ export function checklistParts(job) {
     return parts;
 }
 
-function describePart(part, world, origin) {
-    const inspection = inspectCells(part.cells, world);
+function describePart(part, world, origin, superseded = new Set()) {
+    const cells = liveCells(part.cells, superseded);
+    const inspection = inspectCells(cells, world);
     const reasons = {};
     for (const cell of inspection.differences) reasons[cell.reason] = (reasons[cell.reason] ?? 0) + 1;
-    const verified = part.cells.length - inspection.differences.length;
-    const min = part.cells[0].pos.map((_, i) => Math.min(...part.cells.map(cell => cell.pos[i])) - origin[i]);
-    const max = part.cells[0].pos.map((_, i) => Math.max(...part.cells.map(cell => cell.pos[i])) - origin[i]);
+    const verified = cells.length - inspection.differences.length;
+    const sample = cells[0]?.pos ?? part.cells[0].pos;
+    const min = sample.map((_, i) => Math.min(...cells.map(cell => cell.pos[i]), sample[i]) - origin[i]);
+    const max = sample.map((_, i) => Math.max(...cells.map(cell => cell.pos[i]), sample[i]) - origin[i]);
     return { id: part.id, title: part.title, status: !inspection.differences.length ? 'verified' :
         reasons.occupied || reasons.unloaded ? 'blocked' : verified ? 'partial' : 'pending',
-        total: part.cells.length, verified, remaining: inspection.differences.length, reasons,
+        total: cells.length, verified, remaining: inspection.differences.length, reasons,
+        ...(superseded.size ? { superseded: part.cells.length - cells.length } : {}),
         relativeBounds: { min, max }, missingSample: inspection.differences.slice(0, 2).map(cell => ({
             relative: cell.pos.map((n, i) => n - origin[i]), block: cell.block, actual: cell.actual
         })) };
@@ -70,14 +76,16 @@ function describePart(part, world, origin) {
 
 export function refreshChecklist(job, world) {
     if (!job.assignment) { job.checklist = null; return null; }
+    const superseded = supersededKeys(job);
     const parts = taskChecklistParts(job);
     const origin = job.design?.origin ?? job.origin;
-    const summaries = parts.map(part => describePart(part, world, origin));
+    const summaries = parts.map(part => describePart(part, world, origin, superseded));
     const deferred = unreachableCell(job);
     job.checklist = { assignmentVersion: job.assignmentVersion, origin,
         verifiedParts: summaries.filter(part => part.status === 'verified').length, totalParts: summaries.length,
         remainingCells: summaries.reduce((n, part) => n + part.remaining, 0),
-        nextPartId: parts.find(part => part.cells.some(cell =>
+        ...(superseded.size ? { supersededCells: summaries.reduce((n, part) => n + (part.superseded ?? 0), 0) } : {}),
+        nextPartId: parts.find(part => liveCells(part.cells, superseded).some(cell =>
             cell.pos.join(',') !== deferred && isReady(cell, world)))?.id
             ?? summaries.find(part => part.status !== 'verified')?.id ?? null, parts: summaries };
     return job.checklist;
@@ -87,12 +95,13 @@ export function refreshChecklist(job, world) {
 // replacement/opening operations. They are never executed by this function.
 // Extra/wrong-material blocks become dig suggestions with the
 // actually observed material as expectedBlock.
-export function suggestPartActions(part, world, origin, assignmentVersion, limit = 8, deferred = new Set()) {
-    const pending = new Map(part.cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
+export function suggestPartActions(part, world, origin, assignmentVersion, limit = 8, deferred = new Set(), superseded = new Set()) {
+    const cells = liveCells(part.cells, superseded);
+    const pending = new Map(cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
         .sort((a, b) => a.pos[1] - b.pos[1] || a.pos[0] - b.pos[0] || a.pos[2] - b.pos[2])
         .map(cell => [cell.pos.join(','), cell.block]));
     const deferredCells = [...deferred].filter(key => pending.delete(key));
-    const extra = new Map(part.cells.filter(cell => world.read(cell.pos) != null &&
+    const extra = new Map(cells.filter(cell => world.read(cell.pos) != null &&
         world.read(cell.pos) !== 'air' && world.read(cell.pos) !== cell.block)
         .sort((a, b) => b.pos[1] - a.pos[1] || a.pos[0] - b.pos[0] || a.pos[2] - b.pos[2])
         .map(cell => [cell.pos.join(','), world.read(cell.pos)]));
@@ -165,30 +174,33 @@ export function inspectPart(job, world, partId, { offset = 0, limit = 32, fullTa
     const part = parts.find(entry => entry.id === partId);
     if (!part) throw new Error('未知部件 ' + partId + '；请先 get_build_checklist 查看当前版本的部件 ID');
     const origin = job.design?.origin ?? job.origin;
-    const result = inspectCells(part.cells, world);
+    const superseded = supersededKeys(job);
+    const cells = liveCells(part.cells, superseded);
+    const result = inspectCells(cells, world);
     const unreachable = unreachableCell(job);
     const deferred = new Set(unreachable ? [unreachable] : []);
-    const suggestions = suggestPartActions(part, world, origin, job.assignmentVersion, 8, deferred);
+    const suggestions = suggestPartActions(part, world, origin, job.assignmentVersion, 8, deferred, superseded);
     const supportingParts = [];
     let outsideSupport = [];
     if (result.differences.some(cell => cell.reason === 'missing') && !suggestions.actions.length) {
-        const positions = new Set(part.cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
+        const positions = new Set(cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
             .flatMap(cell => faces.map(step => cell.pos.map((n, i) => n + step[i]).join(','))));
         const others = parts.filter(other => other.id !== partId);
-        const candidates = others.filter(other => other.cells.some(cell => cell.block !== 'air'
+        const candidates = others.filter(other => liveCells(other.cells, superseded).some(cell => cell.block !== 'air'
             && world.read(cell.pos) === 'air' && positions.has(cell.pos.join(','))));
         for (const other of [...candidates, ...others.filter(other => !candidates.includes(other))]) {
-            const actions = suggestPartActions(other, world, origin, job.assignmentVersion, 1, deferred).actions;
+            const actions = suggestPartActions(other, world, origin, job.assignmentVersion, 1, deferred, superseded).actions;
             if (actions.length) supportingParts.push({ partId: other.id, title: other.title, actions });
             if (supportingParts.length === 2) break;
         }
         if(job.teamTask && !fullTask && !candidates.some(other => supportingParts.some(support=>support.partId===other.id)))
             outsideSupport = outsideSupportFor(job, world, parts, positions);
     }
-    return { ...describePart(part, world, origin), assignmentVersion: job.assignmentVersion,
+    return { ...describePart(part, world, origin, superseded), assignmentVersion: job.assignmentVersion,
         differences: result.differences.slice(offset, offset + limit), differenceCount: result.differences.length,
         nextOffset: offset + limit < result.differences.length ? offset + limit : null,
         suggestions, supportingParts,
+        ...(superseded.size ? { supersededNote: '被队友覆盖的格子已从差异与建议中剔除；不要反复拆改别人的成果。' } : {}),
         ...(outsideSupport.length ? { outsideSupport } : {}),
         ...(suggestions.deferredUnreachable?.length ? {
             movementRecovery: 'deferredUnreachable 是上一次放置未能抵达的世界坐标。先做其余可执行格，或者观察站位后从另一侧接近，确认路径变化再单格重试。'

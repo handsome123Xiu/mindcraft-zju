@@ -28,17 +28,22 @@ assert.equal(validateTeamSpec(TEAM_PRESETS.centralized(['alpha', 'beta'])).ok, t
     const duplicate = validateTeamSpec({ ...graph, edges: [...graph.edges, { from: 'b', to: 'a', description: '重复关系' }] });
     assert(!duplicate.ok && duplicate.errors.some(e => e.includes('一条关系')));
     const leadless = validateTeamSpec({ ...graph, agents: { ...graph.agents, a: { role: 'builder' } } });
-    assert(!leadless.ok && leadless.errors.some(e => e.includes('入口')));
+    assert(leadless.ok, '入口不再需要蓝图设计权限');
+    const gateless = validateTeamSpec({ ...graph,
+        agents: Object.fromEntries(Object.keys(graph.agents).map(name => [name, { role: 'builder' }])) });
+    assert(!gateless.ok && gateless.errors.some(e => e.includes('finishGate')), '仍需至少一名验收者');
     assert(!validateTeamSpec({ coordination: 'relationships', agents: { a: { role: 'wizard' } }, edges: [] }).ok);
 }
 
-// Role permissions: lead all, builder no design, inspector read-only.
+// Role permissions: lead all, preset builders may design their own local blueprint, inspector read-only.
 {
     const spec = TEAM_PRESETS.centralized(['alpha', 'beta']);
     assert.equal(actionAllowed(spec, 'alpha', 'place_block').allowed, true);
     assert.equal(actionAllowed(spec, 'alpha', 'design_blueprint').allowed, true);
     assert.equal(actionAllowed(spec, 'beta', 'place_block').allowed, true);
-    assert.equal(actionAllowed(spec, 'beta', 'design_blueprint').allowed, false);
+    assert.equal(actionAllowed(spec, 'beta', 'design_blueprint').allowed, true, '统一机制：执行者可发布局部蓝图');
+    // 内置 builder 角色本身仍否决设计权；预设通过内联 permissions 特化。
+    assert.equal(actionAllowed({ agents: { beta: { role: 'builder' } } }, 'beta', 'design_blueprint').allowed, false);
     const inspecting = TEAM_PRESETS.centralized(['alpha', 'beta', 'gamma']);
     inspecting.agents.gamma = { role: 'inspector' };
     assert.equal(actionAllowed(inspecting, 'gamma', 'inspect_part').allowed, true);

@@ -97,6 +97,8 @@ export function createTeamTranscript({ snapshot, log, notify }) {
                 if (task) return address(task.to, taskLine('重派', task), 'reassign:' + task.id + ':' + task.attempt + ':' + task.to);
                 return;
             case 'finish_run':
+                // 全员 finishGate 的范式：先提交的只是验收声明，工程要等其余成员表态。
+                if (result.status === 'finish_pending') return speak('[提交验收] 等待 ' + result.waiting.join('、') + ' 表态', 'vote:' + run.id + ':' + actor);
             case 'cancel_run':
             case 'fail_run': {
                 const label = { finish_run: '整体验收通过', cancel_run: '工程取消', fail_run: '工程失败' }[method];

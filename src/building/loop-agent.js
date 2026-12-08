@@ -27,6 +27,10 @@ function dispatchedBlockers(job, team) {
     return (job.teamContext?.tasks ?? []).filter(task=>task.status==='blocked' && task.from===team.self);
 }
 
+// 仍需等待的下级任务：接力交接（handoff）出去的工作归接棒者负责，原执行者不必等它。
+const pendingChildren = job => (job.teamContext?.tasks ?? [])
+    .filter(task => task.parentId === job.teamTask?.id && !task.handoff && task.status !== 'completed');
+
 // Lease renewals and chat acknowledgements are not recovery progress.
 function recoveryTaskState(job) {
     return JSON.stringify((job.teamContext?.tasks ?? []).map(task =>
@@ -88,6 +92,9 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
             edges: team.spec().edges,
             runtime: team.runtime ?? false,
             ...(team.spec().benchmarkWork ? {workMode:team.spec().benchmarkWork} : {}),
+            // 下一步提示需要的能力位：能否自己发布蓝图、是否独立工地范式（用 delegate_site）。
+            design: { publish: actionAllowed(team.spec(), team.self, 'design_blueprint').allowed,
+                sites: team.spec().blueprintMode === 'independent' },
             ...(job.teamContext?.parallelReview ? {parallelReview:job.teamContext.parallelReview} : {}),
             // 紧凑任务视图：完整记录（长描述/凭据/scope）由 list_tasks 按需读取。
             tasks: (job.teamContext?.tasks ?? []).map(task => {
@@ -104,6 +111,12 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
                 return view;
             }),
             feed: job.teamFeed ?? [],
+            // 全员 finishGate 的范式：已表态/待表态名单要进入模型上下文，
+            // 否则成员看不到"队友已提交 finish、轮到自己"的提示。
+            ...(job.teamContext?.finishWaiting?.length ? { finishVotes: job.teamContext.finishVotes,
+                finishWaiting: job.teamContext.finishWaiting } : {}),
+            // 覆盖留痕：最近 20 条，供验收者判断哪些格子被谁改写。
+            ...(job.teamContext?.overwrites?.length ? { overwrites: job.teamContext.overwrites } : {}),
             unallocatedWork: !job.teamTask ? job.teamContext?.allocation?.filter(part => part.unallocated > 0 &&
                 job.checklist?.parts.some(item => item.id === part.partId && item.remaining > 0)) : undefined,
             proposals: job.teamContext?.proposals ?? [],
@@ -287,6 +300,15 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             session.waitRevision = decisionTeamRevision;
             return { status: 'waiting_team', reason, automatic: true };
         };
+        // 交付与表态衔接：持有验收权的成员交付任务时，若工程已进入 finish 表态阶段，
+        // 任务当场结算，本轮转为验收回合（只观察、取证、finish），不再等新的唤醒。
+        const deliverForAcceptance = async completed => {
+            if (!team?.runtime || !job.teamContext?.finishVotes?.length || !roleOf(team.spec(), team.self).finishGate) return false;
+            await team.settle(job, completed);
+            job.teamTask = null;
+            job.teamCoordination = true;
+            return true;
+        };
         const countedModel = {
             async sendRequest(...args) {
                 signal.throwIfAborted();
@@ -382,7 +404,10 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             contextMetrics: { ...request.contextMetrics, instructionsChars: instructions.length } });
                     signal.throwIfAborted();
                     action = parseAction(text);
-                    if (job.teamCoordination && !['tool', 'batch', 'end_turn', 'blocked'].includes(action.action)) throw new Error('当前仅为队友协调回合：观察、让路、回复后 end_turn，不能修改施工任务');
+                    // 持有验收权的成员可以在协调回合提交 finish：全员 finish 的范式里，
+                    // 空闲成员正是被队友的 finish 通知唤醒来表态的。
+                    const coordinationFinish = action.action === 'finish' && Boolean(team?.spec()) && roleOf(team.spec(), team.self).finishGate;
+                    if (job.teamCoordination && !['tool', 'batch', 'end_turn', 'blocked'].includes(action.action) && !coordinationFinish) throw new Error('当前仅为队友协调回合：观察、让路、回复后 end_turn，不能修改施工任务');
                     if(action.action==='batch' && action.steps.some(step=>step.name==='wait_for_blackboard')) throw new Error('wait_for_blackboard 必须单独调用');
                     // Persist the proposed action before invoking anything with side effects.
                     record('decision', action.action, action, { status: 'selected' });
@@ -449,7 +474,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                         // 唤醒源：task_result 事件只发给 lead 与发起者，等待队友
                         // 任务结束的 builder 永远等不到。范围已全部验收就直接
                         // 指路 complete_task；否则挂短超时自唤醒并注入事实反馈。
-                        if (job.teamTask && !job.teamContext?.tasks.some(task => task.parentId === job.teamTask.id && task.status !== 'completed')) {
+                        if (job.teamTask && !pendingChildren(job).length) {
                             const remaining = tools.remainingInTask();
                             if (!remaining) throw new Error('本委托范围内的部件已全部现场验收通过，没有等待中的协作者；请直接 complete_task 结束本任务。任务描述中超出 workScope 的后续层属于其他排队任务，不是本任务的完成条件');
                             if ((job.teamEventRevision ?? 0) === teamRevision) {
@@ -484,10 +509,13 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                     }
                     if (action.action === 'complete_task') {
                         if (!job.teamTask) throw new Error('当前不是团队子任务，请使用 finish');
-                        if (job.teamContext?.tasks.some(task => task.parentId === job.teamTask.id && task.status !== 'completed')) throw new Error('协作子任务尚未完成，请 wait_for_team 或联系 lead 处理阻塞');
+                        if (pendingChildren(job).length) throw new Error('协作子任务尚未完成，请 wait_for_team 或联系 lead 处理阻塞');
                         if (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done')) throw new Error('子任务计划仍有未完成步骤');
                         result = { status: 'completed', summary: requiredText(action.summary, '完成说明'), teamEvidence: tools.inspectTask() };
                         output = result;
+                        // 交付时已有队友提交 finish：先结算任务，本轮直接转入验收表态。
+                        // 否则最后交付的成员空闲后等不到新的 finish 通知，只能靠超时弃权兜底。
+                        if (await deliverForAcceptance(result)) result = null;
                     }
                     if (['end_turn', 'wait_for_user'].includes(action.action)) {
                         if (!job.teamCoordination && job.messages.at(-1)?.role !== 'assistant') throw new Error('请先用 send_message 回复或向用户提问');
@@ -501,26 +529,31 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                         output = result;
                     }
                     if (action.action === 'finish') {
-                        // 团队验收成员持有全局验收权：其验收任务在 finish 现场核验
-                        // 通过后由运行时随 finish_run 一并结算，无需先 complete_task。
+                        // 判断式验收：机器差异只是证据，不再阻断提交；是否结束由验收者判断。
+                        // 单人任务（无团队）保持原有严格闸门，行为零变化。
                         const gate = team?.spec() ? roleOf(team.spec(), team.self).finishGate : false;
                         if (job.teamTask && !gate) throw new Error('请用 complete_task 完成自己的委托部件');
                         if (team?.spec() && !gate) throw new Error('缺少全局验收权限，请向团队入口汇报完成情况');
-                        const inspection = tools.inspect({project:Boolean(world.benchmarkFinishRequirements)});
-                        if (inspection.differences.length) throw Object.assign(
-                            new Error('现场验收尚未通过：' + JSON.stringify(compactResult(inspection))),
-                            { code: 'SITE_DIFFERENCES', recovery: 'Read differences: missing cells -> place via inspect_part suggestions; occupied/wrong-material cells -> dig_block(expectedBlock=observed) then place. Re-run inspect_build before finishing.' });
-                        if (job.assignment && job.checklist.parts.some(part => part.status !== 'verified')) throw Object.assign(
-                            new Error('部件验收尚未全部通过，请查看施工清单'),
-                            { code: 'PARTS_UNVERIFIED', recovery: 'get_build_checklist -> inspect_part(nextPartId) -> execute suggestions; every part reaches verified before finish.' });
-                        if (!job.plan.steps.length || (!world.benchmarkFinishRequirements && job.plan.steps.some(step => step.status !== 'done'))) throw Object.assign(
-                            new Error('整体计划仍有未完成步骤：' + job.plan.steps.filter(step => step.status !== 'done').map(step => step.id).join(', ')),
-                            { code: 'PLAN_INCOMPLETE', recovery: 'Steps with observed evidence should be marked done via update_plan {patch:true, steps:[{id, status:"done", evidence:"observed fact"}]}; genuinely unfinished steps need construction or inspection first.' });
+                        const judged = Boolean(team?.spec());
+                        const inspection = tools.inspect({project:judged});
+                        if (!judged) {
+                            if (inspection.differences.length) throw Object.assign(
+                                new Error('现场验收尚未通过：' + JSON.stringify(compactResult(inspection))),
+                                { code: 'SITE_DIFFERENCES', recovery: 'Read differences: missing cells -> place via inspect_part suggestions; occupied/wrong-material cells -> dig_block(expectedBlock=observed) then place. Re-run inspect_build before finishing.' });
+                            if (job.assignment && job.checklist.parts.some(part => part.status !== 'verified')) throw Object.assign(
+                                new Error('部件验收尚未全部通过，请查看施工清单'),
+                                { code: 'PARTS_UNVERIFIED', recovery: 'get_build_checklist -> inspect_part(nextPartId) -> execute suggestions; every part reaches verified before finish.' });
+                            if (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done')) throw Object.assign(
+                                new Error('整体计划仍有未完成步骤：' + job.plan.steps.filter(step => step.status !== 'done').map(step => step.id).join(', ')),
+                                { code: 'PLAN_INCOMPLETE', recovery: 'Steps with observed evidence should be marked done via update_plan {patch:true, steps:[{id, status:"done", evidence:"observed fact"}]}; genuinely unfinished steps need construction or inspection first.' });
+                        }
                         const review = validateFinishReview(job.plan,world.benchmarkFinishRequirements,action.requirementReview);
                         const summary = requiredText(action.summary, '完成说明');
-                        if (team?.runtime) await team.finish(job);
+                        const finishResult = team?.runtime ? await team.finish(job, { summary }) : null;
                         result = { ...inspection, status: 'completed', summary,
-                            structuralVerification: 'machine_verified', semanticVerification: 'model_reported', requirementReview: review };
+                            structuralVerification: judged ? 'machine_reported' : 'machine_verified',
+                            semanticVerification: 'model_reported', requirementReview: review,
+                            ...(finishResult?.status === 'finish_pending' ? { teamFinish: finishResult } : {}) };
                         output = result;
                     }
                     signal.throwIfAborted();

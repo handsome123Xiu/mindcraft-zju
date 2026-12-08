@@ -79,8 +79,9 @@ for (const manualPause of [false, true]) {
         call('a', 'ack', { ids: [event.id] });
         assert.throws(() => call('lead', 'delegate', delegate('cake-a', 'b', ['part-1'])), error =>
             error.message.includes(delegated.taskId) && error.message.includes('reassign_task'));
-        assert.throws(() => call('lead', 'delegate', delegate('new-key', 'a', ['part-1'])), error =>
-            error.message.includes(delegated.taskId) && error.message.includes('reassign_task'));
+        // 覆盖语义：重叠委托不再被拒绝，只在 warning 里点名在途任务（此处指派给 b，避免干扰 a 的恢复链）。
+        const overlap = call('lead', 'delegate', delegate('overlap', 'b', ['part-1']));
+        assert.match(overlap.warning ?? '', new RegExp(delegated.taskId), 'overlap warning names the in-flight task');
         call('lead', 'reassign', { runId: 'recovery', taskId: delegated.taskId, recipient: 'a' });
         client.attach(controller);
         if (manualPause) {

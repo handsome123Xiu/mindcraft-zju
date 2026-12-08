@@ -144,11 +144,15 @@ try{
   assert.equal(job.blackboardDraftReads[d.draftId].indices.length,1);
   await tools.call('read_blackboard',{draftId:d.draftId,limit:1});
   assert.equal(job.blackboardDraftReads[d.draftId].indices.length,1,'reading the same shape does not inflate coverage');
+  // 覆盖语义：目标格已有方块不再阻断发布；占用格进入清单并给出 dig 建议，处理后重放。
   blocks.set('0,0,0','dirt');
-  await assert.rejects(tools.call('blueprint_blackboard',{operation:'publish',draftId:d.draftId}),/冲突/);
-  blocks.delete('0,0,0');
   await tools.call('blueprint_blackboard',{operation:'publish',draftId:d.draftId});
   assert.deepEqual(job.assignment.blueprint.blocks.map(c=>c.pos),[[0,0,0],[1,0,0]]);
+  const occupied=await tools.call('inspect_part',{partId:'part-1'});
+  // 一格被占（dirt）、一格缺失：占用格给出 dig 建议，之后才是放置建议。
+  assert.deepEqual(occupied.reasons,{missing:1,occupied:1},'an occupied target cell stays in the checklist');
+  assert.deepEqual(occupied.suggestions.actions.map(a=>[a.name,a.args.expectedBlock??a.args.block]),[['dig_block','dirt'],['place_block','stone']]);
+  blocks.delete('0,0,0');
   const version=job.assignmentVersion;
   await tools.call('blueprint_blackboard',{operation:'publish',draftId:d.draftId});
   assert.equal(job.assignmentVersion,version,'retry does not republish');
@@ -211,7 +215,10 @@ try{
    if(last?.name==='claim_part')claimed=true;
    if(last?.name==='inspect_build')inspected=true;
    let action;
-   if(name!=='builder'){
+   // 黑板范式全员持有验收权：收到队友的 finish 通知后（finishWaiting）取证据并提交自己的 finish。
+   if(c.team?.finishWaiting?.length)action={action:'finish',summary:name+' 验收通过',
+    requirementReview:[{requirementId:'goal',satisfied:true,evidence:'两格平台现场证据可接受'}]};
+   else if(name!=='builder'){
     if(!board||c.blackboard?.revision>board.revision)action=tool('read_blackboard');
     else if(!board.currentDraft)action=name==='designer1'?tool('blueprint_blackboard',{operation:'draft'}):tool('wait_for_blackboard');
     else if(board.publishedDraftId===board.currentDraft.id&&!board.revisionRequest)action={action:'end_turn'};

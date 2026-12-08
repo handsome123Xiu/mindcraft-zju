@@ -89,6 +89,37 @@ export function enclosingBounds(regions) {
     };
 }
 
+// 局部蓝图聚合：多份局部蓝图允许重叠，冲突格按"后发布者胜出"合并。
+// 聚合结果只作为验收参考与冲突可见性，不回写任何人的施工目标。
+export function aggregateAssignments(dimension, tasks) {
+    const source = tasks.filter(task => task?.assignment);
+    if (!source.length) return null;
+    // 冲突格按蓝图的发布时间决出胜者（而不是任务创建顺序）；
+    // 但 blocks / parts 的列举顺序保持任务创建顺序，结果稳定可核对。
+    const byPublish = source.map((task, index) => ({ task, index }))
+        .sort((a, b) => (a.task.blueprintAt ?? 0) - (b.task.blueprintAt ?? 0) || a.index - b.index)
+        .map(({ task }) => task);
+    const writer = new Map();    // pos key -> 后发布的蓝图（冲突格的胜者）
+    for (const task of byPublish) {
+        for (const cell of prepareAssignment(task.assignment).expected) writer.set(cell.pos.join(','), task);
+    }
+    const blocks = [], clearance = [], parts = [], regions = [];
+    for (const task of source) {
+        const { expected, region } = prepareAssignment(task.assignment);
+        const solid = [];
+        for (const cell of expected) {
+            if (writer.get(cell.pos.join(',')) !== task) continue;
+            (cell.block === 'air' ? clearance : solid).push(cell.block === 'air' ? cell.pos : cell);
+        }
+        blocks.push(...solid);
+        if (solid.length) parts.push({ id: 'part-' + (parts.length + 1),
+            title: task.to + (task.site ? ' 的建筑' : ' 的局部蓝图'), positions: solid.map(cell => cell.pos) });
+        regions.push(region);
+    }
+    if (!blocks.length) return null;
+    return { version: 1, dimension, blueprint: { version: 1, bounds: enclosingBounds(regions), blocks, clearance, parts } };
+}
+
 // The entry gets a read-only checklist once every independent build is complete.
 // Explicit clearance preserves empty areas inside designs without claiming the gaps between sites.
 export function independentBuilding(dimension, tasks) {

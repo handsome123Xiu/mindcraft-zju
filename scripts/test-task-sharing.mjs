@@ -25,7 +25,8 @@ function open(runtime) {
 }
 
 // A single semantic module supports arbitrary disjoint work, not a built-in
-// left/right algorithm. Overlapping requests and writes are rejected.
+// left/right algorithm. Overlapping scopes are allowed and reported as warnings;
+// conflicting cells resolve by last-writer-wins overwrite.
 {
     const runtime = createTeamRuntime({ spec });
     try {
@@ -33,7 +34,8 @@ function open(runtime) {
         const first = { positions: [[10,0,10], [12,0,11], [13,0,10]] };
         call('lead', 'delegate', delegates('sample', 'alpha', first));
         call('lead', 'delegate', delegates('row', 'beta', { region: { min: [11,0,10], max: [12,0,10] } }));
-        assert.throws(() => call('lead', 'delegate', delegates('overlap', 'gamma', { positions: [[12,0,10]] })), /未完成委托/);
+        const overlap = call('lead', 'delegate', delegates('overlap', 'gamma', { positions: [[12,0,10]] }));
+        assert.match(overlap.warning ?? '', /重叠/, '重叠范围改为警告，不再拒绝派单');
         const a = call('alpha', 'take_task'), b = call('beta', 'take_task');
         assert(a && b);
         assert.equal(a.run.blueprintVersion, 1);

@@ -119,7 +119,9 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
             // Coordination can use the shared design origin and blueprint metadata.
             // The full local assignment belongs to the construction job.
             if (job.teamCoordination) job.assignment = null;
-            if (context.sharedAssignment && context.blueprintVersion > (job.assignmentVersion ?? 0)) {
+            // 持任务的成员自己设计局部蓝图：不采纳团队共享蓝图作为自己的施工目标，
+            // 共享蓝图只以 teamBlueprint 摘要形式提供参考。
+            if (!job.teamTask && context.sharedAssignment && context.blueprintVersion > (job.assignmentVersion ?? 0)) {
                 if (!job.teamCoordination) job.assignment = structuredClone(context.sharedAssignment);
                 job.design = structuredClone(context.sharedDesign ?? null);
                 job.assignmentVersion = context.blueprintVersion;
@@ -127,6 +129,12 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
             delete context.sharedAssignment;
             delete context.sharedDesign;
             job.teamContext = context;
+            // 同步被队友覆盖的格子：它们不再计入缺失，也不再生成返修建议。
+            try {
+                const { cells } = await send('superseded', scope(job));
+                job.superseded = cells.map(cell => cell.pos.join(','));
+                job.supersededDetail = cells;
+            } catch { /* 运行时不可用或任务已结算时保留上一份 */ }
         },
         async publish(job, assignment, design) {
             const { currentTask, ...result } = await send('publish', { ...scope(job), previousVersion: job.assignmentVersion, assignment, design });
@@ -154,7 +162,8 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
         release: (partId, job) => send('release', { ...scope(job), partId }),
         queryClaims: job => send('claims', scope(job)),
         assertWrite: (job, partId, positions) => send('assert_write', { ...scope(job), partId, positions }),
-        finish: job => send('finish_run', scope(job)),
+        noteWrite: (job, writes) => send('note_write', { ...scope(job), writes }),
+        finish: (job, args = {}) => send('finish_run', { ...scope(job), ...args }),
         pause: job => send('pause_run', scope(job)),
         resume: job => send('resume_run', scope(job)),
         cancel: job => send(job.teamTask ? 'task_result' : 'cancel_run', { ...scope(job), status: 'cancelled', summary: '用户取消' }),

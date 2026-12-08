@@ -198,11 +198,13 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     try {
         const build = call('lead', 'delegate', delegate('build', 'builder', undefined, { description: '【初版施工】铺设八格地板' }));
         const buildTask = f.call('builder', 'take_task').task;
-        assert.throws(() => f.call('lead', 'delegate', delegate('review', 'reviewer', undefined, { dependsOn: [build.taskId] })), /未完成委托/);
+        // 重叠范围改为警告：验收委托可以提前登记，冲突格按覆盖处理。
+        const early = f.call('lead', 'delegate', delegate('review', 'reviewer', undefined, { dependsOn: [build.taskId],
+            description: '【语义审查】初版验收通过，可以审查。检查入口是否方便使用' }));
+        assert.match(early.warning ?? '', /重叠/);
+        assert.equal(f.call('reviewer', 'take_task'), null, '依赖未满足前不能领取');
         call('builder', 'task_result', { ...scopeOf(buildTask), status: 'completed', summary: '【初版交接】八格地板验收通过',
             evidence: [{ partId: 'part-1', total: 8, remaining: 0 }] });
-        call('lead', 'delegate', delegate('review', 'reviewer', undefined, { dependsOn: [build.taskId],
-            description: '【语义审查】初版验收通过，可以审查。检查入口是否方便使用' }));
         const review = f.call('reviewer', 'take_task');
         assert.equal(review.run.request, 'Build floor', 'reviewer receives the project goal alongside the assigned task');
         assert.throws(() => f.call('reviewer', 'publish', { runId: 'run' }), /design_blueprint/);
@@ -232,13 +234,13 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         call('reviewer', 'task_result', { ...scopeOf(repair), status: 'completed', summary: '【复核结果】已加台阶并复核入口。',
             evidence: [{ partId: 'part-2', total: 1, remaining: 0 }] });
         assert.equal(f.call('lead', 'finish_run', { runId: 'run' }).status, 'completed');
-        assert.deepEqual(chat.map(event => event.speaker), ['lead', 'builder', 'lead', 'reviewer', 'reviewer', 'lead', 'lead', 'reviewer']);
+        assert.deepEqual(chat.map(event => event.speaker), ['lead', 'builder', 'reviewer', 'reviewer', 'lead', 'lead', 'reviewer']);
         assert(chat[1].text.startsWith('[-> lead] [完工') && chat[1].text.includes('【初版交接】'));
-        assert(chat[2].text.includes('【语义审查】初版验收通过'));
-        assert.equal(chat[3].text, '[-> lead] 【审查意见】入口缺少阶梯，建议修订。');
-        assert(chat[5].text.startsWith('[发布蓝图 v2]'));
-        assert(chat[6].text.includes('【新版修补】修订蓝图已发布'));
-        assert(chat[7].text.includes('【复核结果】'));
+        assert.equal(chat[2].text, '[-> lead] 【审查意见】入口缺少阶梯，建议修订。');
+        assert(chat[3].text.includes('必须修复：入口缺少阶梯'));
+        assert(chat[4].text.startsWith('[发布蓝图 v2]'));
+        assert(chat[5].text.includes('【新版修补】修订蓝图已发布'));
+        assert(chat[6].text.includes('【复核结果】'));
     } finally { f.runtime.close(); }
 }
 
@@ -267,7 +269,8 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     const decision = decisionInstructions({ assignment, teamTask: null, events: [] }, team, 'router');
     assert.match(decision.instructions, /石材与砖类/);
     assert(decision.nativeFunctions.some(fn => fn.name === 'delegate_site'));
-    assert(!decision.nativeFunctions.some(fn => fn.name === 'design_blueprint' || fn.name === 'place_block' || fn.name === 'delegate_task'));
+    assert(decision.nativeFunctions.some(fn => fn.name === 'delegate_task'), '路由入口可以按专长把工作拆给多人');
+    assert(!decision.nativeFunctions.some(fn => fn.name === 'design_blueprint' || fn.name === 'place_block'));
 
     const f = fixture(routing, ':memory:', false);
     try {
@@ -279,9 +282,7 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         assert.equal(f.call('builder_1', 'take_task'), null);
         assert.equal(f.call('builder_2', 'take_task'), null);
         assert.equal(f.call('builder_4', 'take_task'), null);
-        // Nothing built yet, so the finish gate is still closed.
-        assert.throws(() => f.call('router', 'finish_run', { runId: 'run' }), /所有独立工地/);
-
+        // 判断式验收：路由器认为整体可接受即可 finish，不再由工地完成度阻断。
         const task = f.call('builder_3', 'take_task').task;
         // The chosen builder designs its own blueprint at the site origin.
         f.call('builder_3', 'publish', { runId: 'run', taskId: task.id, token: task.token, previousVersion: 0,
@@ -295,6 +296,15 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
             evidence: [{ partId: 'part-1', total: 16, remaining: 0 }] });
         assert.equal(f.call('router', 'finish_run', { runId: 'run' }).status, 'completed');
     } finally { f.runtime.close(); }
+    // 验收者可以在任何时候判断后结束工程，完工度不再是硬闸。
+    {
+        const early = fixture(routing, ':memory:', false);
+        try {
+            early.call('router', 'delegate_site', { runId: 'run', recipient: 'builder_3',
+                origin: [0, 0, 0], region: { min: [0, 0, 0], max: [3, 0, 3] } });
+            assert.equal(early.call('router', 'finish_run', { runId: 'run' }).status, 'completed');
+        } finally { early.runtime.close(); }
+    }
 }
 
 
@@ -417,10 +427,12 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     changedRoute.agents.builder1.taskReportTo = 'acceptor';
     assert.equal(preserveTaskDependencies(changedRoute, template).spec.agents.builder1.taskAfter, undefined);
     assert.equal(pipeline.entryAgent, 'designer');
-    assert.equal(capabilities(pipeline, 'designer').finishGate, false, 'the entry no longer needs the acceptance gate');
-    assert.equal(capabilities(pipeline, 'acceptor').finishGate, true, 'the acceptance gate moved to the acceptor');
+    assert.equal(capabilities(pipeline, 'designer').finishGate, true, '无 lead 范式：全员持有验收权');
+    assert.equal(capabilities(pipeline, 'builder1').finishGate, true, '全员 finish 才结束');
+    assert.equal(capabilities(pipeline, 'acceptor').finishGate, true, 'the acceptance gate stays on the acceptor');
     assert(!actionAllowed(pipeline, 'acceptor', 'place_block').allowed, 'the acceptor never builds');
-    assert(!actionAllowed(pipeline, 'designer', 'inspect_build').allowed, 'the designer neither builds nor accepts');
+    assert(!actionAllowed(pipeline, 'designer', 'place_block').allowed, 'the designer never builds');
+    assert(actionAllowed(pipeline, 'designer', 'inspect_build').allowed, 'the designer gathers site evidence for its own acceptance vote');
     assert.equal(pipeline.agents.builder1.taskReportTo, 'builder2');
     assert.equal(pipeline.agents.builder2.taskReportTo, 'acceptor');
     assert.equal(pipeline.agents.acceptor.taskAfter, 'builder2');
@@ -477,7 +489,8 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     const inspectionGate = new Promise(resolve => { releaseInspection = resolve; });
     const completedSources = [];
     try {
-        assert.throws(() => call('designer', 'finish_run', { runId: 'run' }), /缺少全局验收权限/, 'the designer cannot finish the run');
+        assert.equal(call('designer', 'finish_run', { runId: 'run' }).status, 'finish_pending',
+            '无 lead 范式：designer 也能表态，但必须全员 finish 才结束工程');
         assert.throws(()=>call('designer','message',{runId:'run',recipient:'acceptor',text:'direct message'}),/连线/);
         assert.throws(()=>call('designer','delegate',delegate('acceptance','acceptor')),/连线/);
         const stage1 = call('designer', 'delegate', delegate('stage-1', 'builder1', [[0,0,0], [1,0,0], [2,0,0], [3,0,0]]));
@@ -529,7 +542,7 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
                                 return JSON.stringify({action:'finish',summary:'全场核验通过',requirementReview:context.plan.requirements.map(item=>({requirementId:item.id,satisfied:true,evidence:'全场8格现场核验无差异'}))});
                             }}});
                         const result=await loop.acceptTask({task,run});
-                        assert.equal(result.status,'completed','the real acceptance loop submits finish');
+                        assert.equal(result.status,'completed','the real acceptance loop submits finish :: '+JSON.stringify(loop.snapshot().events.slice(-3).map(e=>({t:e.type,n:e.name,o:e.output}))));
                     } else {
                         for (const position of task.scope.positions) {
                             await tools.call('place_block', { position, block: 'stone', partId: 'part-1', assignmentVersion: 1 });
@@ -537,6 +550,8 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
                         completedSources.push(task);
                         await team.settle(job, { status: 'completed', summary: name + ' 现场 remaining=0',
                             teamEvidence: tools.inspectTask() });
+                        // 无 lead 范式：施工成员也持有验收权，交付后提交自己的验收声明。
+                        await team.finish(job, { summary: name + ' 本段可接受' });
                     }
                     status = 'completed';
                 },
@@ -640,8 +655,18 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         assert(capabilitiesFor(lead).includes('delegate_site'));
         assert(!capabilitiesFor(lead).includes('design_blueprint'));
         assert.throws(() => call('lead', 'publish', { ...run, previousVersion: 0, assignment }), /design_blueprint/);
+        // 工地水平投影允许重叠：冲突格按覆盖处理，不再拒绝派工。
+        {
+            const overlap = fixture(parallel, ':memory:', false);
+            try {
+                const a = overlap.call('lead', 'delegate_site', { runId: 'run', recipient: 'builder1',
+                    origin: [0, 0, 0], region: { min: [0, 0, 0], max: [3, 3, 3] } });
+                const b = overlap.call('lead', 'delegate_site', { runId: 'run', recipient: 'builder2',
+                    origin: [0, 20, 0], region: { min: [0, 20, 0], max: [3, 23, 3] } });
+                assert(a.taskId && b.taskId, 'overlapping site projections are accepted');
+            } finally { overlap.runtime.close(); }
+        }
         const first = await dispatch.call('delegate_site', site(0));
-        await assert.rejects(dispatch.call('delegate_site', site(1, 0, 20)), /水平投影/);
         assert.equal((await dispatch.call('delegate_site', site(0))).taskId, first.taskId);
         await dispatch.call('delegate_site', site(1));
         await dispatch.call('delegate_site', site(2));
@@ -649,8 +674,8 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         const workers = names.map(name => setup(name, call(name, 'take_task')));
         assert.equal(f.runtime.snapshot().tasks.filter(task => task.status === 'running').length, 3);
         assert.throws(() => call('builder1', 'message', { ...run, recipient: 'builder2', text: '试发' }), /连线/);
-        assert.throws(() => f.finish('builder1', workers[0].job.teamTask, 0), /独立|当前蓝图/);
-        assert.throws(() => call('builder1', 'assert_write', { ...scopeOf(workers[0].job.teamTask), partId: 'part-1', positions: [[0, 0, 0]] }), /独立蓝图/);
+        assert.throws(() => f.finish('builder1', workers[0].job.teamTask, 0), /蓝图/);
+        assert.throws(() => call('builder1', 'assert_write', { ...scopeOf(workers[0].job.teamTask), partId: 'part-1', positions: [[0, 0, 0]] }), /蓝图/);
 
         const published = await Promise.all(workers.map(async (worker, index) => {
             const name = names[index], job = worker.job;
@@ -685,7 +710,9 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
                 await tools.call('place_block', { position: cell.pos, block: cell.block, partId: 'part-1', assignmentVersion: 1 });
             }
             await team.settle(job, { status: 'completed', summary: '现场核验通过', teamEvidence: tools.inspectTask() });
-            if (index < 2) assert.throws(() => call('lead', 'finish_run', run), /所有独立工地/);
+            // 验收权是硬限制：施工成员没有 finishGate，不能结束工程；
+            // 入口的 finish 属于判断式验收，不再被工地完成度阻断。
+            if (index < 2) assert.throws(() => call(names[index], 'finish_run', run), /全局验收权限/);
         }
 
         await lead.team.refresh(lead.job);
@@ -742,11 +769,20 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         f.finish('relay_3', third, 2);
         f.finish('relay_2', second, 4);
         f.finish('relay_1', first, 8);
-        // Every relay member holds finishGate: once all tasks are terminal any of
-        // them can finish the run directly — no return to the entry required.
-        assert.equal(call('relay_3', 'finish_run', { runId: 'run' }).status, 'completed');
-        assert(chat.some(item => item.text.includes('整体验收通过')), 'the relay member announced the final acceptance');
-        assert(!chat.some(item => item.speaker === 'entry'), 'the entry never had to act after dispatch');
+        // Every relay member holds finishGate: any of them may submit its acceptance
+        // first, and the run closes once every gate member has voted — no return to
+        // the entry for permission is needed, only for its own vote.
+        const vote = call('relay_3', 'finish_run', { runId: 'run' });
+        assert.equal(vote.status, 'finish_pending');
+        assert.deepEqual(vote.waiting, ['entry', 'relay_1', 'relay_2']);
+        call('relay_1', 'finish_run', { runId: 'run' });
+        call('relay_2', 'finish_run', { runId: 'run' });
+        assert.equal(f.runtime.snapshot().runs[0].status, 'active', 'the run waits for every acceptance-gate member');
+        assert.equal(call('entry', 'finish_run', { runId: 'run' }).status, 'completed');
+        assert(chat.some(item => item.speaker === 'relay_3' && item.text.includes('提交验收')), 'an early vote is reported as pending, not as a passed acceptance');
+        assert(chat.some(item => item.speaker === 'entry' && item.text.includes('整体验收通过')), 'the last acceptance vote closes the run');
+        assert(chat.filter(item => item.speaker === 'entry').every(item => item.text.includes('整体验收通过')),
+            'the entry never had to act after dispatch except for its own acceptance vote');
     } finally { f.runtime.close(); }
 }
 {
@@ -777,8 +813,8 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
             [['builder_1', 'running'], ['builder_2', 'running'], ['builder_3', 'running']],
             'all members build in parallel with no dependencies');
         // Each member publishes its OWN blueprint (shapes are relative to the site origin).
-        const own = (o, block) => compileBlueprint({ shapes: [
-            { kind: 'box', part: 'house', min: [0,0,0], max: [3,2,3], block } ] }, o);
+        const own = (o, block, min = [0,0,0], max = [3,2,3]) => compileBlueprint({ shapes: [
+            { kind: 'box', part: 'house', min, max, block } ] }, o);
         f.call('builder_1', 'publish', { runId: 'run', taskId: s1.task.id, token: s1.task.token, previousVersion: 0,
             assignment: { version: 1, dimension: 'overworld', blueprint: own([0,0,0], 'oak_planks') },
             design: { origin: [0,0,0], summary: 'builder_1 的木屋' } });
@@ -790,7 +826,9 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
             design: { origin: [40,0,0], summary: 'builder_3 的石台' } });
         // A blueprint straying outside its own site is rejected — placement is free
         // but bounded by the site.
-        assert.throws(() => f.call('entry', 'finish_run', { runId: 'run' }), /完工/, 'no site finished yet');
+        assert.throws(() => f.call('builder_2', 'publish', { runId: 'run', taskId: s2.task.id, token: s2.task.token, previousVersion: 1,
+            assignment: { version: 1, dimension: 'overworld', blueprint: own([20,0,0], 'glass', [0,0,0], [11,0,0]) },
+            design: { origin: [20,0,0], summary: '越界的地板' } }), /被委托的范围/);
         // Members stop independently; the runtime combines blueprints once all sites complete.
         const settle = (member, taken, part) => f.call(member, 'task_result', { runId: 'run',
             taskId: taken.task.id, token: taken.task.token, blueprintVersion: 1,
@@ -802,8 +840,14 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         assert(!f.call('entry', 'context', { runId: 'run' }).sharedAssignment, 'combined blueprint waits for every site');
         settle('builder_3', s3, 'part-1');
         assert(f.call('entry', 'context', { runId: 'run' }).sharedAssignment, 'runtime combines all independent blueprints');
-        // The dispatcher does the final acceptance over the combined result.
-        assert.equal(f.call('entry', 'finish_run', { runId: 'run' }).status, 'completed');
+        // The dispatcher and every member hold the acceptance gate: the dispatcher's
+        // finish is recorded first and the run closes after all builders have voted.
+        const vote = f.call('entry', 'finish_run', { runId: 'run' });
+        assert.equal(vote.status, 'finish_pending');
+        assert.deepEqual(vote.waiting, ['builder_1', 'builder_2', 'builder_3']);
+        for (const member of ['builder_1', 'builder_2']) f.call(member, 'finish_run', { runId: 'run' });
+        assert.equal(f.runtime.snapshot().runs[0].status, 'active', 'the run waits for every acceptance-gate member');
+        assert.equal(f.call('builder_3', 'finish_run', { runId: 'run' }).status, 'completed');
     } finally { f.runtime.close(); }
 }
 
@@ -857,7 +901,10 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
             f.call(voter, 'ack', { ids: [invitation.id] });
             f.call(voter, 'message', { runId: 'run', recipient: 'lead', text: '【投票#1】' + (index === 0 ? 'B' : 'A') + '｜独立选择' });
             assert.equal(f.call(voter, 'take_task'), null, 'ballot alone grants no construction task');
-            assert.throws(() => f.call(voter, 'publish', { runId: 'run', previousVersion: 0, assignment }), /design_blueprint/);
+            // 投票者拿到设计权限是为了在正式委托后发布自己的局部蓝图；派工权仍在 Lead。
+            // 这里只读检查，不改变工程版本。
+            assert(actionAllowed(voting, voter, 'design_blueprint').allowed, 'tasked voters may publish their own local blueprint');
+            assert(!actionAllowed(voting, voter, 'delegate_task').allowed, 'dispatch stays with the lead');
             const prompt = decisionInstructions({ teamCoordination: true, events: [], plan: { steps: [] } },
                 { runtime: true, self: voter, spec: () => voting }, voter);
             assert(prompt.nativeFunctions.some(fn => fn.name === 'send_message'));
@@ -865,7 +912,8 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
                 'coordination turn cannot construct, delegate or publish');
         }
         assert.throws(() => f.call('voter_1', 'message', { runId: 'run', recipient: 'voter_2', text: '看我的选票' }), /连线/);
-        assert.throws(() => f.call('lead', 'delegate', delegate('before-blueprint', 'voter_1')), /先发布当前蓝图/);
+        // 没有共享蓝图时不能按 partIds 派工；按 scope.region 委托则由成员自行设计局部蓝图。
+        assert.throws(() => f.call('lead', 'delegate', delegate('before-blueprint', 'voter_1')), /scope\.region/);
         const ballots = f.call('lead', 'inbox').filter(event => event.kind === 'message');
         assert.deepEqual(ballots.map(event => event.from), voters, 'sender identity remains available to the Lead');
         assert.equal(ballots.length, 3);
@@ -880,7 +928,7 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         assert.equal(f.call('voter_1', 'assert_write', grant).status, 'allowed');
         assert.throws(() => f.call('voter_2', 'assert_write', grant), /任务或执行租约已失效/);
         assert.throws(() => f.call('voter_1', 'delegate', delegate('unauthorized-child', 'lead', undefined, scopeOf(builder))), /权限不足/);
-        assert.throws(() => f.call('lead', 'finish_run', { runId: 'run' }), /未完成子任务/);
+        assert.throws(() => f.call('voter_1', 'finish_run', { runId: 'run' }), /全局验收权限/, 'only the lead holds the acceptance gate');
         f.finish('voter_1', builder, 8);
         assert.equal(f.call('lead', 'finish_run', { runId: 'run' }).status, 'completed');
         assert.equal(f.runtime.snapshot().tasks.length, 1, 'one selected builder, no redundant build tasks');
@@ -1048,7 +1096,7 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
 {
     const peers = TEAM_PRESETS.peers(['arch_1', 'arch_2', 'arch_3']);
     assert(actionAllowed(peers, 'arch_2', 'design_blueprint').allowed, 'peer members can all design');
-    assert(capabilities(peers, 'arch_1').finishGate && !capabilities(peers, 'arch_2').finishGate, 'only the entry gates final acceptance');
+    assert(Object.keys(peers.agents).every(name => capabilities(peers, name).finishGate), '无 lead 范式：全员持有验收权');
     const f = fixture(peers, ':memory:', false);
     try {
         // entry 先广播协商，推选 arch_2 设计
@@ -1066,15 +1114,19 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         assert(dispatch.taskId, 'entry dispatches against a blueprint another member published');
         const worker = f.call('arch_2', 'take_task').task;
         f.finish('arch_2', worker, 2);
-        assert.equal(f.call('arch_1', 'finish_run', { runId: 'run' }).status, 'completed');
+        // 全员 finish 才结束：入口先提交验收声明，其余成员随后表态。
+        assert.equal(f.call('arch_1', 'finish_run', { runId: 'run' }).status, 'finish_pending');
+        f.call('arch_2', 'finish_run', { runId: 'run' });
+        assert.equal(f.call('arch_3', 'finish_run', { runId: 'run' }).status, 'completed');
     } finally { f.runtime.close(); }
 }
-// 非设计成员发布仍被拒（voting preset 的 voter 无 design_blueprint 权限）
+// 没有设计权限的成员发布仍被拒：权限层不变，范式只是通过 permissions 放行局部蓝图。
 {
-    const voting = TEAM_PRESETS.voting();
-    const f = fixture(voting, ':memory:', false);
+    const denied = { ...spec, agents: { ...spec.agents, worker: { ...spec.agents.worker, permissions: { deny: ['design_blueprint'] } } } };
+    assert(validateTeamSpec(denied).ok);
+    const f = fixture(denied, ':memory:', false);
     try {
-        assert.throws(() => f.call('voter_1', 'publish', { runId: 'run', previousVersion: 0, assignment }), /蓝图设计权限|design_blueprint/);
+        assert.throws(() => f.call('worker', 'publish', { runId: 'run', previousVersion: 0, assignment }), /design_blueprint/);
     } finally { f.runtime.close(); }
 }
 

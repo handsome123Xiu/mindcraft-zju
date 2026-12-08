@@ -19,9 +19,9 @@ export const TOOL_CATALOG = Object.freeze([
     { name:'blueprint_blackboard', description:'Independent optional blueprint tool. draft creates an initial draft; revise uses baseDraftId and brief; neither publishes or builds. Entry-only publish(draftId) publishes that exact artifact after live checks. Entry-only request_revision(brief) stops writes and records preserved built cells; publish a NEW reviewed draft to resume. Consensus is determined by profiles, not this tool.' },
     { name: 'get_tool_help', description: 'Read exact arguments and usage for a named tool. Read-only; grants no additional permissions.' },
     { name: 'prepare_parallel_build', description: 'OPTIONAL coordinator tool for a site where X/Z strips make sense: split blueprint metadata into vertical zones and dispatch builders. Never automatic or mandatory. Usually prefer delegate_task with whole modules or chosen scope, preserving module identities. Requires no unfinished tasks/leases and clear independent supports. Final global verification stays with lead.' },
-    { name: 'delegate_site', description: 'Parallel entry only. Reserve one independent site per Builder using absolute world coordinates: recipient, origin (the first building layer), region.min and region.max. X/Z footprints cannot intersect. Each Builder receives the full user goal and designs and builds their own complete structure. Call once per Builder, then wait_for_team.' },
+    { name: 'delegate_site', description: 'Independent-blueprint entry only. Reserve one site per Builder using absolute world coordinates: recipient, origin (the first building layer), region.min and region.max. Sites may overlap: overlapping cells are overwritten by the later writer. Each Builder receives the full user goal and designs and builds their own structure. Call once per Builder, then wait_for_team.' },
     { name: 'parallel_drafts', description: 'Benchmark Parallel lead only. Use operation read to list the three independent drafts. Read by draftId with offset/limit for design shapes. After all three are submitted, select one draftId and give a comparison reason. Only its original author will receive a building lease.' },
-    { name: 'delegate_task', description: 'Assign a whole module or selected cells. Permitted task holders can delegate ONLY their current workScope to connected members; this atomically transfers writes, shrinks their local workScope, and creates a child task. Parent completion still verifies the original full scope. Optional scope={region:{min,max}} or {positions:[[x,y,z],...]}; omit for whole modules. coordinateSpace defaults to world; blueprint uses design.origin. Use disjoint scopes and a stable key for retries. Supply recipient, partIds, description, success; dependsOn uses returned task IDs, never ancestors or tasks waiting for you.' },
+    { name: 'delegate_task', description: 'Assign a whole module or selected cells. Permitted task holders can delegate ONLY their current workScope to connected members; this atomically transfers writes, shrinks their local workScope, and creates a child task. Optional scope={region:{min,max}} or {positions:[[x,y,z],...]}; omit for whole modules. Without a shared blueprint, give scope.region so the recipient designs and publishes its own local blueprint (partIds may be empty). coordinateSpace defaults to world; blueprint uses design.origin. Scopes may overlap (later writer wins); use a stable key for retries. Supply recipient, description, success; dependsOn uses returned task IDs, never ancestors or tasks waiting for you.' },
     { name: 'propose_task_share', description: 'Propose sharing part of your CURRENT workScope with a connected capable teammate. Supply stable key, recipient, partIds, explicit scope (region or positions), coordinateSpace, description and success. Does NOT transfer writes yet. Teammate must respond_task_share, then YOU commit_task_share between actions. Keep original goal; shared work remains part of your final responsibility.' },
     { name: 'respond_task_share', description: 'Accept or decline a proposal addressed to you using proposalId and accept. Inspect list_tasks proposals first. Acceptance does not start construction: finish this conversation with end_turn and wait for a runtime assignment. Do not accept work you cannot take.' },
     { name: 'commit_task_share', description: 'Original builder commits an accepted proposal between physical actions. Atomically releases the chosen cells from your local work and queues a scoped task for the available helper. Original goal is unchanged; complete_task waits for helpers and verifies your full original scope. Retry the same proposalId after a lost response. Use list_tasks and wait_for_team to follow results.' },
@@ -56,7 +56,7 @@ export const TOOL_CATALOG = Object.freeze([
     { name: 'place_cube', args: '{origin:[x,y,z],size:integer 1..32,block:"stone"}',
         description: 'Fill one solid equal-sided cube. origin is its minimum world coordinate; size is the number of blocks on EACH axis. No hollow/shell option. At most 32768 cells.' },
     { name: 'inspect_build', args: '{}',
-        description: 'Independently verify all blueprint cells, or all registered demolition targets are air. Does not certify semantic goal satisfaction.' },
+        description: 'Verify all blueprint cells, or all registered demolition targets are air. Team members holding the acceptance gate also receive whole-site evidence (blueprint differences, site measurements, overwrite log) to judge the build before finish. Does not certify semantic goal satisfaction.' },
     { name: 'get_build_checklist', description: 'Read and verify every construction part from the actual world. Returns complete part counts, missing samples and current assignmentVersion. Never infer completion from a successful primitive or plan text.' },
     { name: 'inspect_part', description: 'Verify one part by partId, page its differences and obtain valid single-action suggestions for its final missing cells. Suggestions account for openings/replacements; they do not execute. CoordinateSpace=blueprint, partId and assignmentVersion are included.' },
     { name: 'list_materials', description: 'Search current-version placeable block items by English identifier substring, e.g. query="stairs" or "oak"; supports offset/limit. Any block with an inventory item is allowed, including gravity and special-placement blocks; entries carry placementNotes (gravity support, cake-style special placement, two-cell requirements). On failure, read the note, analyze, and substitute an equivalent block yourself before reporting upward.' },
@@ -123,7 +123,9 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
     // 并对 world 变更类动作加租约检查。权限在每次调用时重读（支持重组队形）。
     const teamGate = toolName => {
         const boardMaterialRead=toolName==='list_materials' && team?.runtime && actionAllowed(team.spec(),team.self,'blueprint_blackboard').allowed;
-        if (job.teamCoordination && !(toolName === 'reassign_task' && team?.spec()?.agents?.[team.self]?.taskAcceptanceTo) && !BLACKBOARD_TOOLS.has(toolName) && !boardMaterialRead && !['get_tool_help', 'send_message', 'broadcast', 'list_peers', 'list_tasks', 'respond_task_share', 'observe_environment', 'observe_cells',
+        // 持有验收权的成员在协调回合也要能 inspect_build 取证，再单独提交 finish。
+        const acceptanceEvidence=toolName==='inspect_build' && Boolean(team?.spec()) && roleOf(team.spec(),team.self).finishGate;
+        if (job.teamCoordination && !(toolName === 'reassign_task' && team?.spec()?.agents?.[team.self]?.taskAcceptanceTo) && !BLACKBOARD_TOOLS.has(toolName) && !boardMaterialRead && !acceptanceEvidence && !['get_tool_help', 'send_message', 'broadcast', 'list_peers', 'list_tasks', 'respond_task_share', 'observe_environment', 'observe_cells',
             'inspect_block', 'look_at', 'move_to', 'fly_to', 'land_at'].includes(toolName)) throw new Error('队友协调回合只允许观察、移动和回复');
         if (!team) return;
         const spec = team.spec();
@@ -138,6 +140,12 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
     };
     const requireLease = async partId => {
         if (!team || !team.spec()) return;
+        // 持任务的成员由运行时的 assert_write 校验部件范围与租约；此处不再按 partId
+        // 与队友的同名部件互斥（局部蓝图之间允许重叠，冲突格按覆盖处理）。
+        if (job.teamTask && team.runtime) {
+            if (!partId) throw new Error('团队施工必须指定 partId');
+            return;
+        }
         if (!partId) throw new Error('团队施工必须指定 partId 并持有租约');
         const claims = await team.queryClaims(job);
         const held = claims.claims[partId];
@@ -173,6 +181,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
 
     function inspect({project=false}={}) {
         snapshot();
+        if (project) return projectInspection();
         if (!job.assignment) {
             if (!job.demolition) throw ruleError('NO_ACCEPTANCE_TARGET', '没有验收目标：建造请先设计蓝图，纯拆除请先 set_demolition_target 注册完整目标',
                 'Build: plan via update_plan first, then design_blueprint. Pure demolition: observe_environment over the full region, set_demolition_target, dig, then inspect_build.');
@@ -189,6 +198,88 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             assignmentVersion: job.assignmentVersion, verifiedParts: checklist.verifiedParts, totalParts: checklist.totalParts,
             ...(project?{project:true}:{}) };
         return job.lastInspection;
+    }
+
+    // 判断式验收的现场证据：不依赖"世界 == 蓝图"，把可核对的结构化事实交给验收者。
+    function siteRegion() {
+        const regions = [];
+        for (const task of job.teamContext?.tasks ?? []) {
+            const region = task.site?.region ?? task.scope?.bounds;
+            if (region?.min && region?.max) regions.push(region);
+        }
+        if (job.assignment?.blueprint?.bounds) regions.push(job.assignment.blueprint.bounds);
+        if (regions.length) {
+            const min = [0, 1, 2].map(i => Math.min(...regions.map(region => region.min[i])));
+            const max = [0, 1, 2].map(i => Math.max(...regions.map(region => region.max[i])));
+            const region = { min: [min[0], Math.max(min[1], job.origin[1]), min[2]],
+                max: [max[0], Math.max(max[1], job.origin[1]) + 8, max[2]] };
+            const volume = [0, 1, 2].reduce((n, i) => n * (region.max[i] - region.min[i] + 1), 1);
+            if (volume <= 2000000 && [0, 1, 2].every(i => region.max[i] - region.min[i] <= 256)) return region;
+        }
+        const [x, y, z] = job.origin;
+        return { min: [x - 32, y, z - 32], max: [x + 32, y + 32, z + 32] };
+    }
+
+    function scanSite(region) {
+        const counts = {};
+        const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+        let scanned = 0, solid = 0, unloaded = 0;
+        for (let x = region.min[0]; x <= region.max[0]; x++)
+            for (let z = region.min[2]; z <= region.max[2]; z++)
+                for (let y = region.min[1]; y <= region.max[1]; y++) {
+                    const pos = [x, y, z];
+                    const actual = world.read(pos);
+                    scanned++;
+                    if (actual == null) { unloaded++; continue; }
+                    counts[actual] = (counts[actual] ?? 0) + 1;
+                    if (actual !== 'air') {
+                        solid++;
+                        for (let i = 0; i < 3; i++) { low[i] = Math.min(low[i], pos[i]); high[i] = Math.max(high[i], pos[i]); }
+                    }
+                }
+        const materials = Object.entries(counts).filter(([block]) => block !== 'air')
+            .sort((a, b) => b[1] - a[1]).slice(0, 24).map(([block, count]) => ({ block, count }));
+        return { region, scanned, solid, unloaded, materials,
+            ...(solid ? { bounds: { min: low, max: high }, size: high.map((n, i) => n - low[i] + 1),
+                heightAboveOrigin: high[1] - job.origin[1] + 1 } : {}) };
+    }
+
+    function projectInspection() {
+        const superseded = job.superseded instanceof Set ? job.superseded : new Set(job.superseded ?? []);
+        const report = { project: true };
+        if (job.assignment) {
+            const expected = prepareAssignment(assignment()).expected.filter(cell => !superseded.has(cell.pos.join(',')));
+            const result = inspectCells(expected, world);
+            const checklist = refreshChecklist(job, world);
+            const reasons = {};
+            for (const cell of result.differences) reasons[cell.reason] = (reasons[cell.reason] ?? 0) + 1;
+            report.blueprint = { version: job.assignmentVersion, total: result.total, verified: result.verified,
+                differenceCount: result.differences.length, differenceReasons: reasons,
+                verifiedParts: checklist?.verifiedParts ?? null, totalParts: checklist?.totalParts ?? null,
+                ...(superseded.size ? { supersededCells: superseded.size } : {}),
+                sampleDifferences: result.differences.slice(0, 8).map(cell => ({ pos: cell.pos, expected: cell.block, actual: cell.actual, reason: cell.reason })) };
+            job.lastInspection = { ...result, status: result.differences.length ? 'blocked' : 'completed',
+                assignmentVersion: job.assignmentVersion, project: true,
+                verifiedParts: checklist?.verifiedParts, totalParts: checklist?.totalParts };
+        } else if (job.demolition) {
+            job.lastInspection = inspectDemolition(job.demolition, world);
+            report.blueprint = null;
+            report.demolition = { differenceCount: job.lastInspection.differences?.length ?? 0 };
+        } else {
+            job.lastInspection = { total: 0, verified: 0, differences: [], status: 'observed', project: true,
+                assignmentVersion: job.assignmentVersion };
+            report.blueprint = null;
+        }
+        report.site = scanSite(siteRegion());
+        const overwrites = job.teamContext?.overwrites ?? [];
+        if (overwrites.length) report.overwrites = overwrites;
+        report.status = (report.blueprint?.differenceCount || report.demolition?.differenceCount) ? 'differences' : 'observed';
+        report.note = '这是判断式验收的现场证据：blueprint 是你自己蓝图与现场的差异（仅供参考，不再阻断 finish），site 是工地整体实测，overwrites 是覆盖留痕。是否提交 finish 由你判断；提交时 requirementReview 仍须逐条给出结论与证据。';
+        // 模型每轮只能从上下文（lastInspection / recentEvents）看到之前的工具结果：
+        // 现场证据必须随 lastInspection 留到下一轮，验收者提交 finish 时才看得到。
+        job.lastInspection = { ...job.lastInspection, blueprint: report.blueprint, site: report.site,
+            ...(report.overwrites ? { overwrites: report.overwrites } : {}), note: report.note };
+        return report;
     }
 
     function completedCells() {
@@ -249,8 +340,16 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             ...(reason === 'unreachable' ? { hint: '该方块在视线/站位上不可达：可能被上方或周边方块遮挡。先拆正上方或外围的覆盖块（自上而下），或先 fly/land 到能看到它的位置再试' } : {}) };
     }
 
-    async function prepareParallel(args = {}) {
-        if (!team?.runtime || !roleOf(team.spec(), team.self).finishGate || job.teamTask) throw new Error('只有团队协调者可以准备并行施工');
+    // 覆盖留痕：把本次实际写入的格子登记到运行时，用于"被覆盖方停止返修"与验收证据。
+    async function noteWrites(cells) {
+        if (!team?.runtime || typeof team.noteWrite !== 'function') return;
+        const writes = cells.map(cell => ({ pos: cell.pos, block: world.read(cell.pos) })).filter(cell => cell.block != null);
+        if (!writes.length) return;
+        try { await team.noteWrite(job, writes); }
+        catch { /* 留痕失败不阻断施工；下一轮 refresh 会重新同步 */ }
+    }
+
+    async function prepareParallel(args = {}) {        if (!team?.runtime || !roleOf(team.spec(), team.self).finishGate || job.teamTask) throw new Error('只有团队协调者可以准备并行施工');
         const spec = team.spec();
         const workers = Object.keys(spec.agents).filter(name => name !== team.self && capabilities(spec, name).canBuild &&
             edgeAllows(spec, team.self, name));
@@ -280,11 +379,13 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         inspectTask() {
             snapshot();
             if (!job.teamTask) throw new Error('当前不是委托任务');
-            if (job.teamTask.site && !job.assignment) throw new Error('须先发布自己的独立蓝图并完成施工');
+            if (!job.assignment) throw new Error('须先发布自己的局部蓝图并完成施工');
+            if (!job.teamTask.partIds.length) throw new Error('本任务没有可验收的部件，请先发布局部蓝图');
             return job.teamTask.partIds.map(partId => {
                 const result = inspectPart(job, world, partId, { fullTask: true });
                 if (result.remaining) throw new Error('子任务部件尚未通过现场验收：' + partId);
-                return { partId, total: result.total, remaining: result.remaining };
+                return { partId, total: result.total, remaining: result.remaining,
+                    ...(result.superseded ? { superseded: result.superseded } : {}) };
             });
         },
         // 委托范围内尚未验收的格数（0 表示范围完成）；供 wait_for_team 守卫使用，
@@ -292,6 +393,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         remainingInTask() {
             snapshot();
             if (!job.teamTask) return 0;
+            if (!job.assignment || !job.teamTask.partIds.length) return 1;
             return job.teamTask.partIds.reduce((sum, partId) =>
                 sum + inspectPart(job, world, partId, { fullTask: true }).remaining, 0);
         },
@@ -299,10 +401,9 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         async useSkill(name, args, signal) {
             if (job.teamCoordination) throw new Error('队友协调回合不能设计或修改建筑');
             const assignedSite = job.teamTask?.site;
-            const partial = job.teamTask?.kind === 'swarm_construction';
+            // 团队任务的成员各自设计自己的局部蓝图：不再要求先有团队共享蓝图。
+            const partial = Boolean(job.teamTask);
             const validationOptions = partial ? {partial:true} : undefined;
-            if (team?.runtime && job.teamTask && !assignedSite) throw new Error('子任务共享已有蓝图，请向团队入口提出设计修改');
-            if (assignedSite && job.assignment) throw new Error('本工地已有发布的蓝图');
             if (name !== 'design_blueprint') throw new Error('未知 skill：' + name);
             if (team?.spec() && !actionAllowed(team.spec(), team.self, 'design_blueprint').allowed) {
                 throw new Error('缺少蓝图设计权限；' + roleOf(team.spec(), team.self).name +
@@ -365,21 +466,23 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             }
             // The world can change while the design model is responding.
             for (const [pos, block] of completedCells()) preserve.set(pos, block);
-            for (const [pos, block] of preserve) {
+            // 单人任务仍要求新设计保留已完成坐标，避免把新建任务变成隐式拆除；
+            // 团队工程按覆盖语义处理（后写者胜出，留痕），不强制保留。
+            if (!team?.spec()) for (const [pos, block] of preserve) {
                 if (planned.get(pos) !== block) throw new Error('新设计必须保留已完成坐标 ' + pos + ' 的 ' + block + '；需要改变时先显式删除该方块');
             }
             // Validate the actual candidate, not a truncated terrain sample.
-            // Publishing conflicting geometry would turn a build request into
-            // an implicit demolition assignment for the workers.
             const site = inspectCells(prepareAssignment(candidate).expected, world);
-            const conflicts = site.differences.filter(cell => cell.actual == null || cell.actual !== 'air');
-            if (conflicts.length) {
-                const unloaded = conflicts.filter(cell => cell.actual == null).length;
-                throw Object.assign(new Error('蓝图尚未发布：候选场地有 ' + (conflicts.length - unloaded) +
-                    ' 格已有方块冲突、' + unloaded + ' 格未加载。先观察并选择空闲场地；不得把新建任务默认变成拆除旧建筑。'), {
+            // 单人任务：目标格已有方块即拒绝发布（SITE_CONFLICT 原样保留）。
+            // 团队工程：蓝图可与现场已有方块重叠，冲突格在施工时按覆盖处理，只拒绝未加载格。
+            const occupied = team?.spec() ? [] : site.differences.filter(cell => cell.actual != null && cell.actual !== 'air');
+            const unloaded = site.differences.filter(cell => cell.actual == null);
+            if (occupied.length || unloaded.length) {
+                throw Object.assign(new Error('蓝图尚未发布：候选场地有 ' + occupied.length +
+                    ' 格已有方块冲突、' + unloaded.length + ' 格未加载。先观察并选择空闲场地；不得把新建任务默认变成拆除旧建筑。'), {
                     code: 'SITE_CONFLICT', field: 'origin/shapes',
-                    expected: { bounds: candidate.blueprint.bounds, conflictCount: conflicts.length,
-                        differences: conflicts.slice(0, 8), originShiftLimit: 16 }
+                    expected: { bounds: candidate.blueprint.bounds, conflictCount: occupied.length + unloaded.length,
+                        differences: [...occupied, ...unloaded].slice(0, 8), originShiftLimit: 16 }
                 });
             }
             const nextDesign = { summary: proposed.summary, shapes: proposed.shapes, coverage, origin };
@@ -392,6 +495,9 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             }
             job.assignment = candidate;
             job.assignmentVersion = published?.assignmentVersion ?? job.assignmentVersion + 1;
+            // 团队工程的新蓝图可以覆盖或去掉已建格：已放置记录只保留仍属于新蓝图的坐标，
+            // 否则任务恢复时 validateState 会判定"已放置坐标不属于蓝图"。
+            if (team?.spec()) for (const [pos, block] of Object.entries(job.placed)) if (planned.get(pos) !== block) delete job.placed[pos];
             job.design = nextDesign;
             delete job.benchmarkDesignRepair;
             delete job.parallelRequest;
@@ -416,11 +522,10 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             }
             if (name === 'get_tool_help') {
                 if (args.name === 'design_blueprint') return { status: 'observed', name: args.name,
-                    description: job.teamTask?.kind==='swarm_construction' ? 'Design only your contribution to the one shared work; use the original site coordinates and leave other occupied cells unchanged.' :
-                        job.teamTask?.kind==='blueprint_draft' ? 'Generate one complete candidate at the assigned origin. A successful submission closes this design turn. No construction is authorized until selection.' :
-                        job.teamTask?.site
-                        ? 'Plan first. Design the complete structure at the assigned origin and keep all blocks and clearance within team.assignment.site.region. After publication, inspect_part, construct and verify.'
-                        : 'Plan first; reuse sufficient observations or block inspections, and choose additional reads only for missing or uncertain facts. No mandatory scan before each design. Origin may move at most 16 blocks from the task origin unless locked by the user. Design alone; publication checks all target and explicit air cells for conflicts. Builders cannot redesign. After success delegate independent tasks before waiting.',
+                    description: job.teamTask?.kind==='blueprint_draft' ? 'Generate one complete candidate at the assigned origin. A successful submission closes this design turn. No construction is authorized until selection.' :
+                        job.teamTask
+                        ? 'Design only your own contribution to this task. Use the original site coordinates and keep every block and clearance cell inside your task scope. Publication checks bounds and support only; cells already built by others are overwritten rather than rejected.'
+                        : 'Plan first; reuse sufficient observations or block inspections, and choose additional reads only for missing or uncertain facts. No mandatory scan before each design. Origin may move at most 16 blocks from the task origin unless locked by the user. Design alone; publication checks bounds and support only, and existing blocks are overwritten rather than rejected. Any member without a blueprint may publish their own local blueprint.',
                     parameters: ACTION_SCHEMAS.skill.properties.args };
                 const tool = TOOL_CATALOG.find(tool => tool.name === args.name);
                 if (!tool) throw new Error('未知工具；请从当前 TOOLS 中选择名称');
@@ -524,8 +629,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 rememberObservation(job, observation);
                 return observation;
             }
-            if (name === 'inspect_build') return inspect({project:Boolean(world.benchmarkFinishRequirements &&
-                team?.spec() && roleOf(team.spec(),team.self).finishGate)});
+            if (name === 'inspect_build') return inspect({project:Boolean(team?.spec() && roleOf(team.spec(),team.self).finishGate)});
             if (name === 'get_build_checklist') return { status: 'observed', checklist: refreshChecklist(job, world) };
             if (name === 'inspect_part') {
                 if(args.assignmentVersion!=null&&args.assignmentVersion!==job.assignmentVersion)
@@ -597,6 +701,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 }
                 if (name === 'dig_block') {
                     job.lastRemoval = await digOne(primitive.cells[0].pos, args.expectedBlock, signal);
+                    await noteWrites(primitive.cells);
                     return job.lastRemoval;
                 }
                 await world.prepare(job.dimension, primitive.region, signal);
@@ -624,6 +729,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 job.lastRemoval = { status: differences.length ? 'blocked' : 'completed', action: name, attempts,
                     total: primitive.cells.length, verified: primitive.cells.length - differences.length,
                     differences, ...(failed ? { reason: failed.reason, detail: failed.detail } : {}) };
+                await noteWrites(primitive.cells);
                 return job.lastRemoval;
             }
             if (PLACEMENT_ACTIONS.includes(name)) {
@@ -684,6 +790,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 const failure = result.differences.find(cell => cell.reason === 'unreachable');
                 job.lastPlacement = compactResult({ ...result, assignmentVersion: job.assignmentVersion,
                     ...(failure ? { unreachable: failure.pos } : {}) });
+                await noteWrites(primitive.cells);
                 refreshChecklist(job, world);
                 result.completedParts = job.checklist.parts.filter(part => part.status === 'verified' && beforeParts.get(part.id) !== 'verified')
                     .map(({ id, title, total }) => ({ id, title, total }));

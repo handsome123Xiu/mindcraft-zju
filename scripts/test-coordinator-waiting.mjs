@@ -5,7 +5,7 @@ import { createTeamRuntime } from '../src/building/team-runtime.js';
 import { createTeamClient } from '../src/building/team-client.js';
 import { createBuildingLoop } from '../src/building/loop-agent.js';
 import { compileBlueprint } from '../src/building/blueprint.js';
-import { TEAM_PRESETS } from '../src/building/team-state.js';
+import { TEAM_PRESETS, capabilities } from '../src/building/team-state.js';
 
 // Production loop/client/runtime; no model API or Minecraft. Reproduce a leader
 // polling while two workers still have useful, independently writable work.
@@ -65,6 +65,12 @@ for (const preset of ['centralized','peers']) for (const mode of ['polling', 'qu
         const events = call('lead', 'inbox');
         call('lead', 'ack', { ids: events.map(event => event.id) });
         for (const event of events) eventPromises.push(controller.receiveTeamEvent(event));
+    };
+    // 无 lead 范式（peers）全员持有验收权：入口的 finish 只是声明（finish_pending），
+    // 其余成员在夹具里表态之后工程才结束。centralized 只有入口持有验收权，无需补票。
+    const voteWithGate = except => {
+        for (const name of Object.keys(spec.agents))
+            if (name !== except && capabilities(spec, name).finishGate) call(name, 'finish_run', { runId: 'wait-run', summary: 'fixture acceptance' });
     };
     controller = createBuildingLoop({ team: client, agentName: 'lead',
         // Closing now explicitly exercises inspect -> plan evidence -> finish.
@@ -160,9 +166,14 @@ for (const preset of ['centralized','peers']) for (const mode of ['polling', 'qu
             const dependent=call('b','take_task');if(dependent){taken.push(dependent);finishWorkers();taken.length=0;}
             deliverEvents();await Promise.all(eventPromises);
             await waitUntil('completed');
-            assert.equal(runtime.snapshot().runs[0].status,'completed');
+            // 入口先提交验收声明，其余 finishGate 成员表态后工程结束。
+            assert.equal(runtime.snapshot().runs[0].status, capabilities(spec, 'a').finishGate ? 'active' : 'completed');
+            voteWithGate('lead');
+            assert.equal(runtime.snapshot().runs[0].status, 'completed');
         } else if(mode==='recover-blocked') {
-            assert.equal(result.status,'completed');assert.equal(runtime.snapshot().runs[0].status,'completed');
+            assert.equal(result.status,'completed');
+            voteWithGate('lead');
+            assert.equal(runtime.snapshot().runs[0].status,'completed');
             assert.equal(runtime.snapshot().tasks.find(t=>t.key==='a').attempt,2);
         } else if (mode==='paused-recipient') {
             assert.equal(result.status, 'failed', 'a queue blocked on failed support must not wait forever');
@@ -189,6 +200,14 @@ for (const preset of ['centralized','peers']) for (const mode of ['polling', 'qu
             const deadline = Date.now() + 2000;
             while (controller.status() !== 'completed' && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
             assert.equal(controller.status(), 'completed', mode + ': task result must wake leader for final verification');
+            // 入口提交 finish 后：仅入口持有验收权时工程立即结束；全员持有时先记录声明，
+            // 等其余 finishGate 成员表态（这里由夹具代为提交）。
+            const voters = Object.keys(spec.agents).filter(name => capabilities(spec, name).finishGate && name !== 'lead');
+            if (voters.length) {
+                assert.deepEqual(controller.snapshot().result.teamFinish.waiting, voters, 'finish is recorded, the run waits for the other gates');
+                assert.equal(runtime.snapshot().runs[0].status, 'active');
+            }
+            voteWithGate('lead');
             assert.equal(runtime.snapshot().runs[0].status, 'completed');
             assert(runtime.snapshot().tasks.every(task => task.status === 'completed'));
             assert.equal(blocks.size, 2);
