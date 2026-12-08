@@ -164,6 +164,8 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
         assertWrite: (job, partId, positions) => send('assert_write', { ...scope(job), partId, positions }),
         noteWrite: (job, writes) => send('note_write', { ...scope(job), writes }),
         finish: (job, args = {}) => send('finish_run', { ...scope(job), ...args }),
+        // 只读：工程的最终状态。成员等待期间工程被验收成员结束时，据此收尾。
+        runStatus: job => send('run_status', { runId: job.teamRunId }),
         pause: job => send('pause_run', scope(job)),
         resume: job => send('resume_run', scope(job)),
         cancel: job => send(job.teamTask ? 'task_result' : 'cancel_run', { ...scope(job), status: 'cancelled', summary: '用户取消' }),

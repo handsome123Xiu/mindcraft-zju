@@ -651,7 +651,14 @@ function buildPermGrid() {
     tools.map(tool => `<label><input type="checkbox" data-perm="${tool}"> ${tool}</label>`).join('') + '</details>'
   ).join('');
   $('#permGrid').querySelectorAll('[data-perm]').forEach(box => box.onchange = writePermissions);
-  for (const id of ['capFinish', 'capWhitelist']) $('#' + id).onchange = writePermissions;
+  // 验收权默认按角色给，由用户在这里决定给谁。验收包含取证：勾上"全局验收"时一并勾上 inspect_build
+  // （取消验收权不改动其他勾选）。
+  $('#capFinish').onchange = event => {
+    const evidence = $('#permGrid').querySelector('[data-perm="inspect_build"]');
+    if (event.target.checked && evidence) evidence.checked = true;
+    writePermissions();
+  };
+  $('#capWhitelist').onchange = writePermissions;
   if (selected?.type === 'agent') fillPermPanel(graph.agents[selected.name]);
 }
 function permissionsFor(agent) {

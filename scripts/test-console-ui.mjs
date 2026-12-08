@@ -135,6 +135,22 @@ try {
             assert(Number.isFinite(position.x) && Number.isFinite(position.y));
         }
         assert(preset.edges.every(edge => edge.label && edge.description && !edge.kind && !edge.type));
+        // 验收权默认按角色给，由用户在权限面板里决定给谁（流水线默认只有验收成员持有）。
+        if (mode === 'pipeline') {
+            const gate = name => evaluate(`JSON.parse(document.querySelector('#teamEditor').value).agents[${JSON.stringify(name)}].permissions.finishGate`);
+            assert.deepEqual((await Promise.all(names.map(async name => [name, await gate(name)]))).filter(([, held]) => held).map(([name]) => name),
+                ['acceptor'], '流水线默认只有验收成员持有验收权');
+            assert.equal(await evaluate("document.querySelector('#capFinish').checked"), false, '入口设计者默认没有验收权');
+            await evaluate("document.querySelector('#capFinish').checked = true; document.querySelector('#capFinish').dispatchEvent(new Event('change'))");
+            assert.equal(await gate('designer'), true, '用户可以把验收权配置给设计者');
+            assert.equal(await gate('acceptor'), true, '配置一位成员不改动其他成员的验收权');
+            await evaluate("document.querySelector('#capFinish').checked = false; document.querySelector('#capFinish').dispatchEvent(new Event('change'))");
+            assert.equal(await gate('designer'), false, '也可以再收回');
+            // 权限面板按分组顺序重排 allow，这里按集合比较。
+            const roundTripped = await evaluate("JSON.parse(document.querySelector('#teamEditor').value).agents.designer.permissions");
+            const sorted = permissions => ({ ...permissions, allow: [...permissions.allow].sort() });
+            assert.deepEqual(sorted(roundTripped), sorted(template.agents.designer.permissions), '勾选/取消验收权不丢失设计者的其他能力');
+        }
         if (['pipeline', 'parallel', 'handoff', 'blackboard', 'swarm'].includes(mode)) {
             await evaluate("document.querySelector('#canvasWrap').scrollIntoView({block:'center'})");
             await screenshot('preset-' + mode + '.png');
@@ -157,6 +173,18 @@ try {
                 assert(edited.agents.builder.permissions.allow.includes(tool), 'permission editor retains '+tool);
                 assert(!edited.agents.builder.permissions.deny.includes(tool));
             }
+            assert.equal(edited.agents.designer1.permissions.finishGate, false, '共享黑板默认只有施工入口持有验收权');
+            // 用户把验收权配置给设计师：选中节点、勾上"全局验收"，白名单自动带上取证工具。
+            await evaluate("document.querySelector('#canvasWrap').scrollIntoView({block:'center'})");
+            const designerPoint = await evaluate("(()=>{const r=document.querySelector('#teamCanvas').getBoundingClientRect(),p=JSON.parse(document.querySelector('#teamEditor').value).agents.designer1.position;return {x:r.left+p.x,y:r.top+p.y};})()");
+            await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: designerPoint.x, y: designerPoint.y, button: 'left', clickCount: 1 });
+            await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: designerPoint.x, y: designerPoint.y, button: 'left', clickCount: 1 });
+            assert.equal(await evaluate("document.querySelector('#capFinish').checked"), false, '设计师默认没有验收权');
+            await evaluate("document.querySelector('#capFinish').checked = true; document.querySelector('#capFinish').dispatchEvent(new Event('change'))");
+            const granted = await evaluate("JSON.parse(document.querySelector('#teamEditor').value).agents.designer1.permissions");
+            assert.equal(granted.finishGate, true, '用户可以把验收权配置给设计师');
+            assert(granted.allow.includes('inspect_build'), '验收权自动带上取证工具 inspect_build');
+            for (const tool of template.agents.designer1.permissions.allow) assert(granted.allow.includes(tool), '勾验收权不丢其他能力：' + tool);
             boardFixture={running:false,agents:[],tasks:[],proposals:[],claims:{},runs:[{id:'ui-blackboard',status:'active',spec:template,
                 blueprintDrafts:{latest:'ui-draft',items:{'ui-draft':{id:'ui-draft',author:'designer1',summary:'两格平台',shapes:[{kind:'point',at:[0,0,0],block:'stone'}]}}},
                 blackboard:{revision:1,entries:{review:{key:'review/ui-draft/designer1',author:'designer1',revision:1,content:'approve=true <script>text only</script>'}}}}]};

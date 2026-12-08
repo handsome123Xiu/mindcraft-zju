@@ -123,7 +123,8 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
     // 并对 world 变更类动作加租约检查。权限在每次调用时重读（支持重组队形）。
     const teamGate = toolName => {
         const boardMaterialRead=toolName==='list_materials' && team?.runtime && actionAllowed(team.spec(),team.self,'blueprint_blackboard').allowed;
-        // 持有验收权的成员在协调回合也要能 inspect_build 取证，再单独提交 finish。
+        // 验收权包含取证：持有 finishGate 的成员总能 inspect_build（协调回合也一样），
+        // 用户只在前端勾上验收权就足以让它表态；finish 本身就会跑同一次全场检查。
         const acceptanceEvidence=toolName==='inspect_build' && Boolean(team?.spec()) && roleOf(team.spec(),team.self).finishGate;
         if (job.teamCoordination && !(toolName === 'reassign_task' && team?.spec()?.agents?.[team.self]?.taskAcceptanceTo) && !BLACKBOARD_TOOLS.has(toolName) && !boardMaterialRead && !acceptanceEvidence && !['get_tool_help', 'send_message', 'broadcast', 'list_peers', 'list_tasks', 'respond_task_share', 'observe_environment', 'observe_cells',
             'inspect_block', 'look_at', 'move_to', 'fly_to', 'land_at'].includes(toolName)) throw new Error('队友协调回合只允许观察、移动和回复');
@@ -131,7 +132,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         const spec = team.spec();
         if (!spec) return;
         const { allowed, role } = actionAllowed(spec, team.self, toolName);
-        if (!allowed) {
+        if (!allowed && !acceptanceEvidence) {
             const error = new Error('团队角色 ' + role + ' 不允许执行 ' + toolName +
                 '（team.json 由组织者配置；需要该能力请向用户申请调整角色）');
             Object.assign(error, { code: 'TEAM_ROLE_DENIED', field: 'name' });

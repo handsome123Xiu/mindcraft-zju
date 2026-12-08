@@ -1,4 +1,5 @@
-// 统一机制端到端：十种范式共用「局部蓝图 + 覆盖 + 判断式验收 + 全员 finishGate 表态」。
+// 统一机制端到端：十种范式共用「局部蓝图 + 覆盖 + 判断式验收 + finishGate 表态」
+// （验收权按角色给默认值、用户可配置：所有持有者都提交 finish 才结束）。
 // 这里跑的是真实链路——SQLite 内存运行时、真实 team client（轮询收件箱）、真实建筑循环
 // （update_plan / design_blueprint / inspect_part / place / dig / delegate_task / complete_task /
 // finish），只把模型和 Minecraft 世界换成脚本。
@@ -156,6 +157,66 @@ const pass = (key, recipient, x0, x1, progress) => ({ action: 'tool', name: 'del
     description: '总目标：x=0..5 铺一条台面。' + progress + '下一步：把 x=' + x0 + '..' + x1 + ' 铺完。',
     success: 'x=' + x0 + '..' + x1 + ' 全部有台面' } });
 const material = (h, x) => h.world.blocks.get(key([x, 0, 0])) ?? 'air';
+
+// P. 流水线（真实 client + 真实建筑循环）：设计者发布共享蓝图并按 partIds 派工；施工成员没有设计权限，
+//    只按这份蓝图建造；末段交付后运行时创建只读验收任务，验收成员取证并 finish，独自结束工程。
+//    没有验收权的设计者在 wait_for_team 中收到"工程已完成"通知后以 completed 收尾，不再请求模型。
+{
+    const spec = TEAM_PRESETS.pipeline(['designer', 'builder', 'acceptor']);
+    assert.deepEqual(Object.keys(spec.agents).filter(name => capabilities(spec, name).finishGate), ['acceptor'], '流水线：验收权默认只在验收成员');
+    const h = harness(spec, {
+        designer: {
+            design: () => row('stone', 0, 3, '设计者发布的共享蓝图'),
+            decide: async context => {
+                if (!context.plan.steps.length) return { action: 'update_plan', steps: [
+                    { id: 'design', title: '发布共享蓝图', success: '共享蓝图已发布' },
+                    { id: 'dispatch', title: '登记施工段', success: '施工段已登记' },
+                    { id: 'wait', title: '等待验收', success: '验收成员结束工程' }] };
+                // 施工成员没有设计权限：设计者是唯一的蓝图发布者，提示直接要求先发布共享蓝图。
+                assert.equal(context.team.design.onlyPublisher, true, '设计者是唯一的蓝图发布者');
+                if (!context.blueprint) {
+                    assert.match(context.nextStep, /先用 design_blueprint 发布共享蓝图，再按 partIds 派工/);
+                    return { action: 'skill', name: 'design_blueprint', args: {} };
+                }
+                if (!context.team.tasks.length) return { action: 'tool', name: 'delegate_task', args: { key: 'stage-1', recipient: 'builder',
+                    partIds: ['part-1'], description: '按共享蓝图铺 x=0..3 台面', success: 'x=0..3 全部为石头' } };
+                return { action: 'wait_for_team', reason: '等待施工段交付与验收' };
+            } },
+        // 施工段拿到的是共享蓝图：脚本只有在没有蓝图时才会去设计，这里让它一设计就报错。
+        builder: builder(() => { throw new Error('施工成员没有设计权限，不能自己设计'); }),
+        acceptor: {
+            design: () => { throw new Error('验收成员不设计'); },
+            decide: async context => {
+                if (!context.team?.assignment) return { action: 'end_turn' };
+                assert.equal(context.team.assignment.kind, 'acceptance', '验收成员领取的是覆盖全场的只读验收任务');
+                if (!context.plan.steps.length) return { action: 'update_plan', steps: [
+                    { id: 'accept', title: '全场验收', success: '现场证据已核对，整体可接受' }] };
+                if (!context.lastInspection?.project) return { action: 'tool', name: 'inspect_build', args: {} };
+                if (context.plan.steps.some(step => step.status !== 'done')) return { action: 'update_plan', patch: true, steps: [
+                    { id: 'accept', status: 'done', evidence: 'inspect_build 现场证据已核对' }] };
+                return { action: 'finish', summary: '全场核验通过', requirementReview: review('inspect_build 现场证据已核对') };
+            } }
+    });
+    try {
+        h.start('x=0..3 铺一条石头台面');
+        await h.until(() => h.run().status === 'completed', '验收成员取证并 finish，独自结束工程');
+        await h.until(() => h.status().designer === 'completed', '等待中的设计者按工程完成收尾');
+        // 设计者每次 wait_for_team 都会留下一份 waiting_team 结果，这里取最后一份。
+        const designer = h.results.findLast(result => result.name === 'designer');
+        assert.equal(designer.status, 'completed', '没有验收权的设计者以完成收尾，而不是停在 waiting_team 或报"工程已结束"');
+        assert.match(designer.reason, /工程已由验收成员结束：全场核验通过/);
+        assert.equal(designer.requirementReview, undefined, '设计者没有提交 finish');
+        assert.deepEqual(Object.keys(h.run().finishVotes), ['acceptor'], '只有验收成员提交了 finish');
+        assert.deepEqual([0, 1, 2, 3].map(x => material(h, x)), ['stone', 'stone', 'stone', 'stone'], '施工段按设计者发布的蓝图建造');
+        assert.deepEqual([...new Set([0, 1, 2, 3].map(x => h.world.authors.get(key([x, 0, 0]))))], ['builder']);
+        const acceptance = h.tasks().find(task => task.kind === 'acceptance');
+        assert.deepEqual([acceptance.from, acceptance.status], ['builder', 'completed'], '末段交付后创建只读验收任务，finish 即结算');
+        assert.deepEqual([h.status().builder, h.status().acceptor], ['completed', 'completed']);
+        // 只读的工程最终状态：成员据此决定按完成还是取消收尾。
+        assert.deepEqual(h.call('designer', 'run_status', { runId: h.run().id }), { status: 'completed', reason: '全场核验通过' });
+        assert.deepEqual(h.errors, []);
+    } finally { h.close(); }
+}
 
 // R. 覆盖留痕与被覆盖格（运行时直连，精确到每一条记录）：后写者胜出；
 //    "先 dig 再 place"记为一次覆盖且以最终材料为准；被覆盖方拿到 superseded 列表，

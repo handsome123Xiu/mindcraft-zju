@@ -409,8 +409,9 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     } finally { f.runtime.close(); }
 }
 
-// Pipeline (designer -> builder -> acceptor, no lead) drives the real clients and
-// scoped building tools without entry approval; the acceptor finishes the run itself.
+// Pipeline (designer publishes the shared blueprint -> builders build from it ->
+// acceptor holds the acceptance gate) drives the real clients and scoped building
+// tools without entry approval; the acceptor finishes the run itself.
 {
     const template = TEAM_PRESETS.pipeline(['designer', 'builder1', 'builder2', 'acceptor']);
     const stale = structuredClone(template);
@@ -427,12 +428,15 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     changedRoute.agents.builder1.taskReportTo = 'acceptor';
     assert.equal(preserveTaskDependencies(changedRoute, template).spec.agents.builder1.taskAfter, undefined);
     assert.equal(pipeline.entryAgent, 'designer');
-    assert.equal(capabilities(pipeline, 'designer').finishGate, true, '无 lead 范式：全员持有验收权');
-    assert.equal(capabilities(pipeline, 'builder1').finishGate, true, '全员 finish 才结束');
+    // 验收权默认按角色：流水线只有验收成员持有；用户可以在前端把它配置给其他成员。
+    assert.equal(capabilities(pipeline, 'designer').finishGate, false, 'the designer designs and dispatches; it holds no acceptance vote by default');
+    assert.equal(capabilities(pipeline, 'builder1').finishGate, false, 'stages build from the published blueprint without an acceptance vote');
     assert.equal(capabilities(pipeline, 'acceptor').finishGate, true, 'the acceptance gate stays on the acceptor');
     assert(!actionAllowed(pipeline, 'acceptor', 'place_block').allowed, 'the acceptor never builds');
     assert(!actionAllowed(pipeline, 'designer', 'place_block').allowed, 'the designer never builds');
-    assert(actionAllowed(pipeline, 'designer', 'inspect_build').allowed, 'the designer gathers site evidence for its own acceptance vote');
+    assert(actionAllowed(pipeline, 'designer', 'design_blueprint').allowed, 'the designer publishes the shared blueprint');
+    assert(!actionAllowed(pipeline, 'builder1', 'design_blueprint').allowed, 'stages never design: they build the published blueprint');
+    assert(actionAllowed(pipeline, 'designer', 'inspect_build').allowed, 'the designer can read the site it designed');
     assert.equal(pipeline.agents.builder1.taskReportTo, 'builder2');
     assert.equal(pipeline.agents.builder2.taskReportTo, 'acceptor');
     assert.equal(pipeline.agents.acceptor.taskAfter, 'builder2');
@@ -455,6 +459,31 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     const gateless = structuredClone(pipeline);
     gateless.agents.acceptor.permissions.finishGate = false;
     assert(!validateTeamSpec(gateless).ok, 'some member must still hold the acceptance gate');
+    // 用户在前端把验收权也给设计者：两位持有者都提交 finish 才结束工程。
+    const sharedGate = structuredClone(pipeline);
+    sharedGate.agents.designer.permissions.finishGate = true;
+    assert(validateTeamSpec(sharedGate).ok, 'the user may grant the acceptance gate to more members');
+    {
+        const g = fixture(sharedGate);
+        try {
+            const vote = g.call('designer', 'finish_run', { runId: 'run' });
+            assert.equal(vote.status, 'finish_pending');
+            assert.deepEqual(vote.waiting, ['acceptor']);
+            assert.throws(() => g.call('builder1', 'finish_run', { runId: 'run' }), /全局验收权限/);
+            assert.equal(g.runtime.snapshot().runs[0].status, 'active', 'the run waits for the acceptor');
+            assert.equal(g.call('acceptor', 'finish_run', { runId: 'run' }).status, 'completed');
+        } finally { g.runtime.close(); }
+    }
+    // 没有共享蓝图时，也不能把范围直接交给没有设计权限的施工段：它们只按设计者发布的蓝图建造。
+    {
+        const g = fixture(pipeline, ':memory:', false);
+        try {
+            assert.throws(() => g.call('designer', 'delegate', { runId: 'run', key: 'by-region', recipient: 'builder1',
+                scope: { region: { min: [0, 0, 0], max: [3, 0, 0] } }, description: '按范围施工', success: '完成' }),
+                /没有设计权限：请先 design_blueprint 发布共享蓝图，再按 partIds 派工/);
+            assert.equal(g.runtime.snapshot().tasks.length, 0, '被拒绝的委托不登记任务');
+        } finally { g.runtime.close(); }
+    }
     const f = fixture(pipeline);
     const chat = [], events = [], requests = [], started = [], clients = [], errors = [];
     const cells = new Map();
@@ -489,8 +518,10 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     const inspectionGate = new Promise(resolve => { releaseInspection = resolve; });
     const completedSources = [];
     try {
-        assert.equal(call('designer', 'finish_run', { runId: 'run' }).status, 'finish_pending',
-            '无 lead 范式：designer 也能表态，但必须全员 finish 才结束工程');
+        assert.throws(() => call('designer', 'finish_run', { runId: 'run' }), /全局验收权限/,
+            '验收权默认只在验收成员：设计者不能提交 finish');
+        assert.throws(() => call('builder1', 'finish_run', { runId: 'run' }), /全局验收权限/,
+            '施工成员只按蓝图建造，不提交 finish');
         assert.throws(()=>call('designer','message',{runId:'run',recipient:'acceptor',text:'direct message'}),/连线/);
         assert.throws(()=>call('designer','delegate',delegate('acceptance','acceptor')),/连线/);
         const stage1 = call('designer', 'delegate', delegate('stage-1', 'builder1', [[0,0,0], [1,0,0], [2,0,0], [3,0,0]]));
@@ -550,8 +581,7 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
                         completedSources.push(task);
                         await team.settle(job, { status: 'completed', summary: name + ' 现场 remaining=0',
                             teamEvidence: tools.inspectTask() });
-                        // 无 lead 范式：施工成员也持有验收权，交付后提交自己的验收声明。
-                        await team.finish(job, { summary: name + ' 本段可接受' });
+                        // 施工成员没有验收权：交付即结束本段，不提交 finish。
                     }
                     status = 'completed';
                 },
@@ -581,12 +611,16 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         assert(f.runtime.snapshot().runs[0] === undefined || f.runtime.snapshot().runs.every(run => run.status === 'completed'), 'the acceptor finished the whole run');
         assert(!requests.some(request => request.name === 'designer'), 'all stages advance without another entry request');
         assert(requests.some(request => request.name === 'acceptor' && request.method === 'finish_run'), 'the acceptor executed finish_run itself');
+        assert.deepEqual(requests.filter(request => request.method === 'finish_run').map(request => request.name), ['acceptor'],
+            'the acceptance member is the only finish submitter');
         assert(!requests.some(request => request.method === 'message'), 'completion itself delivers the handoff');
         assert(events.some(event => event.recipient === 'builder2' && event.from === 'builder1' && event.payload.status === 'completed'));
         assert(events.some(event => event.recipient === 'acceptor' && event.from === 'builder2' && event.payload.status === 'completed'));
-        // finish_run 由验收者自己执行：工程结束后消息队列被清空，designer 的
-        // inbox 不再持有验收结果（旧流水线里这是 lead 的必收事件）。
-        assert.deepEqual(call('designer', 'inbox'), []);
+        // finish_run 由验收者自己执行：工程结束时清空旧消息，只给其余成员留一条"工程已完成"通知——
+        // 没有验收权、还在 wait_for_team 的设计者据此结束等待（见 test-unified-mechanics 的流水线场景）。
+        assert.deepEqual(call('designer', 'inbox').map(message => [message.kind, message.from, message.payload.action]),
+            [['control', 'acceptor', 'completed']], '工程结束后设计者只收到完成通知，不再持有验收结果');
+        assert.deepEqual(call('builder1', 'inbox').map(message => [message.kind, message.payload.action]), [['control', 'completed']]);
         assert.equal(cells.size, 8);
         for (const [speaker, recipient] of [['builder1', 'builder2'], ['builder2', 'acceptor']]) {
             assert(chat.some(item => item.speaker === speaker && item.text.includes('[-> ' + recipient + ']') && item.text.includes('阶段交付')),
@@ -1096,7 +1130,8 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
 {
     const peers = TEAM_PRESETS.peers(['arch_1', 'arch_2', 'arch_3']);
     assert(actionAllowed(peers, 'arch_2', 'design_blueprint').allowed, 'peer members can all design');
-    assert(Object.keys(peers.agents).every(name => capabilities(peers, name).finishGate), '无 lead 范式：全员持有验收权');
+    assert.deepEqual(Object.keys(peers.agents).filter(name => capabilities(peers, name).finishGate), ['arch_1'],
+        '验收权默认只在入口；用户可以在前端把它配置给其他成员');
     const f = fixture(peers, ':memory:', false);
     try {
         // entry 先广播协商，推选 arch_2 设计
@@ -1114,11 +1149,22 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         assert(dispatch.taskId, 'entry dispatches against a blueprint another member published');
         const worker = f.call('arch_2', 'take_task').task;
         f.finish('arch_2', worker, 2);
-        // 全员 finish 才结束：入口先提交验收声明，其余成员随后表态。
-        assert.equal(f.call('arch_1', 'finish_run', { runId: 'run' }).status, 'finish_pending');
-        f.call('arch_2', 'finish_run', { runId: 'run' });
-        assert.equal(f.call('arch_3', 'finish_run', { runId: 'run' }).status, 'completed');
+        // 验收权默认只在入口：其他成员不能提交 finish，入口 finish 即结束工程。
+        assert.throws(() => f.call('arch_2', 'finish_run', { runId: 'run' }), /全局验收权限/);
+        assert.equal(f.call('arch_1', 'finish_run', { runId: 'run' }).status, 'completed');
     } finally { f.runtime.close(); }
+    // 用户在前端把验收权也给 arch_3：两位持有者都提交才结束。
+    const sharedGate = structuredClone(peers);
+    sharedGate.agents.arch_3.permissions = { deny: [], finishGate: true };
+    assert(validateTeamSpec(sharedGate).ok);
+    const g = fixture(sharedGate, ':memory:', false);
+    try {
+        const vote = g.call('arch_1', 'finish_run', { runId: 'run' });
+        assert.equal(vote.status, 'finish_pending');
+        assert.deepEqual(vote.waiting, ['arch_3']);
+        assert.throws(() => g.call('arch_2', 'finish_run', { runId: 'run' }), /全局验收权限/);
+        assert.equal(g.call('arch_3', 'finish_run', { runId: 'run' }).status, 'completed');
+    } finally { g.runtime.close(); }
 }
 // 没有设计权限的成员发布仍被拒：权限层不变，范式只是通过 permissions 放行局部蓝图。
 {

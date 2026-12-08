@@ -17,6 +17,10 @@ import { createBlackboardBlueprintDesigner } from './blueprint-blackboard.js';
 
 class LoopLimitError extends Error {}
 class InputChangedError extends Error {}
+// 成员等待期间工程已结束（验收成员提交了全部 finish，或工程被取消）：运行时对
+// context / resume_run 一律回"工程不存在或已结束"。run() 据此按工程的最终状态收尾，
+// 不把它当成故障反复重试。
+class TeamRunEndedError extends Error {}
 
 // update_plan semantic failures must carry INVALID_PLAN so the loop's recovery
 // hint and field/expected diagnostics reach the model; plain Errors only retry blindly.
@@ -92,9 +96,12 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
             edges: team.spec().edges,
             runtime: team.runtime ?? false,
             ...(team.spec().benchmarkWork ? {workMode:team.spec().benchmarkWork} : {}),
-            // 下一步提示需要的能力位：能否自己发布蓝图、是否独立工地范式（用 delegate_site）。
+            // 下一步提示需要的能力位：能否自己发布蓝图、是否独立工地范式（用 delegate_site）、
+            // 以及其他成员是否都没有设计权限（那样按范围委托就没人能设计，必须先发布共享蓝图）。
             design: { publish: actionAllowed(team.spec(), team.self, 'design_blueprint').allowed,
-                sites: team.spec().blueprintMode === 'independent' },
+                sites: team.spec().blueprintMode === 'independent',
+                onlyPublisher: actionAllowed(team.spec(), team.self, 'design_blueprint').allowed &&
+                    !Object.keys(team.spec().agents).some(peer => peer !== team.self && actionAllowed(team.spec(), peer, 'design_blueprint').allowed) },
             ...(job.teamContext?.parallelReview ? {parallelReview:job.teamContext.parallelReview} : {}),
             // 紧凑任务视图：完整记录（长描述/凭据/scope）由 list_tasks 按需读取。
             tasks: (job.teamContext?.tasks ?? []).map(task => {
@@ -266,6 +273,20 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             !task.claimStalled && job.teamContext.peers?.some(peer => peer.name === task.to && peer.online && peer.canAcceptTask)));
     }
 
+    const endedError = error => { if (!/已结束/.test(error.message)) throw error; throw new TeamRunEndedError(error.message); };
+    const resumeTeamRun = async job => { try { await team.resume(job); } catch (error) { endedError(error); } };
+    const refreshTeamRun = async job => { try { await team.refresh(job); } catch (error) { endedError(error); } };
+    // 工程结束后的本地结果：工程验收通过时，没有持有任务的成员按完成收尾；
+    // 仍在施工 / 协调的成员按取消收尾（与工程被取消一致），不把自己没建完的任务报成完成。
+    const endedRunResult = async job => {
+        let ended = null;
+        try { ended = await team.runStatus(job); } catch { /* 运行时不可用时按取消收尾 */ }
+        const note = ended?.reason ? '：' + ended.reason : '';
+        if (ended?.status !== 'completed') return { status: 'cancelled', reason: '工程已结束' + note };
+        return job.teamTask ? { status: 'cancelled', reason: '工程已由验收成员结束' + note }
+            : { status: 'completed', reason: '工程已由验收成员结束' + note };
+    };
+
     function checkpoint(type = 'state', data = job, id = job.id) {
         const copy = structuredClone(data);
         const pending = saves.then(() => save(id, type, copy));
@@ -362,7 +383,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
         let tools;
         try {
             if (team?.runtime && !job.teamRunId) await team.openRun(job);
-            if (team?.runtime && !job.teamTask && !job.teamCoordination) await team.resume(job);
+            if (team?.runtime && !job.teamTask && !job.teamCoordination) await resumeTeamRun(job);
             job.supportedMaterials = world.supportedMaterials?.() ?? MATERIALS;
             tools = createBuildingTools({ world, job, design: createBlueprintSkill(countedModel), blackboardDesign: createBlackboardBlueprintDesigner(countedModel), checkpoint, sendMessage, peers, team,
                 onProgress: info => report('progress', info) });
@@ -386,7 +407,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                 const teamRevision = job.teamEventRevision ?? 0;
                 decisionTeamRevision = teamRevision;
                 try {
-                    if (team?.runtime) await team.refresh(job);
+                    if (team?.runtime) await refreshTeamRun(job);
                     if (job.teamContext?.paused) {
                         job.teamPaused = true;
                         throw new LoopLimitError('团队工程已暂停，等待协调者恢复');
@@ -558,7 +579,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                     }
                     signal.throwIfAborted();
                 } catch (error) {
-                    if (signal.aborted || error instanceof LoopLimitError) throw error;
+                    if (signal.aborted || error instanceof LoopLimitError || error instanceof TeamRunEndedError) throw error;
                     if (['API_TIMEOUT', 'API_NETWORK_ERROR', 'API_HTTP_ERROR'].includes(error.code)) {
                         const reason = error.code === 'API_TIMEOUT' ? '模型请求等待 ' + Math.round(error.timeoutMs / 1000) +
                             ' 秒后超时，已保存进度。请检查 API 服务或推理配置，然后发送“继续”重试' :
@@ -625,7 +646,9 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             }
         } catch (error) {
             const reason = signal.aborted ? signal.reason : error;
-            result = { status: session.stop ?? (reason instanceof LoopLimitError ? 'paused' : 'blocked'), reason: reason.message };
+            // 工程已在等待期间结束：按工程的最终状态收尾，不再请求模型，也不报成故障。
+            result = reason instanceof TeamRunEndedError ? await endedRunResult(job)
+                : { status: session.stop ?? (reason instanceof LoopLimitError ? 'paused' : 'blocked'), reason: reason.message };
             if (!session.stop && reason instanceof LoopLimitError && team?.runtime && !job.teamTask && !job.teamCoordination) {
                 // The final call may have delegated work after our last read.
                 try { await team.refresh(job); } catch { /* Keep the original failure if runtime is unavailable. */ }
@@ -777,6 +800,13 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             await checkpoint();
             if (event.kind === 'control') {
                 if (event.payload.action === 'cancel' && (job.teamTask || job.teamCoordination)) { await controller.stop('cancelled'); return true; }
+                // 工程已由验收成员结束：仍在施工 / 协调的成员按取消收尾（与工程取消一致，任务已被运行时收回）；
+                // 等待团队事件的成员醒来后由 run() 按工程的最终状态收尾。
+                if (event.payload.action === 'completed') {
+                    if (active && (job.teamTask || job.teamCoordination)) { await controller.stop('cancelled'); return true; }
+                    if (!active && job.status === 'waiting_team') run().catch(error => report('team_error', { reason: error.message }));
+                    return true;
+                }
                 if (event.payload.action === 'pause' && (active || ['waiting_team', 'waiting_user'].includes(job.status))) {
                     job.teamPaused = true;
                     await controller.stop('paused');

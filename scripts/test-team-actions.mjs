@@ -27,8 +27,12 @@ assert.equal(validateTeamSpec(TEAM_PRESETS.centralized(['alpha', 'beta'])).ok, t
     assert(validateTeamSpec(graph).ok, 'communication cycles are valid');
     const duplicate = validateTeamSpec({ ...graph, edges: [...graph.edges, { from: 'b', to: 'a', description: '重复关系' }] });
     assert(!duplicate.ok && duplicate.errors.some(e => e.includes('一条关系')));
-    const leadless = validateTeamSpec({ ...graph, agents: { ...graph.agents, a: { role: 'builder' } } });
+    // 入口可以没有设计权限；验收权默认按角色给，所以这里让入口自己持有。
+    const leadless = validateTeamSpec({ ...graph, agents: { ...graph.agents,
+        a: { role: 'builder', permissions: { deny: ['design_blueprint'], finishGate: true } } } });
     assert(leadless.ok, '入口不再需要蓝图设计权限');
+    const unaccepted = validateTeamSpec({ ...graph, agents: { ...graph.agents, a: { role: 'builder' } } });
+    assert(!unaccepted.ok && unaccepted.errors.some(e => e.includes('finishGate')), '其余成员默认不持有验收权：验收权要显式配置');
     const gateless = validateTeamSpec({ ...graph,
         agents: Object.fromEntries(Object.keys(graph.agents).map(name => [name, { role: 'builder' }])) });
     assert(!gateless.ok && gateless.errors.some(e => e.includes('finishGate')), '仍需至少一名验收者');

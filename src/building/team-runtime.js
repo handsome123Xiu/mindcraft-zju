@@ -264,7 +264,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         for (const proposal of Object.values(state.proposals ?? {})) if (proposal.taskId === task.id && ['proposed', 'accepted'].includes(proposal.status)) proposal.status = 'expired';
         task.token = null;
     }
-    function endRun(state, run, status, reason = '') {
+    function endRun(state, run, status, reason = '', by = run.root) {
         for (const task of Object.values(state.tasks)) if (task.runId === run.id && !terminal(task)) {
             task.status = 'cancelled'; task.reason = reason;
             task.finishedToken = task.token ?? task.finishedToken;
@@ -272,8 +272,11 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         }
         run.status = status; run.reason = reason; run.endedAt = now(); run.paused = false;
         state.messages = state.messages.filter(message => message.runId !== run.id);
-        if (status !== 'completed') for (const to of Object.keys(run.spec.agents)) if (to !== run.root) {
-            notify(state, run, run.root, to, 'control', { action: 'cancel' });
+        // 结束时通知其余成员（by 为结束者，null 表示全体）：取消 / 失败沿用 cancel；
+        // 验收通过通知 completed，等待中的协调者据此按工程的最终状态收尾——
+        // 没有验收权的入口（如流水线设计者）不会再被别的消息唤醒。
+        for (const to of Object.keys(run.spec.agents)) if (to !== by) {
+            notify(state, run, by ?? run.root, to, 'control', { action: status === 'completed' ? 'completed' : 'cancel' });
         }
         for (const [id, claim] of Object.entries(state.claims)) if (claim.runId === run.id) delete state.claims[id];
         for (const proposal of Object.values(state.proposals)) if (proposal.runId === run.id && ['proposed', 'accepted'].includes(proposal.status)) proposal.status = 'expired';
@@ -317,9 +320,10 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         for (const run of Object.values(state.runs)) {
             if (run.status !== 'active' || !run.finishVotes || run.finishDeadline == null || now() < run.finishDeadline) continue;
             const abstained = finishHolders(run).filter(agent => !run.finishVotes[agent]);
+            // 超时兜底没有唯一的结束者：通知全体（含尚未表态的入口）。
             endRun(state, run, 'completed', abstained.length
                 ? '验收超时兜底：' + abstained.join('、') + ' 未在期限内表态，视为弃权'
-                : '验收超时兜底');
+                : '验收超时兜底', null);
         }
         for (const task of Object.values(state.tasks)) {
             if (task.status !== 'running') continue;
@@ -452,10 +456,12 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 peer.status = args.status ?? 'idle';
                 peer.canAcceptTask = args.canAcceptTask === true;
             }
-            const readOnly = ['peers', 'context', 'claims', 'assert_write', 'inbox', 'blackboard_read', 'blackboard_wait', 'blackboard_draft_context', 'superseded', 'overwrites'].includes(method);
+            const readOnly = ['peers', 'context', 'claims', 'assert_write', 'inbox', 'blackboard_read', 'blackboard_wait', 'blackboard_draft_context', 'superseded', 'overwrites', 'run_status'].includes(method);
             const execute = readOnly ? fn => structuredClone(fn(current)) : mutate;
             return execute(state => {
                 const run = args.runId && state.runs[args.runId];
+                // 工程的最终状态：成员发现自己等待的工程已结束时据此收尾（工程结束后 context 等请求会被拒绝）。
+                if (method === 'run_status') return run?.spec.agents[name] ? { status: run.status, reason: run.reason ?? '' } : null;
                 const permission = { delegate_site: 'delegate_site', delegate: 'delegate_task', prepare_parallel: 'prepare_parallel_build', reassign: 'reassign_task',
                     propose_share: 'propose_task_share', respond_share: 'respond_task_share', commit_share: 'commit_task_share',
                     publish: 'design_blueprint', claim: 'claim_part', release: 'release_part', parallel_drafts: 'parallel_drafts',
@@ -708,6 +714,10 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         if (recipient === run.root || (parent && (recipient === parent.to || ancestorOwns(state, parent, recipient)))) throw new Error('不能委托给正在等待它的上级任务执行者或工程入口');
                         const region = args.scope?.region ? bounds(args.scope.region, '委托范围') : null;
                         if (!region) throw new Error('请用 scope.region 指定该成员负责的范围，由其自行设计局部蓝图');
+                        // 按范围委托的任务由接收者自己设计局部蓝图：没有设计权限的成员（如流水线施工段）
+                        // 领了也无法开工，直接拒绝并指路"先发布共享蓝图，再按 partIds 派工"。
+                        if (!actionAllowed(run.spec, recipient, 'design_blueprint').allowed) throw new Error('按范围委托需要 ' + recipient +
+                            ' 自己设计局部蓝图，但它没有设计权限：请先 design_blueprint 发布共享蓝图，再按 partIds 派工');
                         // 持任务的成员只能交出自己被委托范围内的区域。
                         const ownRegion = parent?.scope?.region;
                         if (parent && (!ownRegion || !containsPosition(ownRegion, region.min) || !containsPosition(ownRegion, region.max))) throw new Error('不能委托自己施工范围以外的方块');
@@ -1082,7 +1092,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                             aggregateIfSettled(state, run);
                         }
                         const waiting = finishHolders(run).filter(agent => !run.finishVotes[agent]);
-                        if (!waiting.length) return endRun(state, run, 'completed', summary);
+                        if (!waiting.length) return endRun(state, run, 'completed', summary, name);
                         run.finishDeadline ??= now() + finishTimeoutMs;
                         for (const to of waiting) {
                             notify(state, run, name, to, 'message', {

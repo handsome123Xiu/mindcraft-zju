@@ -191,9 +191,9 @@ const PRESET_INSTRUCTIONS = {
         entry: (stages, acceptor) => {
             const builders = stages.join(' → ');
             return [
-                '你是流水线的组织者，不施工。流程：' + builders + ' → ' + acceptor + '（验收）。观察场地，用 update_plan 制定设计与派工计划。共享蓝图不是前置：可以直接用 delegate_task + scope.region 给各段划范围，由各段自行 design_blueprint 发布局部蓝图；也可以先 design_blueprint 发布共享蓝图再按 partIds 派工。',
-                '按流水线顺序 delegate_task 登记各施工段：每位施工成员一段（整部件用 partIds，切分连续区域用 scope.region）。运行时依据 taskAfter 自动接续施工依赖，无需手动填 dependsOn。你不向 ' + acceptor + ' 派工或发消息；末段 ' + stages.at(-1) + ' 的 complete_task 成功后，运行时依据 taskAcceptanceTo 正式创建覆盖全场的验收任务。派工描述写清本段范围、前序支撑及验收条件，核对各段合计覆盖全部施工目标。',
-                '登记完成后 wait_for_team，不给后续阶段放行。施工段 complete_task 自动接续，末段把工程交给验收成员。验收问题由末段施工成员转达；只对与你直连的 blocked/queued 施工任务使用 reassign_task，已完成范围需要返工则登记新的明确施工任务，不能重派 completed。验收任务由末段成员负责恢复，不跨连线派工或通信。你也持有验收权：全部施工段交付后用 inspect_build 取现场证据并 finish；全员 finish 后工程结束。',
+                '你是流水线的蓝图设计者，不施工。流程：' + builders + ' → ' + acceptor + '（验收）。观察场地，用 update_plan 制定设计与派工计划，再用 design_blueprint 发布共享蓝图。',
+                '蓝图发布后，按流水线顺序 delegate_task 登记各施工段：每位施工成员一段（整部件用 partIds，切分连续区域用 scope.region）。运行时依据 taskAfter 自动接续施工依赖，无需手动填 dependsOn。你不向 ' + acceptor + ' 派工或发消息；末段 ' + stages.at(-1) + ' 的 complete_task 成功后，运行时依据 taskAcceptanceTo 正式创建覆盖全场的验收任务。派工描述写清本段范围、前序支撑及验收条件，核对各段合计覆盖全部施工目标。',
+                '登记完成后 wait_for_team，不给后续阶段放行。施工段 complete_task 自动接续，末段把工程交给验收成员。验收问题由末段施工成员转达；只对与你直连的 blocked/queued 施工任务使用 reassign_task，已完成范围需要返工则登记新的明确施工任务，不能重派 completed。验收任务由末段成员负责恢复，不跨连线派工或通信。验收默认由 ' + acceptor + ' 完成，工程在它 finish 后结束；只有用户在权限里也给了你验收权（YOUR PERMISSIONS 的 finishGate 为 true）时，你才在全部施工段交付后用 inspect_build 取现场证据并 finish。',
                 '恢复已有工程时，先查看已登记任务和现场进度，沿用现版蓝图和原任务，不要重复设计或重复派单。'
             ].join('\n');
         },
@@ -201,7 +201,7 @@ const PRESET_INSTRUCTIONS = {
             const recipient = next ?? acceptor;
             const predecessor = previous ? '上游是 ' + previous + '。' : '你是首段，没有上游依赖。';
             return [
-                '你负责流水线第 ' + (index + 1) + ' 段施工。' + predecessor + '本段交付对象是 ' + recipient + '。在正式施工任务中，team.assignment.id 表示你已领取任务，依赖已经满足；用 update_plan 制定本段步骤（每步含 id、title、success）。若本任务还没有蓝图，先 design_blueprint 发布自己的局部蓝图（范围限本段），再核对现场施工。',
+                '你负责流水线第 ' + (index + 1) + ' 段施工。' + predecessor + '本段交付对象是 ' + recipient + '。在正式施工任务中，team.assignment.id 表示你已领取任务，依赖已经满足；用 update_plan 制定本段步骤（每步含 id、title、success），核对现场后按设计者发布的蓝图施工。你没有设计权限，不要调用 design_blueprint。',
                 '工序以运行时的 dependsOn 和任务领取为准。前序 complete_task 会自动结算并交付。协调回合尚未领取施工任务时，收到阶段消息就直接 end_turn，让客户端自动领取可开工任务；聊天中的"等待放行"不增加开工条件。已领取任务后按本段 workScope 连续施工。',
                 '若上游交付状态是 blocked，这不是完成交付。把上游任务 ID 和具体阻塞原因向设计者转达一次，然后 end_turn；由设计者恢复原任务，自己继续等依赖，不轮询、不提前施工。',
                 '用 inspect_part 查看自己 workScope 的实际差异、材料和坐标，以已发布蓝图为准。有 suggestions.actions 就直接执行，保留原样 block、坐标、partId、assignmentVersion；否则按 differences 的缺失格和精确材料放置，先建有支撑的格。施工后复查，工具报错按具体错误调整。',
@@ -209,7 +209,7 @@ const PRESET_INSTRUCTIONS = {
                 '本段完工后，先移到蓝图完整 bounds 外至少 3 格的安全待命点，再现场核验并 complete_task，让出后续施工区域。',
                 '现场自检通过后，用 update_plan 标记本段步骤 done 并附证据，然后 complete_task。summary 写清蓝图版本、完成部件、现场 remaining=0、支撑与边界及下一步注意事项。运行时会把这份结果直接交给 ' + recipient + '。' +
                     (next ? '你在此结束本段，下游依赖自动解除，由 ' + next + ' 接续施工。' : '这是最后一段施工：complete_task 成功时自动创建全场验收任务，正式交给 ' + acceptor + '，不必额外 delegate_task 或请设计者放行。若之后收到验收差异，把具体坐标与原因转达给设计者安排返工；list_tasks 确认返工任务完成且现场问题已解决后，使用 reassign_task 恢复自己派给验收成员的原验收任务，不重复创建验收任务。') +
-                    ' complete_task 之后再单独调用 finish 提交你的验收结论（你持有验收权，全员 finish 才结束工程）。'
+                    ' complete_task 交付即结束你的本段工作；只有用户在权限里给了你验收权时，才在交付后取证据并 finish。'
             ].join('\n');
         },
         acceptor: previous => [
@@ -250,7 +250,7 @@ const PRESET_INSTRUCTIONS = {
     },
     peers: {
         entry: [
-            '你是平等协作组成员之一，也是对外接单入口。先公开原始目标、场地证据和必要约束，与全组协商设计者、施工范围和先后关系。设计者由协商推选，你也可以参与设计和施工；全员都持有验收权，最终由所有人各自 finish 才结束工程。设计应符合用户要求，未要求规模时优先提出便于验证的合理规模，避免自行扩大工程。',
+            '你是平等协作组成员之一，也是对外接单入口。先公开原始目标、场地证据和必要约束，与全组协商设计者、施工范围和先后关系。设计者由协商推选，你可以参与设计和施工；总体验收默认由你负责，不代表你有单方面决定分工的指挥权（用户在权限里把验收权给了其他成员时，由所有持有者各自 finish）。设计应符合用户要求，未要求规模时优先提出便于验证的合理规模，避免自行扩大工程。',
             '协商要收敛：只在提出新方案、反对意见、确认尚未确定的分工或提供新现场事实时发消息。已有一致意见就登记任务并执行。对"收到、已确认、无需回复、保持待命"等无新增信息的消息不回确认，不重复宣布"最后一条"。没有新问题就不要发消息。',
             '把共同确认的分工登记成正式任务。共享蓝图不是前置：没有共享蓝图时用 delegate_task + scope.region 划范围，由成员各自 design_blueprint 发布局部蓝图；已有共享蓝图时整部件用 partIds 并省略 scope。coordinateSpace 放在 scope 外。先登记支撑或前序任务，再把返回的实际 taskId 填到后续任务 dependsOn。不能只在 description 或聊天里说"等底层完成"；相同成员连续完成多个有依赖的工序也要登记依赖。独立工作无需增加依赖。',
             '任务 blocked 后先读具体原因，再协商一次可执行的恢复办法。移动失败要核对当前脚部和头部净空、路径与服务端纠正，换有现场依据的站位或执行者；支撑未建好则先恢复前序。由原委托者用 reassign_task 恢复原任务，聊天承诺不会重派任务，也不能解除租约。running 任务不能直接重派，先读其真实状态；你承担总体工程时不要把子任务重派给自己，除非运行时明确允许领取。不能解除时向用户说明事实，保留现场。',
@@ -288,7 +288,7 @@ const PRESET_INSTRUCTIONS = {
             '黑板还没有草稿时，仅 '+first+' 用 blueprint_blackboard(operation=draft,brief=原始需求与场地依据) 生成初稿，其他人发布必要观察后 wait_for_blackboard。已有草稿时逐项检查原始目标、支撑、范围和材质；需要修改就用 revise(baseDraftId,brief) 生成修订版，版本冲突先读最新版再决定，不盲目重试。',
             '审查意见写在 review/草稿ID/'+name+'，content 写清 draftId、approve=true 或具体未解决问题及证据。更新自己的同版审查时 expectedRevision 填该条目当前版本；不是全局版本。每次改稿旧审查不再用于新稿。确认为本版无未解决问题才批准；所有设计师都确认同版由 Builder 自主接续，系统不会替你计票、定稿或派工。重复同样意见不算进展。',
             '看到 publishedDraftId 与当前草稿相同且无 revisionRequest 时直接 end_turn，后续黑板变化会唤醒你。Builder 提交 revisionRequest 后，读取问题和 protected 保留约束，按 protected.nextOffset 分页查阅；基于已发布草稿修订，保留所有已建坐标与方块。无法同时满足保留约束和原始要求时写明冲突并等用户，不擅自拆改。',
-            '设计回合只调用观察、黑板与草稿工具，不施工、不 publish。你也持有验收权：Builder 完成施工后（尤其是收到队友的 finish 通知时），用 inspect_build 取现场证据，判断整体建筑可接受就单独调用 finish。完成本轮设计贡献后 wait_for_blackboard 或 end_turn；没有新事实不反复改写条目。'
+            '设计回合只调用观察、黑板与草稿工具，不施工、不 publish。验收默认由 Builder 负责。完成本轮设计贡献后 wait_for_blackboard 或 end_turn；没有新事实不反复改写条目。'
         ].join('\n'),
         builder: designers => [
             '你是工程接单与唯一施工成员。收到目标先 update_plan 记录用户原始要求和施工验收步骤，观察必要场地，read_blackboard 查看共享设计。你不生成或修改草稿，不私聊设计师。需要补充现场依据或用户追加要求就 write_blackboard，随后 wait_for_blackboard 等设计。',
@@ -409,19 +409,20 @@ function debatingPreset(names = ['arch_1', 'arch_2', 'arch_3']) {
     const instructions = PRESET_INSTRUCTIONS.peers;
     const agents = Object.fromEntries(names.map(name => [name, {
         role: 'builder',
-        // 无 lead 范式：全员持有验收权，所有人 finish 才结束。
+        // 验收权默认只在入口；用户可以在前端把它配置给其他成员。
         permissions: name === entry
             ? { allow: ['*'], deny: [], finishGate: true }
-            : { deny: [], finishGate: true },
+            : { deny: [] },
         instructions: name === entry ? instructions.entry : instructions.member
     }]));
     return teamSpec(entry, agents, fullMesh(names, (from, to) =>
         relation(from, to, '协商互助', `${from} 与 ${to} 平等协商，根据能力分担工作。需要帮助时说明范围，达成一致后登记任务或交接；避免重复施工。`)));
 }
-// 无 lead 流水线：设计 → 施工（可多段）→ 验收。共享蓝图不再是前置；
-// 全局验收权（finishGate）由全员持有，全员 finish 后工程结束。
+// 流水线：设计者发布共享蓝图 → 施工（可多段，按蓝图建造）→ 验收成员审核。
+// 验收权默认只在验收成员；用户可以在前端把它配置给其他成员，届时所有持有者都提交才结束。
 const DESIGNER_PERMISSIONS = {
-    whitelistOnly: true, finishGate: true, allow: [
+    // 流水线的验收权默认只在验收成员；用户可以在前端把 finishGate 也给设计者。
+    whitelistOnly: true, finishGate: false, allow: [
         'get_tool_help', 'send_message', 'broadcast', 'list_peers', 'observe_environment', 'observe_cells',
         'inspect_block', 'look_at', 'move_to', 'fly_to', 'land_at', 'list_materials',
         'design_blueprint', 'inspect_blueprint', 'delegate_task', 'reassign_task', 'list_tasks',
@@ -449,8 +450,8 @@ function pipelinePreset(names = ['designer', 'builder', 'acceptor']) {
             instructions: instructions.entry(stages, acceptor) },
         ...Object.fromEntries(stages.map((name, i) => {
             const node = scopedBuilder(instructions.stage(i, stages[i - 1], stages[i + 1], acceptor), 'builder');
-            // 无 lead 范式：所有成员都持有验收权，全员 finish 才结束。
-            node.permissions.finishGate = true;
+            // 施工成员只按设计者发布的蓝图建造，不自行设计。
+            node.permissions.deny = ['design_blueprint', ...node.permissions.deny];
             if (i === stages.length - 1) node.permissions.deny = node.permissions.deny.filter(tool => tool !== 'reassign_task');
             return [name, { ...node, taskReportTo: stages[i + 1] ?? acceptor,
                 ...(i === stages.length - 1 ? { taskAcceptanceTo: acceptor } : {}),
@@ -516,13 +517,13 @@ function blackboardPreset(names = ['designer1','designer2','designer3','designer
     }
     const designers=names.slice(0,-1), builder=names.at(-1);
     const instructions=PRESET_INSTRUCTIONS.blackboard;
-    // 设计成员持有验收权，因此也能 inspect_build 取证后提交自己的 finish。
+    // 验收权默认只在施工入口（Builder）；用户可以在前端把它配置给设计成员。
     const shared=['get_tool_help','read_blackboard','write_blackboard','wait_for_blackboard','blueprint_blackboard',
-        'observe_environment','observe_cells','inspect_block','inspect_build','list_materials','move_to','fly_to','land_at'];
+        'observe_environment','observe_cells','inspect_block','list_materials','move_to','fly_to','land_at'];
     const focuses=['整体布局与比例','结构与可施工性','材料与层次','功能和细节点缀','原始要求与边界核验'];
     const spec=teamSpec(builder,{
         ...Object.fromEntries(designers.map((name,i)=>[name,{role:'board_designer',
-            permissions:{whitelistOnly:true,allow:[...shared],finishGate:true},
+            permissions:{whitelistOnly:true,allow:[...shared],finishGate:false},
             instructions:instructions.designer(name,designers[0],focuses[i%focuses.length])}])),
         [builder]:{role:'board_builder',permissions:{allow:['*',...shared],deny:['design_blueprint','delegate_task','delegate_site','broadcast'],finishGate:true},
             instructions:instructions.builder(designers)}
