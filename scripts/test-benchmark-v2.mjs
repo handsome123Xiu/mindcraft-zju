@@ -9,7 +9,7 @@ import { oldParkRemoval, parkLayout, parkSignLines, compactParkLayout } from '..
 import { saveJson } from '../benchmark/files.js';
 import { score, usageFromRecords } from '../benchmark/scoring.js';
 import { evaluateWorld, addWalking, contains } from '../benchmark/rules.js';
-import { AESTHETICS, validateAesthetics, requestJudge, judgeCompletion, completionMeasurements, visualCompletionItems } from '../benchmark/judge.js';
+import { AESTHETICS, validateAesthetics, requestJudge, judgeCompletion, completionMeasurements, judgeCompletionItems } from '../benchmark/judge.js';
 import { assertParkSurface, detectSandHeight, foundationCommands, observerColumns, parkBaselineConflict, planClearance } from '../benchmark/world.js';
 import { playerWarnings } from '../benchmark/monitor.js';
 import { benchmarkDesignFrame, benchmarkWriteGuard, validateBenchmarkBlueprint } from '../benchmark/design-validation.js';
@@ -129,8 +129,16 @@ const measured=completionMeasurements({
     rules:{group:{min:[-16,1,-16],max:[16,40,16]},builtBlocks:2},
 });
 assert.deepEqual(measured.dimensionsXYZ,[31,13,13]);
-const abstractItems=visualCompletionItems(abstractTask,abstractChecks,measured);
+// 裁判 agent 对全部"尚未评分"的评审项独立判分；机器规则分只作为 reference 随项下发，不构成结论。
+const reference={P1:1,P2:0.5,P3:0,P4:1};
+const everyItem=judgeCompletionItems(abstractTask,{},reference,measured);
+assert.deepEqual(everyItem.map(item=>item.id),abstractTask.criteria.map(({id})=>id),'every criterion is sent to the judge');
+assert(everyItem.every(item=>item.reference===reference[item.id]&&typeof item.text==='string'),'each item carries its machine reference score');
+const abstractItems=judgeCompletionItems(abstractTask,abstractChecks,reference,measured);
+assert.deepEqual(abstractItems.map(item=>item.id),['P1'],'already rated criteria are not asked again');
 assert.match(abstractItems[0].text,/程序.*28 格/);
+assert.equal(abstractItems[0].reference,1);
+assert.deepEqual(judgeCompletionItems(abstractTask,abstractChecks,{},undefined).map(item=>item.reference),[null],'a missing reference is reported as null, never invented');
 let abstractCalls=0;
 const correctedAbstract=await judgeCompletion(judgeConfig,abstractTask,abstractItems,pictures,{key:'mock',measured,
     fetcher:async(url,{body})=>{
@@ -447,6 +455,9 @@ assert.throws(()=>validateBenchmarkBlueprint(localPiece,floorBlock,testSite,test
 const outOfLot=compileBlueprint({shapes:[{kind:'point',at:[16,0,0],block:'stone'}]},testOrigin);
 assert.throws(()=>validateBenchmarkBlueprint(outOfLot,floorBlock,testSite,testOrigin,undefined,{partial:true}),err=>err.code==='BENCHMARK_SITE_BOUNDS');
 
+// Benchmark work modes. parallel keeps the three-way draft selection. swarm runs the
+// unified mechanics like every other paradigm: the entry assigns the listed sites,
+// each member publishes its own local blueprint, and every acceptance-gate member votes.
 for (const mode of ['swarm','parallel']) {
     const spec=benchmarkSpec(mode,testTask,base),runtime=createTeamRuntime({spec});
     try {
@@ -456,21 +467,23 @@ for (const mode of ['swarm','parallel']) {
         const call=(name,method,args={})=>runtime.request(name,sessions[name],method,{runId,...args});
         call(root,'open_run',{id:runId,request:'One sculpture',owner:'tester',dimension:'overworld',origin:testOrigin});
         call(root,'open_run',{id:runId,request:'One sculpture',owner:'tester',dimension:'overworld',origin:testOrigin});
-        assert.equal(runtime.snapshot().tasks.length,3,'retrying open_run never duplicates work');
-        const tasks=members.map(name=>call(name,'take_task').task);
-        assert(tasks.every(task=>task.description==='One sculpture'&&task.site.origin.join()===testOrigin.join()));
         const token=task=>({taskId:task.id,token:task.token});
-        const publish=(index,x)=>{
+        let tasks=[];
+        const publish=(index,x,origin=testOrigin)=>{
             const shapes=[{kind:'point',at:[x,0,0],block:'stone',part:'private-'+index}];
             return call(members[index],'publish',{...token(tasks[index]),previousVersion:0,
-                assignment:{version:1,dimension:'overworld',blueprint:compileBlueprint({shapes},testOrigin)},
-                design:{origin:testOrigin,shapes,summary:'proposal-'+index}});
+                assignment:{version:1,dimension:'overworld',blueprint:compileBlueprint({shapes},origin)},
+                design:{origin,shapes,summary:'proposal-'+index}});
         };
         const write=(name,task,point=testOrigin)=>call(name,'assert_write',{...token(task),blueprintVersion:1,
             positions:[point],partId:'part-1'});
         const complete=(name,task)=>call(name,'task_result',{...token(task),status:'completed',blueprintVersion:1,
             summary:'verified',evidence:[{partId:'part-1',total:1,remaining:0}]});
         if (mode==='parallel') {
+            assert.equal(spec.benchmarkWork,'parallel');
+            assert.equal(runtime.snapshot().tasks.length,3,'retrying open_run never duplicates work');
+            tasks=members.map(name=>call(name,'take_task').task);
+            assert(tasks.every(task=>task.description==='One sculpture'&&task.site.origin.join()===testOrigin.join()));
             assert.throws(()=>call(root,'parallel_drafts',{operation:'select',draftId:tasks[0].id,reason:'early'}),/三名/);
             assert.equal(publish(0,0).draftSubmitted,true);
             assert.equal(publish(0,0).draftSubmitted,true,'draft submission retry stays read-only');
@@ -492,24 +505,42 @@ for (const mode of ['swarm','parallel']) {
             complete(members[1],winner.task);
             assert.equal(call(root,'finish_run').status,'completed');
         } else {
-            publish(0,0);
+            // 统一机制：swarm 不再有"同工地自动发任务、只能发请让路"的特例。园区布局不变——
+            // 三位成员仍共用一个工位：入口把题卡列出的同一工地分别委托给每人，各自发布局部蓝图；
+            // 全员持有验收权，全部 finish 后工程才结束。
+            assert.equal(spec.benchmarkWork,undefined,'swarm runs the unified mechanics without a special work mode');
+            assert.equal(spec.benchmarkSites.length,1,'the park still gives the three members one shared lot');
+            assert.match(spec.agents[root].instructions,/共用工地/,'the entry is told to hand the same lot to every member');
+            assert.equal(runtime.snapshot().tasks.length,0,'open_run dispatches nothing by itself');
+            const [lot]=spec.benchmarkSites;
+            for (const name of members) call(root,'delegate_site',{recipient:name,...lot});
+            tasks=members.map(name=>call(name,'take_task').task);
+            assert.deepEqual(tasks.map(task=>task.to),members);
+            assert(tasks.every(task=>task.description==='One sculpture'&&task.site.origin.join()===lot.origin.join()));
+            assert.throws(()=>call(members[1],'delegate_site',{recipient:members[0],...lot}),/入口/,'only the entry assigns sites');
+            const before=call(members[1],'context',token(tasks[1]));
+            assert.equal(before.sharedAssignment,undefined,'a member without a blueprint has no construction target yet');
+            publish(0,0,lot.origin);
             const view=call(members[1],'context',token(tasks[1]));
-            assert.equal(view.sharedAssignment,undefined);
-            assert(!JSON.stringify(view).includes('proposal-0'));
-            assert.equal(view.tasks.length,1);
-            assert.throws(()=>call(members[1],'message',{recipient:members[0],text:'blueprint coordinates'}),/请让路/);
-            assert.equal(call(members[1],'message',{recipient:members[0],text:'请让路'}).delivered,1);
-            assert.throws(()=>publish(1,0),/占用冲突/);
-            publish(1,1);
-            publish(2,2);
-            for(const [i,task] of tasks.entries()) {
-                assert.equal(write(members[i],task,[testOrigin[0]+i,testOrigin[1],testOrigin[2]]).status,'allowed');
-                complete(members[i],task);
+            assert.equal(view.sharedAssignment,undefined,'a teammate\'s local blueprint is not my construction target');
+            assert(!JSON.stringify(view).includes('private-0'),'a teammate\'s blueprint geometry stays out of my context');
+            assert.equal(view.tasks.length,3,'the task board is shared');
+            assert.equal(call(members[1],'message',{recipient:members[0],text:'请让路'}).delivered,1,'members coordinate directly');
+            assert.throws(()=>publish(1,0,[lot.origin[0]+400,lot.origin[1],lot.origin[2]]),/工地原点/,'a local blueprint must use the delegated site origin');
+            for (const index of [1,2]) publish(index,0,lot.origin);
+            for(const [index,task] of tasks.entries()) {
+                assert.equal(write(members[index],task,lot.origin).status,'allowed','the same cell may be written by several members');
+                complete(members[index],task);
             }
             const result=runtime.benchmarkBlueprints(runId);
-            assert.equal(result.shared,null);
             assert.equal(result.sites.length,3);
-            assert.equal(runtime.snapshot().runs[0].status,'completed');
+            assert.equal(result.shared.blueprint.blocks.length,1,'overlapping local blueprints are aggregated, later writer wins');
+            const vote=call(root,'finish_run');
+            assert.equal(vote.status,'finish_pending');
+            assert.deepEqual(vote.waiting,members);
+            assert.equal(runtime.snapshot().runs[0].status,'active','the run waits for every acceptance-gate member');
+            for (const name of members.slice(0,-1)) call(name,'finish_run');
+            assert.equal(call(members[2],'finish_run').status,'completed');
         }
     } finally { runtime.close(); }
 }

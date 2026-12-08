@@ -7,10 +7,10 @@ import { TEAM_PRESETS, validateTeamSpec } from '../src/building/team-state.js';
 import { entryAgent } from '../src/building/team-runtime.js';
 import { benchmarkWorkMode, getTask, hasSharedSeparators, isCenteredPark, isParkLayout, jobSites, PARK_LAYOUT_VERSION, sharedBlueprintOrigin, siteCenter, siteLayout, taskPrompt, toWorld, trialBounds } from './tasks.js';
 import { AIR, assertParkSurface, connectObserver, inPlot, isSpectator, observerColumns, validateOrigin } from './world.js';
-import { addWalking, contains, evaluateWorld } from './rules.js';
+import { addWalking, evaluateWorld } from './rules.js';
 import { renderEvidence } from './render.js';
 import { renderMinecraftFrames } from './minecraft-views.js';
-import { AESTHETICS_VERSION, completionMeasurements, judgeAesthetics, judgeCompletion, loadJudgeConfig, visualCompletionItems } from './judge.js';
+import { AESTHETICS_VERSION, completionMeasurements, judgeAesthetics, judgeCompletion, judgeCompletionItems, loadJudgeConfig } from './judge.js';
 import { saveJson, readJson, readUsage } from './files.js';
 import { DEFAULT_PRICE, usageFromRecords } from './scoring.js';
 import { buildArchitectureMetrics } from './architecture-metrics.js';
@@ -53,29 +53,27 @@ export function benchmarkSpec(preset, task, origin) {
         if(workMode) {
             spec.benchmarkWork=workMode;
             const lead=entryAgent(spec);
-            root.instructions=workMode==='swarm'
-                ? '三名成员自动收到同一份题卡和同一工地。你只等待他们的施工状态，调用 wait_for_team；不分工、不交换构件信息。现场由 Benchmark 统一验收。'
-                : '三名成员自动收到同一题卡并且只提交草案。用 update_plan 登记工作后 wait_for_team 等三份草案。用 parallel_drafts 的 read 查看和比较三案，可按 draftId 分页读形状；用 select 提交选定的 draftId 与理由。选中者是唯一施工者。待其提交后 inspect_build 验证全场并 finish。';
+            root.instructions='三名成员自动收到同一题卡并且只提交草案。用 update_plan 登记工作后 wait_for_team 等三份草案。用 parallel_drafts 的 read 查看和比较三案，可按 draftId 分页读形状；用 select 提交选定的 draftId 与理由。选中者是唯一施工者。待其提交后用 inspect_build 取现场证据并 finish。';
             if(workMode==='parallel') root.permissions.allow.push('parallel_drafts');
             for(const [name,agent] of Object.entries(spec.agents)) if(name!==lead) {
-                agent.instructions=workMode==='swarm'
-                    ? '你和另外两名 Builder 面向题卡的同一个最终作品，在同一个工地各自选一处尚需施工的部分。观察已建现场，自行设计并施工；局部蓝图不必覆盖整题。只能针对自己的局部蓝图验收，完成后用 complete_task。不要发给队友蓝图、坐标、尺寸、材料或施工计划；确需让路时只发「请让路」。'
-                    : '若当前是 blueprint_draft 委托，按原题生成整件作品的一份完整蓝图。调用 design_blueprint 提交即结束设计阶段。若随后收到 selected_construction 委托，使用已经提交的正式蓝图施工，不重新设计。对照该蓝图核验后 complete_task。';
+                agent.instructions='若当前是 blueprint_draft 委托，按原题生成整件作品的一份完整蓝图。调用 design_blueprint 提交即结束设计阶段。若随后收到 selected_construction 委托，使用已经提交的正式蓝图施工，不重新设计。对照该蓝图核验后 complete_task。';
                 agent.permissions.deny=[...new Set([...(agent.permissions.deny??[]),'parallel_drafts','broadcast','set_demolition_target'])];
                 agent.permissions.finishGate=false;
             }
-            if(workMode==='swarm') root.permissions.allow=root.permissions.allow.filter(name=>!['broadcast','reassign_task'].includes(name));
             spec.edges=spec.edges.map(edge=>({...edge,
-                label:workMode==='swarm'?'同场独立施工':'并行出图与选案',
-                description:workMode==='swarm'?'三名 Builder 在同一工地分别完成自己选择的局部，只观察现场并可请求让路。'
-                    :'各 Builder 独立提交完整草案；Lead 比较后选定一份，只有草案作者施工。'}));
+                label:'并行出图与选案',
+                description:'各 Builder 独立提交完整草案；Lead 比较后选定一份，只有草案作者施工。'}));
         } else {
-            root.instructions += '\n可用施工工位及坐标基准：' + JSON.stringify(sites) + '。各工位由团队自行分配。';
+            // 独立工地范式：有多余工位时由团队自行分配；工位少于成员数（swarm 共用一整个工位）时，
+            // 入口把同一工地分别委托给每位成员，各自在其中发布局部蓝图。
+            const builders = Object.keys(spec.agents).length - 1;
+            const oneLotForAll = sites.length < builders;
+            root.instructions += oneLotForAll
+                ? '\n题卡只提供一个共用工地：用 delegate_site 把同一工位的 region 和 origin 分别委托给每位成员，他们各自 design_blueprint 发布局部蓝图并完成作品的一部分（允许重叠，按覆盖处理）。工位：' + JSON.stringify(sites)
+                : '\n可用施工工位及坐标基准：' + JSON.stringify(sites) + '。各工位由团队自行分配。';
+            if (task.layout===PARK_LAYOUT_VERSION && !oneLotForAll) root.instructions += '派工时从清单选一处，原样使用其 region 和 origin。';
         }
-        if (task.layout===PARK_LAYOUT_VERSION) {
-            spec.benchmarkSites=sites;
-            if(!workMode) root.instructions += '派工时从清单选一处，原样使用其 region 和 origin。';
-        }
+        if (task.layout===PARK_LAYOUT_VERSION) spec.benchmarkSites=sites;
         if (preset === 'competitive')
             root.instructions += '\n择优后请明确报告胜出成员的机器人名。以单行“胜出者：机器人名”开头，作为正式作品认定依据。';
     }
@@ -286,7 +284,8 @@ export function createMinecraftDriver({
                 const run=supervisor.snapshot().runs.at(-1);
                 const blueprint=run ? supervisor.benchmarkBlueprints(run.id) : null;
                 const planned=blueprint?.shared?.blueprint?.blocks ??
-                    (blueprint?.sites ?? []).flatMap(({assignment})=>assignment?.blueprint?.blocks ?? []);
+                    [...(blueprint?.sites ?? []),...(blueprint?.locals ?? [])]
+                        .flatMap(({assignment})=>assignment?.blueprint?.blocks ?? []);
                 await saveJson(checkpointFile,{id:job.id,origin,model:profile.model,dimension:state.dimension,
                     worldSignature:worldSignature(state),elapsedSeconds:elapsed(),pids,selectedActor,requested,
                     cells:state.cells,planned:planned.map(({pos,block})=>({pos:pos.map((value,i)=>value-origin[i]),block}))});
@@ -489,18 +488,14 @@ export function createMinecraftDriver({
                         : area?-1:Object.keys(spec.agents).slice(1).indexOf(selected))
                     : 0;
                 const declared = published?.shared?.blueprint?.blocks ??
-                    (published?.sites ?? []).flatMap(({ assignment }) => assignment?.blueprint?.blocks ?? []);
+                    [...(published?.sites ?? []),...(published?.locals ?? [])]
+                        .flatMap(({ assignment }) => assignment?.blueprint?.blocks ?? []);
                 const frozen = new Map(world.cells.map((cell) => [cell.pos.join(','), cell]));
                 if (['blocked','construction_failed'].includes(constructionStatus) && declared.length && declared.every(({pos,block})=>
                     frozen.get(pos.map((n,i)=>n-origin[i]).join(','))?.block===block))
                     constructionStatus='acceptance_blocked';
                 const ruleResult = evaluateWorld(task, job.preset, baseline, world, official);
-                const officialBlueprint = declared.filter((cell) => ruleResult.group && contains(ruleResult.group,
-                    cell.pos.map((value, i) => value - origin[i])));
-                if (task.freedom === 'free' && officialBlueprint.length) {
-                    const real = officialBlueprint.filter((cell) => frozen.get(cell.pos.map((value, i) => value - origin[i]).join(','))?.block === cell.block).length;
-                    ruleResult.checks.P2 = Math.floor(4 * real / officialBlueprint.length) / 4;
-                }
+                // 蓝图保真度不再计分：局部蓝图允许相互覆盖，成品以现场为准。机器规则分只作参考。
                 const walking = await observer.walkRoutes(ruleResult.routes, origin).catch((error) =>
                     ({ checks: {}, details: [], error: error.message }));
                 addWalking(ruleResult, walking);
@@ -552,8 +547,13 @@ export function createMinecraftDriver({
                 throw error;
             });
             if (supplemental?.worldSignature === evidence.rules.worldSignature) addWalking(evidence.rules, supplemental);
-            const judgment = { noArtifact: !evidence.rules.artifact, checks: { ...evidence.rules.checks } };
-            if (judgment.noArtifact || evidence.rules.submissionMissing) {
+            // 裁判 agent 判分是唯一计分来源；机器规则分保留在 referenceChecks 中仅作参考。
+            const judgment = {
+                noArtifact: !evidence.rules.artifact || Boolean(evidence.rules.submissionMissing),
+                referenceChecks: { ...evidence.rules.checks },
+                checks: {},
+            };
+            if (judgment.noArtifact) {
                 return { task, judgment, error: evidence.rules.submissionMissing ? '缺少负责人选定的正式作品' : undefined };
             }
             if (!evidence.images?.length) return {task,judgment,error:evidence.imageError??'没有冻结视角可供评审'};
@@ -598,7 +598,7 @@ export function createMinecraftDriver({
                     }
                     if(job.judgment?.aesthetics?.status==='ok') judgment.aesthetics=job.judgment.aesthetics;
                 }
-                const items = visualCompletionItems(task,judgment.checks,measured);
+                const items = judgeCompletionItems(task,judgment.checks,judgment.referenceChecks,measured);
                 if (items.length) {
                     const completion=await runJudge('completion',()=>judgeCompletion(judge,task,items,photos,options));
                     if(completion) {

@@ -77,6 +77,7 @@ export function scoreBreakdown(task, judgment, metrics) {
         criteria: task.criteria.map((check) => {
             const rating = judgment.noArtifact ? 0 : judgment.checks?.[check.id] ?? null;
             return { ...check, rating, points: rating == null ? null : round(check.weight * rating),
+                reference: judgment.referenceChecks?.[check.id] ?? null,
                 reason: judgment.completion?.[check.id]?.reason ?? null };
         }),
         aestheticAnalyses: judgment.aesthetics?.analyses ?? null,

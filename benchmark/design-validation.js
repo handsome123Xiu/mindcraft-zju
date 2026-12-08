@@ -151,20 +151,21 @@ export function validateBenchmarkBlueprint(blueprint, world, site, blueprintOrig
     validateBounds(blueprint, site, blueprintOrigin, regions, clearanceRegions, assignedRegion);
     if (!partial) validateCenters(blueprint,task,origin,blueprintOrigin,authorized);
     const planned = new Map(blueprint.blocks.map((c) => [c.pos.join(','), c]));
+    // 净结果支撑：本次预留空气的格视为将被拆除，不再为他人提供支撑；蓝图将覆盖的既有实体格视为已锚定。
+    const voids = new Set((blueprint.clearance ?? []).map((pos) => pos.join(',')));
+    const worldSolid = (pos) => {
+        const value = world.read(pos);
+        return value != null && !empty.has(value);
+    };
+    const keptSolid = (pos) => worldSolid(pos) && !voids.has(pos.join(','));
     const reached = new Set(),
         queue = [];
     for (const [key, cell] of planned) {
-        const existing = world.read(cell.pos) === cell.block;
         const attached =
-            typeof world.attachmentFailure === 'function'
+            typeof world.attachmentFailure === 'function' && !voids.size
                 ? world.attachmentFailure(cell) === null
-                : OFFSETS.some((d) => {
-                      const value = world.read(
-                          cell.pos.map((v, i) => v + d[i]),
-                      );
-                      return value != null && !empty.has(value);
-                  });
-        if (existing || attached) {
+                : OFFSETS.some((d) => keptSolid(plus(cell.pos, d)));
+        if (worldSolid(cell.pos) || attached) {
             reached.add(key);
             queue.push(cell.pos);
         }
@@ -182,7 +183,6 @@ export function validateBenchmarkBlueprint(blueprint, world, site, blueprintOrig
     if (missing.size) {
         const unsupported=missing.size;
         const partAt=new Map((blueprint.parts??[]).flatMap(({title,positions})=>positions.map(pos=>[pos.join(','),title])));
-        const voids=new Set((blueprint.clearance??[]).map(pos=>pos.join(',')));
         const components=[];
         for(const [key,cell] of missing) {
             const queue=[cell.pos], parts=new Set();

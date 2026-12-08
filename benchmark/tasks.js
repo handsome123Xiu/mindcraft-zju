@@ -23,7 +23,11 @@ const beastFootprint=[36,18], pyramidBase=27;
 const MAX_LARGE_TASK_BLOCKS=2500;
 const multipleBuilders=preset=>preset==='swarm'||preset==='parallel';
 const worksiteCount=preset=>preset==='competitive'?2:multipleBuilders(preset)?3:1;
-export const benchmarkWorkMode=(task,preset)=>task.layout===PARK_LAYOUT_VERSION&&multipleBuilders(preset)?preset:null;
+// 只有 parallel 保留"三案择优"机制；swarm 与其它范式一样走统一机制（各自局部蓝图 + 覆盖 + 判断式验收）。
+export const benchmarkWorkMode=(task,preset)=>task.layout===PARK_LAYOUT_VERSION&&preset==='parallel'?'parallel':null;
+// 园区的物理工位与协作机制解耦：紧凑园区里 parallel / swarm 始终是三位成员共用一个工位。
+// swarm 现在走统一机制（没有专属 workMode），但园区布局必须保持不变，历史结果才可比。
+const sharedLot=(task,preset)=>task.layout===PARK_LAYOUT_VERSION&&multipleBuilders(preset);
 export const parkExhibitSize=(taskId,preset)=>{
     const [width,depth]=EXHIBIT_SIZES[taskId];
     return [preset==='competitive'?2*width+1:width,depth];
@@ -151,7 +155,7 @@ export const sharedBlueprintOrigin = (task,origin) =>
 export function siteLayout(task, preset) {
     if(isParkLayout(task.layout)) {
         const aligned=isCenteredPark(task.layout);
-        const singleWorksite=Boolean(benchmarkWorkMode(task,preset));
+        const singleWorksite=sharedLot(task,preset);
         const inPark=task.layout===PARK_LAYOUT_VERSION||task.layout===WIDE_PARK_LAYOUT;
         const packed=inPark||task.layout===PACKED_PARK_LAYOUT;
         const sizes={
@@ -212,7 +216,7 @@ export function trialBounds(task,preset) {
 
 export function jobSites(task, preset) {
     const groups = siteLayout(task, preset);
-    return multipleBuilders(preset) && task.id === 'T05' && !benchmarkWorkMode(task,preset)
+    return multipleBuilders(preset) && task.id === 'T05' && !sharedLot(task,preset)
         ? groups[0].districts : groups.map((group) => group.bounds);
 }
 
