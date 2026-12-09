@@ -309,30 +309,33 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
 
 
 
-// Competitive (independent mode) hands TWO candidates their own sites; both design
-// and build independently; the lead inspects both and judges. blockLimit caps each
-// candidate's blueprint at generation time and at the runtime publish gate.
+// Competitive is draft-first: candidates submit complete blueprints on their own
+// sites; the lead compares and selects one; only the winner builds the locked
+// blueprint. blockLimit caps each draft at the publish gate.
 {
     const competition = TEAM_PRESETS.competitive();
     assert(validateTeamSpec(competition).ok);
     assert.equal(competition.entryAgent, 'lead');
     assert.equal(competition.blueprintMode, 'independent');
+    assert.equal(competition.draftCompetition, true);
     assert.equal(competition.blockLimit, 200);
     assert.deepEqual(Object.keys(competition.agents), ['lead', 'candidate_a', 'candidate_b']);
-    // Lead delegates sites and inspects, but never designs, builds, or tasks.
+    // Lead delegates sites, reviews drafts and accepts, but never designs or builds.
     assert(actionAllowed(competition, 'lead', 'delegate_site').allowed);
+    assert(actionAllowed(competition, 'lead', 'parallel_drafts').allowed);
     assert(!actionAllowed(competition, 'lead', 'design_blueprint').allowed);
     assert(!actionAllowed(competition, 'lead', 'place_block').allowed);
     assert(!actionAllowed(competition, 'lead', 'delegate_task').allowed);
     assert(capabilities(competition, 'lead').finishGate);
-    // Each candidate designs and builds its own site, but never delegates.
+    // Each candidate designs and (if selected) builds its own site, but never delegates.
     for (const name of ['candidate_a', 'candidate_b']) {
         assert(actionAllowed(competition, name, 'design_blueprint').allowed);
         assert(capabilities(competition, name).canBuild);
         assert(!actionAllowed(competition, name, 'delegate_site').allowed);
         assert(!actionAllowed(competition, name, 'delegate_task').allowed);
+        assert(!actionAllowed(competition, name, 'parallel_drafts').allowed);
     }
-    // The lead prompt carries the judging rubric and only the site-delegation tool.
+    // The lead prompt carries the judging rubric and the site/selection tools only.
     const team = { runtime: true, self: 'lead', spec: () => competition };
     const decision = decisionInstructions({ assignment, teamTask: null, events: [] }, team, 'lead');
     assert.match(decision.instructions, /美观/);
@@ -341,37 +344,56 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
 
     const f = fixture(competition, ':memory:', false);
     try {
-        // The lead gives each candidate its own non-overlapping site.
+        // The lead gives each candidate its own site; both receive a draft task only.
         const siteA = f.call('lead', 'delegate_site', { runId: 'run', recipient: 'candidate_a',
             origin: [0, 0, 0], region: { min: [0, 0, 0], max: [6, 0, 6] } });
         const siteB = f.call('lead', 'delegate_site', { runId: 'run', recipient: 'candidate_b',
             origin: [0, 0, 10], region: { min: [0, 0, 10], max: [6, 0, 16] } });
         assert(siteA.taskId && siteB.taskId);
-        // The lead never publishes a shared blueprint.
-        assert.throws(() => f.call('lead', 'publish', { runId: 'run', previousVersion: 0, assignment }), /design_blueprint/);
-        // Both candidates design and build their own site.
+        assert.throws(() => f.call('lead', 'finish_run', { runId: 'run' }), /先选定一份草案/);
+        const drafts = [];
         for (const [name, site] of [['candidate_a', siteA], ['candidate_b', siteB]]) {
             const task = f.call(name, 'take_task').task;
             assert.equal(task.id, site.taskId);
-            // Over-limit blueprints are rejected at the runtime publish gate.
+            assert.equal(task.kind, 'blueprint_draft', '候选只提交草案，不施工');
+            // Over-limit drafts are rejected at the runtime publish gate.
             assert.throws(() => f.call(name, 'publish', { runId: 'run', taskId: task.id, token: task.token,
                 previousVersion: 0, design: { origin: task.site.origin, summary: '超限设计' },
                 assignment: { version: 1, dimension: 'overworld',
                     blueprint: compileBlueprint({ shapes: [
                         { kind: 'box', part: 'floor', min: [0, 0, 0], max: [19, 0, 19], block: 'stone' }
                     ] }, task.site.origin) } }), /超过上限/);
-            // A compliant blueprint fits the site and publishes.
-            f.call(name, 'publish', { runId: 'run', taskId: task.id, token: task.token, previousVersion: 0,
-                design: { origin: task.site.origin, summary: '独立设计木屋' },
+            // A compliant draft fits the site and submits.
+            const draftShapes = [{ kind: 'box', part: 'floor', min: [0, 0, 0], max: [3, 0, 3], block: name === 'candidate_a' ? 'stone' : 'oak_planks' }];
+            assert.equal(f.call(name, 'publish', { runId: 'run', taskId: task.id, token: task.token, previousVersion: 0,
+                design: { origin: task.site.origin, summary: '候选草案 ' + name, shapes: draftShapes },
                 assignment: { version: 1, dimension: 'overworld',
-                    blueprint: compileBlueprint({ shapes: [
-                        { kind: 'box', part: 'floor', min: [0, 0, 0], max: [3, 0, 3], block: 'stone' }
-                    ] }, task.site.origin) } });
-            f.call(name, 'task_result', { runId: 'run', taskId: task.id, token: task.token,
-                blueprintVersion: 1, status: 'completed', summary: '本工地施工核验通过',
-                evidence: [{ partId: 'part-1', total: 16, remaining: 0 }] });
+                    blueprint: compileBlueprint({ shapes: draftShapes }, task.site.origin) } }).draftSubmitted, true);
+            drafts.push(task);
         }
-        // The finish gate only opens once every site is complete.
+        // 草案阶段没有施工授权；候选不能自己选案。
+        assert.equal(f.runtime.snapshot().tasks.filter(task => task.kind === 'blueprint_draft' && task.status === 'completed').length, 2);
+        assert.equal(f.call('lead', 'context', { runId: 'run' }).parallelReview.drafts.length, 2);
+        const read = f.call('lead', 'parallel_drafts', { runId: 'run', operation: 'read', draftId: drafts[1].id });
+        assert.equal(read.draft.author, 'candidate_b');
+        assert.equal(read.shapes[0].part, 'floor');
+        assert.throws(() => f.call('candidate_a', 'parallel_drafts', { runId: 'run', operation: 'read' }), /权限/);
+        // 择优：同一份草案锁定，重复选择幂等，换一份被拒。
+        const selected = f.call('lead', 'parallel_drafts', { runId: 'run', operation: 'select', draftId: drafts[1].id, reason: '材料更合适' });
+        assert.equal(f.call('lead', 'parallel_drafts', { runId: 'run', operation: 'select', draftId: drafts[1].id, reason: '重试' }).taskId, selected.taskId);
+        assert.throws(() => f.call('lead', 'parallel_drafts', { runId: 'run', operation: 'select', draftId: drafts[0].id, reason: '换一份' }), /锁定/);
+        // 只有胜者拿到施工任务；获选蓝图锁定，不能重新设计。
+        assert.equal(f.call('candidate_a', 'take_task'), null);
+        const build = f.call('candidate_b', 'take_task').task;
+        assert.equal(build.kind, 'selected_construction');
+        assert.throws(() => f.call('candidate_b', 'publish', { runId: 'run', taskId: build.id, token: build.token,
+            previousVersion: build.blueprintVersion, design: { origin: build.site.origin, summary: '重设计' },
+            assignment: { version: 1, dimension: 'overworld',
+                blueprint: compileBlueprint({ shapes: [{ kind: 'point', part: 'x', at: [0, 0, 0], block: 'stone' }] }, build.site.origin) } }),
+            /锁定/);
+        f.call('candidate_b', 'task_result', { runId: 'run', taskId: build.id, token: build.token,
+            blueprintVersion: build.blueprintVersion, status: 'completed', summary: '按获选蓝图施工完成',
+            evidence: [{ partId: 'part-1', total: 16, remaining: 0 }] });
         assert.equal(f.call('lead', 'finish_run', { runId: 'run' }).status, 'completed');
     } finally { f.runtime.close(); }
 }
@@ -639,10 +661,18 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
 }
 
 {
+    // Parallel is construction parallelism: the lead publishes ONE shared blueprint,
+    // splits it into regions for every builder, and they build concurrently. Builders
+    // never design; the lead recovers blockers and accepts the whole project.
     const parallel = TEAM_PRESETS.parallel();
+    assert(validateTeamSpec(parallel).ok);
+    assert.notEqual(parallel.blueprintMode, 'independent');
+    assert(actionAllowed(parallel, 'lead', 'design_blueprint').allowed);
+    assert(actionAllowed(parallel, 'lead', 'prepare_parallel_build').allowed);
+    for (const name of ['builder1', 'builder2', 'builder3'])
+        assert(!actionAllowed(parallel, name, 'design_blueprint').allowed, name + ' 不设计');
     const f = fixture(parallel, ':memory:', false);
     const names = ['builder1', 'builder2', 'builder3'];
-    const materials = ['stone', 'sandstone', 'oak_planks'];
     const cells = new Map();
     const world = { read: pos => cells.get(pos.join(',')) ?? (pos[1] < 0 ? 'stone' : 'air'),
         snapshot: () => ({ dimension: 'overworld', position: [0, 0, 2], gameMode: 'creative' }),
@@ -675,92 +705,54 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         const team = createTeamClient({ name, spec: parallel, channel });
         clients.push(team);
         const job = { teamRunId: 'run', teamTask: claimed?.task, origin: claimed?.run.origin ?? [0, 0, 0],
-            originLocked: true, request: claimed?.run.request ?? 'Build floor', assignment: null, assignmentVersion: 0,
-            dimension: 'overworld', placed: {}, removed: {}, plan: { requirements: [{ id: 'goal', description: 'Build floor' }], steps: [] }, events: [] };
+            originLocked: true, request: claimed?.run.request ?? 'Build floor',
+            assignment: claimed?.run.assignment ?? null, assignmentVersion: claimed?.run.blueprintVersion ?? 0,
+            design: claimed?.run.design ?? null, dimension: 'overworld', placed: {}, removed: {},
+            plan: { requirements: [{ id: 'goal', description: 'Build floor' }], steps: [] }, events: [] };
         return { team, job };
     };
-    const site = (index, x = 10 * index, y = 0) => ({ recipient: names[index],
-        origin: [x, y, 0], region: { min: [x, y, 0], max: [x + 3, y + 3, 3] } });
     try {
-        assert.deepEqual(Object.keys(parallel.agents), ['lead', ...names]);
         const lead = setup('lead');
-        const dispatch = createBuildingTools({ ...lead, world, checkpoint: async () => {} });
-        const capabilitiesFor = ({ job, team }) => decisionInstructions(job, team, team.self).nativeFunctions.map(fn => fn.name);
-        assert(capabilitiesFor(lead).includes('delegate_site'));
-        assert(!capabilitiesFor(lead).includes('design_blueprint'));
-        assert.throws(() => call('lead', 'publish', { ...run, previousVersion: 0, assignment }), /design_blueprint/);
-        // 工地水平投影允许重叠：冲突格按覆盖处理，不再拒绝派工。
-        {
-            const overlap = fixture(parallel, ':memory:', false);
-            try {
-                const a = overlap.call('lead', 'delegate_site', { runId: 'run', recipient: 'builder1',
-                    origin: [0, 0, 0], region: { min: [0, 0, 0], max: [3, 3, 3] } });
-                const b = overlap.call('lead', 'delegate_site', { runId: 'run', recipient: 'builder2',
-                    origin: [0, 20, 0], region: { min: [0, 20, 0], max: [3, 23, 3] } });
-                assert(a.taskId && b.taskId, 'overlapping site projections are accepted');
-            } finally { overlap.runtime.close(); }
-        }
-        const first = await dispatch.call('delegate_site', site(0));
-        assert.equal((await dispatch.call('delegate_site', site(0))).taskId, first.taskId);
-        await dispatch.call('delegate_site', site(1));
-        await dispatch.call('delegate_site', site(2));
-
+        const dispatch = createBuildingTools({ ...lead, world, checkpoint: async () => {},
+            design: async ({ origin }) => {
+                const shapes = [{ kind: 'box', part: 'floor', min: [0, 0, 0], max: [3, 0, 2], block: 'stone' }];
+                return { blueprint: compileBlueprint({ shapes }, origin), shapes, summary: '共享地面',
+                    coverage: [{ requirementId: 'goal', evidence: '地面' }] };
+            } });
+        // 入口发布唯一的共享蓝图。
+        await dispatch.useSkill('design_blueprint', {});
+        assert.equal(lead.job.assignmentVersion, 1);
+        assert.equal(lead.job.assignment.blueprint.blocks.length, 12);
+        // 分区：同一份蓝图按 X/Z 均分给全部施工成员（版本号随分区递增）。
+        const split = await dispatch.call('prepare_parallel_build', {});
+        assert.equal(split.tasks.length, 3);
+        assert.equal(lead.job.assignmentVersion, 2);
         const workers = names.map(name => setup(name, call(name, 'take_task')));
+        assert(workers.every(worker => worker.job.teamTask), '每位施工成员领到一块');
+        assert.deepEqual(workers.map(worker => worker.job.teamTask.partIds.length), [1, 1, 1]);
         assert.equal(f.runtime.snapshot().tasks.filter(task => task.status === 'running').length, 3);
-        assert.throws(() => call('builder1', 'message', { ...run, recipient: 'builder2', text: '试发' }), /连线/);
-        assert.throws(() => f.finish('builder1', workers[0].job.teamTask, 0), /蓝图/);
-        assert.throws(() => call('builder1', 'assert_write', { ...scopeOf(workers[0].job.teamTask), partId: 'part-1', positions: [[0, 0, 0]] }), /蓝图/);
-
-        const published = await Promise.all(workers.map(async (worker, index) => {
-            const name = names[index], job = worker.job;
-            assert.equal(job.request, 'Build floor');
-            assert(capabilitiesFor(worker).includes('design_blueprint'));
-            assert(!capabilitiesFor(worker).includes('place_block'));
-            let designTooWide = index === 0;
-            const tools = createBuildingTools({ ...worker, world, checkpoint: async () => {},
-                design: async ({ request, origin, context }) => {
-                    assert.equal(request, 'Build floor');
-                    assert.deepEqual(context.assignedSite.region, site(index).region);
-                    const shapes = [{ kind: 'box', min: [0, 0, 0], max: [designTooWide ? 4 : index, 0, 0], block: materials[index] }];
-                    return { blueprint: compileBlueprint({ shapes }, origin), shapes, summary: '独立设计 ' + name,
-                        coverage: [{ requirementId: 'goal', evidence: '设计完成' }] };
-                } });
-            if (designTooWide) {
-                await assert.rejects(tools.useSkill('design_blueprint', {}), { code: 'SITE_BOUNDS' });
-                designTooWide = false;
-            }
-            await tools.useSkill('design_blueprint', {});
-            assert.equal(job.assignmentVersion, 1);
-            assert.deepEqual(job.teamTask.partIds, ['part-1']);
-            assert.equal(call(name, 'context', scopeOf(job.teamTask)).sharedAssignment.blueprint.blocks[0].block, materials[index]);
-            return tools;
-        }));
-
-        assert.equal(call('lead', 'context', run).sharedAssignment, undefined);
-        assert.throws(() => call('builder1', 'assert_write', { ...scopeOf(workers[0].job.teamTask), partId: 'part-1', positions: [[10, 0, 0]] }), /超出/);
-        for (const [index, { job, team }] of workers.entries()) {
-            const tools = published[index];
-            for (const cell of job.assignment.blueprint.blocks) {
-                await tools.call('place_block', { position: cell.pos, block: cell.block, partId: 'part-1', assignmentVersion: 1 });
-            }
-            await team.settle(job, { status: 'completed', summary: '现场核验通过', teamEvidence: tools.inspectTask() });
-            // 验收权是硬限制：施工成员没有 finishGate，不能结束工程；
-            // 入口的 finish 属于判断式验收，不再被工地完成度阻断。
-            if (index < 2) assert.throws(() => call(names[index], 'finish_run', run), /全局验收权限/);
+        // 施工成员没有设计权：不能重发布蓝图。
+        assert.throws(() => call('builder1', 'publish', { ...run, taskId: workers[0].job.teamTask.id,
+            token: workers[0].job.teamTask.token, previousVersion: workers[0].job.teamTask.blueprintVersion,
+            assignment: { version: 1, dimension: 'overworld', blueprint: compileBlueprint({ shapes: [
+                { kind: 'point', part: 'x', at: [0, 0, 0], block: 'stone' }] }, [0, 0, 0]) },
+            design: { origin: [0, 0, 0], summary: '重新设计' } }), /design_blueprint/);
+        for (const [index, worker] of workers.entries()) {
+            const task = worker.job.teamTask;
+            const part = worker.job.assignment.blueprint.parts.find(item => item.id === task.partIds[0]);
+            assert(part.positions.length > 0);
+            const blockAt = new Map(worker.job.assignment.blueprint.blocks.map(cell => [cell.pos.join(','), cell.block]));
+            const tools = createBuildingTools({ ...worker, world, checkpoint: async () => {} });
+            for (const pos of part.positions) await tools.call('place_block', { position: pos, block: blockAt.get(pos.join(',')),
+                partId: part.id, assignmentVersion: task.blueprintVersion });
+            await worker.team.settle(worker.job, { status: 'completed', summary: names[index] + ' 现场 remaining=0',
+                teamEvidence: tools.inspectTask() });
         }
-
         await lead.team.refresh(lead.job);
-        const combined = lead.job.assignment.blueprint;
-        assert.deepEqual(combined.parts.map(part => part.title), names.map(name => name + ' 的建筑'));
-        assert.deepEqual(combined.blocks.map(cell => cell.block), ['stone', 'sandstone', 'sandstone', 'oak_planks', 'oak_planks', 'oak_planks']);
-        assert.deepEqual(combined.clearance, [], 'unused gaps between sites are not demolition targets');
-        cells.delete('10,0,0');
-        assert.equal(dispatch.inspect().differences.length, 1, 'entry sees post-completion changes in another site');
-        cells.set('10,0,0', 'sandstone');
-        assert.equal(dispatch.inspect().differences.length, 0);
+        assert.equal(cells.size, 12, '每块都由自己的施工成员建完');
+        assert.equal(dispatch.inspect().differences.length, 0, '共享蓝图全场零差异');
         assert.equal(call('lead', 'finish_run', run).status, 'completed');
-        assert(chat.some(item => item.speaker === 'lead' && item.text.includes('[-> builder3]') && item.text.includes('划定工地')));
-        assert(chat.some(item => item.speaker === 'builder2' && item.text.includes('[-> lead]') && item.text.includes('发布独立蓝图')));
+        assert(chat.length > 0);
     } finally {
         for (const client of clients) client.close();
         f.runtime.close();

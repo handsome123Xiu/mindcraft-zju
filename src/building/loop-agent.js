@@ -95,7 +95,6 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
         team: team?.spec() ? { self: team.self, role: roleOf(team.spec(), team.self).name,
             edges: team.spec().edges,
             runtime: team.runtime ?? false,
-            ...(team.spec().benchmarkWork ? {workMode:team.spec().benchmarkWork} : {}),
             // 下一步提示需要的能力位：能否自己发布蓝图、是否独立工地范式（用 delegate_site）、
             // 以及其他成员是否都没有设计权限（那样按范围委托就没人能设计，必须先发布共享蓝图）。
             design: { publish: actionAllowed(team.spec(), team.self, 'design_blueprint').allowed,
@@ -519,6 +518,9 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                                 session.waitRevision = teamRevision;
                                 result = { status: 'waiting_team', reason: '暂无正在执行或可领取的子任务，等待运行时接管/结算事件', automatic: true };
                                 output = { ...result, note: 'runtime takeover may still be in progress; task events will wake this run' };
+                            } else if ((job.teamEventRevision ?? 0) !== teamRevision) {
+                                // 决定等待的瞬间任务刚好结算：让模型读取新事件后继续，而不是报错重试。
+                                output = { status: 'received', message: '有新的团队事件，请读取后继续决策' };
                             } else throw new Error('没有正在执行或可领取的子任务。检查 team.agents 的 canAcceptTask 和任务 claimStalled；用 reassign_task(taskId, recipient) 重派阻塞或未领取的任务，用户主动暂停的成员需要用户恢复');
                         }
                         else if ((job.teamEventRevision ?? 0) !== teamRevision) output = { status: 'received', message: '有新的团队事件，请读取后继续决策' };

@@ -126,6 +126,7 @@ try {
         assert(validateTeamSpec(preset).ok, `${mode} must create a valid team on an empty canvas`);
         assert.deepEqual(Object.keys(preset.agents), names);
         assert.equal(preset.blueprintMode, template.blueprintMode);
+        assert.equal(preset.draftCompetition, template.draftCompetition ?? undefined, mode + ' keeps the draft-competition flag');
         assert.deepEqual(preset.modules, template.modules);
         assert.deepEqual(preset.edges, template.edges, `${mode} has its own topology`);
         assert.equal(preset.edges.length, edgesByMode[mode]);
@@ -162,6 +163,7 @@ try {
         await until(() => evaluate(`document.querySelectorAll('#teamCanvas g').length === ${memberCount}`), 'Saved preset did not survive reload');
         const restored = await evaluate("JSON.parse(document.querySelector('#teamEditor').value)");
         assert.deepEqual(restored.modules, template.modules);
+        assert.equal(restored.draftCompetition, template.draftCompetition ?? undefined, mode + ' survives save/reload with its draft-competition flag');
         if(mode==='blackboard') {
             assert.equal(await evaluate("document.querySelector('#blackboardEnabled').checked"),true);
             assert(await evaluate("!!document.querySelector('#teamCanvas [data-resource=blackboard]')"));

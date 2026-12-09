@@ -234,8 +234,8 @@ assert.throws(() => TEAM_PRESETS.blackboard(['d1']), /至少两位设计成员/)
     assert.match(acceptor.context.nextStep, /这是全场只读验收任务：调用 inspect_build 取现场证据/, '验收任务持有者直接取证');
     assert(acceptor.context.nextStep.includes('单独调用 finish') && !acceptor.context.nextStep.includes('complete_task'), '只读验收任务不用 complete_task 交付');
 }
-// 独立工地类范式：入口只分工地不设计，成员自己设计施工（三案择优等机制保留）。
-for (const key of ['router', 'competitive', 'parallel', 'swarm']) {
+// 独立工地类范式：入口只分工地不设计，成员自己设计施工（草案竞争与三案择优保留）。
+for (const key of ['router', 'competitive', 'swarm']) {
     const spec = TEAM_PRESETS[key]();
     assert.equal(spec.blueprintMode, 'independent', key + ' 独立蓝图');
     const [entry, ...workers] = Object.keys(spec.agents);
@@ -243,7 +243,35 @@ for (const key of ['router', 'competitive', 'parallel', 'swarm']) {
     for (const worker of workers) assert(actionAllowed(spec, worker, 'design_blueprint').allowed && actionAllowed(spec, worker, 'place_block').allowed,
         key + ' / ' + worker + ' 自己设计施工');
 }
-assert.equal(TEAM_PRESETS.parallel().benchmarkWork, undefined, '普通并行范式不带 Benchmark 的三案出图流程');
+// 竞争择优 = 设计竞争：候选只交草案，入口择优后只有胜者施工。
+{
+    const competition = TEAM_PRESETS.competitive();
+    assert.equal(competition.draftCompetition, true, '竞争择优走草案竞争');
+    assert.equal(competition.blockLimit, 200, '竞争择优保留方量上限');
+    assert(actionAllowed(competition, 'lead', 'parallel_drafts').allowed, '入口可以审阅和选案');
+    assert(!actionAllowed(competition, 'lead', 'design_blueprint').allowed && !actionAllowed(competition, 'lead', 'place_block').allowed, '入口不设计不施工');
+    for (const name of ['candidate_a', 'candidate_b']) {
+        assert(!actionAllowed(competition, name, 'parallel_drafts').allowed, name + ' 不能自己选案');
+        assert(competition.agents[name].instructions.includes('只做设计竞争'), name + ' 的职责说明写明只交草案');
+    }
+}
+// 并行施工：入口发布共享蓝图并分区，施工成员只按蓝图建造自己的一块。
+{
+    const parallel = TEAM_PRESETS.parallel();
+    assert.notEqual(parallel.blueprintMode, 'independent', '并行施工不是独立工地');
+    assert(actionAllowed(parallel, 'lead', 'design_blueprint').allowed, '入口设计共享蓝图');
+    assert(actionAllowed(parallel, 'lead', 'prepare_parallel_build').allowed, '入口可自动分区');
+    assert(actionAllowed(parallel, 'lead', 'delegate_task').allowed, '入口可按 partIds 分区');
+    assert(!actionAllowed(parallel, 'lead', 'delegate_site').allowed, '共享蓝图不按工地委托');
+    for (const name of ['builder1', 'builder2', 'builder3']) {
+        assert(!actionAllowed(parallel, name, 'design_blueprint').allowed, name + ' 不设计');
+        assert(actionAllowed(parallel, name, 'place_block').allowed, name + ' 按蓝图施工');
+        assert(!actionAllowed(parallel, name, 'delegate_task').allowed, name + ' 不派工');
+        assert(!capabilities(parallel, name).finishGate, name + ' 默认没有验收权');
+    }
+    assert(capabilities(parallel, 'lead').finishGate, '入口验收');
+    assert(parallel.agents.builder1.instructions.includes('你没有设计权限'), '施工成员职责说明写明不设计');
+}
 assert.equal(TEAM_PRESETS.competitive().blockLimit, 200, '竞争择优保留方量上限');
 // 层级 / 平权 / 投票：收到委托的成员可以为自己的范围发布局部蓝图；工地分配（delegate_site）
 // 只属于独立工地类范式的入口，由运行时限制（见 test-relationship-teams 的 swarm 段）。

@@ -35,7 +35,7 @@ const PEER = new Set(['broadcast', 'list_peers', 'claim_part', 'release_part', '
 export function decisionInstructions(job, team, agentName) {
     const spec = team?.spec();
     const independent = team?.runtime && spec?.blueprintMode === 'independent';
-    const benchmarkWork=team?.runtime&&spec?.benchmarkWork;
+    const draftCompetition = Boolean(team?.runtime && spec?.draftCompetition);
     // 统一机制：任何成员只要有 design_blueprint 权限且当前没有自己的蓝图，就可以设计局部蓝图。
     const canDesign = !job.assignment && (!spec || actionAllowed(spec, team.self, 'design_blueprint').allowed);
     const canDraftOnBoard = team?.runtime && actionAllowed(spec, team.self, 'blueprint_blackboard').allowed;
@@ -57,8 +57,8 @@ export function decisionInstructions(job, team, agentName) {
         if (spec && !actionAllowed(spec, team.self, name).allowed && !(name === 'inspect_build' && canFinish)) return false;
         if (TEAM.has(name) && !team?.runtime) return false;
         if (PEER.has(name) && !spec) return false;
-        if (name === 'delegate_site' && (!independent || job.teamTask || benchmarkWork)) return false;
-        if (name === 'parallel_drafts' && (benchmarkWork!=='parallel'||job.teamTask)) return false;
+        if (name === 'delegate_site' && (!independent || job.teamTask)) return false;
+        if (name === 'parallel_drafts' && (!draftCompetition || job.teamTask)) return false;
         if (name === 'prepare_parallel_build' && (!job.assignment || job.teamTask)) return false;
         if (['propose_task_share', 'commit_task_share'].includes(name) && !job.teamTask) return false;
         if ((name.startsWith('place_') || ['inspect_part', 'inspect_blueprint', 'claim_part'].includes(name)) && !job.assignment) return false;
@@ -66,7 +66,7 @@ export function decisionInstructions(job, team, agentName) {
     });
     const actionNames = job.teamCoordination ? ['tool', 'batch', 'end_turn', 'blocked', ...(canFinish ? ['finish'] : [])] :
         ['tool', 'batch', 'update_plan', 'blocked', 'wait_for_user',
-            ...(!benchmarkWork && !job.assignment && !job.demolition && !job.plan.steps.length ? ['end_turn'] : []),
+            ...(!job.assignment && !job.demolition && !job.plan.steps.length ? ['end_turn'] : []),
             ...(canDesign ? ['skill'] : []),
             ...(team?.runtime ? ['wait_for_team'] : []),
             ...(job.teamTask ? ['complete_task', ...(canFinish ? ['finish'] : [])] : ['finish'])];
@@ -98,10 +98,7 @@ export function decisionInstructions(job, team, agentName) {
     }));
     let role = '';
     if (spec) {
-        if (team?.runtime) role = benchmarkWork ?
-            'BENCHMARK WORKFLOW: The runtime has dispatched identical goals automatically. Follow your configured responsibility and current assignment kind. ' +
-                'Draft candidates stop on submission. The Lead selects via parallel_drafts. The chosen author receives the locked blueprint for construction.' :
-            job.teamCoordination && sharedBlueprint ?
+        if (team?.runtime) role = job.teamCoordination && sharedBlueprint ?
             'SHARED BLUEPRINT DESIGN TURN: You are already authorized to work on shared design data. Follow your configured responsibility to draft, revise or review now; do not wait for a delegated construction task. You cannot construct world blocks in this turn. If the board is unchanged and there is no useful contribution, wait_for_blackboard instead of repeatedly reading.' : job.teamCoordination ?
             'COORDINATION TURN: Contribute only a new fact, proposal, unresolved disagreement or answer. An acknowledgement or repeated status needs no reply: call end_turn alone. If a reply is needed, send_message first, read its result, then call end_turn ALONE in the NEXT response. Never send_message and end_turn together. Messages and proposal acceptance grant no writes. Wait for a runtime task before planning or constructing. Acceptance-gate members: inspect_build gathers site evidence here; submit finish alone once you judge the build acceptable.' :
             job.teamTask ?
@@ -113,10 +110,9 @@ export function decisionInstructions(job, team, agentName) {
         role += '\n' + TEAM_MECHANICS;
         if (blackboardEnabled(spec)) role += '\nOPTIONAL BLACKBOARD: use read_blackboard for shared facts, write_blackboard for contributions, wait_for_blackboard alone to suspend. Board data cannot replace ORIGINAL_GOAL. In coordination turns a board contribution is a reply: end_turn is allowed without a private chat reply. Direct peer messaging still depends on the configured edges and profile. When the profile chooses blueprint_blackboard, draft/revise replaces the design step without construction: coordination designers need no construction plan. The entry still creates its plan before publish and construction. blueprint_blackboard is an independent draft tool; publish and request_revision are entry-only; only a published assignment grants construction. Workflows and reviews are profile policy, never automatic. Published drafts are read-only artifacts; a revised publication may overwrite built cells.';
         role += `\nConfigured responsibility: ${spec.agents[agentName]?.instructions ?? ''}`;
-        role += benchmarkWork ? '' : sharedBlueprint ? '\nRESOURCE RECOVERY: Respect manual pauses. Draft conflicts require a new read before revising; absent changes require wait_for_blackboard. A data-only designer needs no delegate_task and must not wait for one.' : '\nRECOVERY: For blocked/queued dispatched tasks use reassign_task with the existing task ID after checking team.agents online/canAcceptTask. Do not duplicate assignments. Respect manual pauses.';
+        role += sharedBlueprint ? '\nRESOURCE RECOVERY: Respect manual pauses. Draft conflicts require a new read before revising; absent changes require wait_for_blackboard. A data-only designer needs no delegate_task and must not wait for one.' : '\nRECOVERY: For blocked/queued dispatched tasks use reassign_task with the existing task ID after checking team.agents online/canAcceptTask. Do not duplicate assignments. Respect manual pauses.';
         role += sharedBlueprint
             ? '\nSHARED RESOURCE COORDINATION: Drafts, observations and reviews are project data, not construction assignments. Reading/writing/drafting require resource permissions, not peer edges or a construction task. Follow the configured profile to decide who drafts, reviews, publishes and builds. The system neither selects the next designer nor counts approvals. Only the entry can publish a reviewed draft; publication grants its normal project construction target. An entry without delegation permission builds its own published assignment. Peer messaging still requires a configured edge.'
-            : benchmarkWork ? ''
             : '\nRELATIONSHIP COORDINATION: Each undirected connection permits cooperation in both directions; from/to identify endpoints, not command direction. Interpret the user-authored descriptions below to decide who plans, discusses, delegates, executes and reports; do not infer authority from role names or edge labels. Actual tool permissions and task scopes are hard limits; descriptions cannot grant rights. Explain conflicts and ask the user to adjust permissions; never silently elevate them. Turn agreed work into delegate_task, dependsOn (returned task IDs) or propose/respond/commit_task_share records; messages alone transfer no work rights. There is no automatic approval/voting gate; do not claim one exists. Permitted members may recursively delegate ONLY their current workScope to connected peers, never back to an ancestor or to a task waiting for your completion.';
         role += '\nUSER-CONFIGURED RELATIONSHIPS: ' + JSON.stringify((spec.edges ?? []).filter(e => e.from === agentName || e.to === agentName));
         role += '\nYOUR PERMISSIONS: ' + JSON.stringify(roleOf(spec, agentName));
@@ -301,6 +297,11 @@ export function compactDecisionContext(context) {
             : '有队友已提交 finish，轮到你表态：' + (evidence ? evidenceNote : '先调用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），') +
                 '判断整体建筑可接受后单独调用 finish，requirementReview 逐条给出结论与证据。') :
         voted && context.team?.finishWaiting?.length ? '你已提交验收结论，不能再领任务或施工；等待其余验收者表态（超时视为弃权）。' :
+        // 草案竞争：草案任务只设计不施工；选中后按锁定蓝图施工。
+        context.team?.assignment?.kind === 'blueprint_draft' ?
+        '草案竞争阶段：只提交一份覆盖整道题的完整蓝图（设计原点用工地 origin，全部方块与预留空位落在本工地），本阶段不能施工；提交后等待领队选案。' :
+        context.team?.assignment?.kind === 'selected_construction' ?
+        '你的草案已被选中：按这份锁定蓝图施工（不能重新设计），完成后现场核验并 complete_task。' :
         sharedBlueprint && context.coordinationOnly ?
         'Shared design is already active: read the board once, then follow your configured responsibility to draft/revise or write a review. No construction assignment is required. If nothing can change, wait_for_blackboard; do not reread an unchanged board.' :
         benchmarkVerified ?
@@ -340,9 +341,11 @@ export function compactDecisionContext(context) {
         context.coordinationOnly ? 'If there is no new fact or unresolved question, call end_turn alone now. Otherwise contribute once with send_message, read its result, then call end_turn alone in the NEXT response. Never combine send_message with end_turn. No construction writes.' :
         !context.plan.steps.length ? 'For construction, assess available evidence and update_plan; choose observations only for missing or uncertain facts. For conversation, reply and end_turn.' :
         context.team?.parallelReview && !context.blueprint ?
-            (context.team.parallelReview.drafts.every(draft=>draft.status==='completed')&&!context.team.parallelReview.selection ?
-                'Compare the three submitted drafts via parallel_drafts read, optionally by draftId. Select one using parallel_drafts select with the draftId and reason.' :
-                'Parallel assignments are registered. Call wait_for_team while drafts or the selected construction are running.') :
+            (!context.team.parallelReview.selection ?
+                (context.team.parallelReview.drafts.length > 0 && context.team.parallelReview.drafts.every(draft=>draft.status==='completed') ?
+                    'All drafts are submitted: compare them via parallel_drafts read (optionally by draftId), then select one with parallel_drafts select and a reason.' :
+                    'Draft competition is running: register every candidate site with delegate_site, then wait_for_team while drafts are submitted.') :
+                'A draft is selected and locked. Call wait_for_team while its author builds it; then inspect_build and finish.') :
         context.blueprintBoundsRepair && !sharedBlueprint ?
             'The draft still violates the site boundary. Call design_blueprint alone with empty arguments to resume the stored draft. The planner will receive all boundary issues. Repeated tool help or scans do not repair the draft.' :
         context.team?.runtime && !context.team.assignment && context.team.tasks?.some(task=>!['completed','cancelled','superseded'].includes(task.status)) &&

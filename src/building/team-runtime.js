@@ -136,12 +136,12 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
     const draftHeader = task => ({ id: task.id, author: task.to, status: task.status, version: task.blueprintVersion,
         ...(task.assignment ? { blocks: task.assignment.blueprint.blocks.length, bounds: task.assignment.blueprint.bounds,
             summary: task.design?.summary, shapeCount: task.design?.shapes?.length ?? 0 } : {}) });
-    function queueBenchmarkSite(state, run, to, kind, draft = null) {
-        const site = run.spec.benchmarkSites[0];
+    // 在指定工地上登记一个任务（草案竞争：先提交草案，择优后才按获选蓝图施工）。
+    function queueSiteTask(state, run, to, kind, site, draft = null) {
         const task = { id: randomUUID(), runId: run.id, from: run.root, to, kind, site,
             scope: { region: site.region }, partIds: draft?.partIds ?? [], dependsOn: [],
             blueprintVersion: draft?.blueprintVersion ?? 0, description: run.request,
-            success: kind === 'blueprint_draft' ? '提交一份覆盖整道题的蓝图' : '按获选蓝图施工并核验全部目标',
+            success: kind === 'blueprint_draft' ? '提交一份覆盖整道题的完整蓝图' : '按获选蓝图施工并核验全部目标',
             status: 'queued', attempt: 0, createdAt: now(),
             ...(draft ? { assignment: draft.assignment, design: draft.design, draftId: draft.id } : {}) };
         state.tasks[task.id] = task;
@@ -436,7 +436,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 // 局部蓝图：成员自行发布、不绑定工位的任务蓝图，同样属于本次声明的作品范围。
                 locals: runTasks(current,run).filter(task => !task.site && task.assignment && task.kind !== 'blueprint_draft')
                     .map(({ id, to, kind, status, assignment }) => ({ id, to, kind, status, assignment })),
-                ...(run.spec.benchmarkWork==='parallel' ? { parallelDrafts: parallelDrafts(current,run).map(task=>({
+                ...(run.spec.draftCompetition === true ? { parallelDrafts: parallelDrafts(current,run).map(task=>({
                     ...draftHeader(task), assignment:task.assignment??null, design:task.design??null
                 })), selection:run.parallelSelection??null } : {}),
             });
@@ -498,8 +498,6 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         const opened = state.runs[id] = { id, root: name, owner: text(args.owner, '用户', 16),
                             request: text(args.request, '工程目标'), origin: coordinates(args.origin, '施工原点'),
                             dimension: text(args.dimension, '维度', 100), spec, status: 'active', blueprintVersion: 0 };
-                        if (spec.benchmarkWork === 'parallel') for (const member of Object.keys(spec.agents).filter(member=>member!==name))
-                            queueBenchmarkSite(state,opened,member,'blueprint_draft');
                     }
                     const opened=state.runs[id];
                     if (blackboardEnabled(opened.spec) && !opened.blackboard) {
@@ -518,7 +516,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         : (independent || task?.localBlueprint) && name !== run.root ? {} : run;
                     const tasks=runTasks(state,run);
                     return { ...(blackboardPermission(run.spec,name,'read_blackboard') ? {blackboard:boardDigest(run)} : {}), tasks:tasks.map(publicTask),
-                        ...(run.spec.benchmarkWork==='parallel' && name===run.root ? {
+                        ...(run.spec.draftCompetition === true && name===run.root ? {
                             parallelReview:{drafts:parallelDrafts(state,run).map(draftHeader),selection:run.parallelSelection??null}
                         } : {}),
                         ...(name === run.root ? { allocation: allocation(state, run) } : {}),
@@ -550,7 +548,6 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 }
                 if (method === 'delegate_site') {
                     requireRun();
-                    if (run.spec.benchmarkWork) throw new Error('Benchmark 已向三个成员发放同一工地和原题');
                     if (!independent || name !== run.root) throw new Error('只有独立蓝图工程的入口可以分配工地');
                     if (run.paused) throw new Error('团队工程已暂停');
                     const to = args.recipient;
@@ -574,7 +571,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     bounds(enclosingBounds([...tasks.map(task => task.site.region), region]), '工地总范围');
                     const task = { id: randomUUID(), runId: run.id, from: name, to, site: { origin, region },
                         scope: { region }, partIds: [], dependsOn: [], blueprintVersion: 0, description: run.request,
-                        success: '在本工地独立交付符合原始要求的完整建筑，核验实体和预留空位',
+                        success: run.spec.draftCompetition === true ? '提交一份覆盖整道题的完整蓝图草案'
+                            : '在本工地独立交付符合原始要求的完整建筑，核验实体和预留空位',
+                        ...(run.spec.draftCompetition === true ? { kind: 'blueprint_draft' } : {}),
                         status: 'queued', attempt: 0, createdAt: now() };
                     state.tasks[task.id] = task;
                     return { taskId: task.id, recipient: to, site: task.site, status: task.status };
@@ -596,6 +595,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                             return { assignmentVersion:saved.blueprintVersion, draftSubmitted:true, draftId:saved.id };
                         const task = requireTask();
                         if (run.paused) throw new Error('团队工程已暂停');
+                        // 选案后按草案施工：获选蓝图锁定，施工中不能再重新设计。
+                        if (task.kind === 'selected_construction') throw new Error('获选蓝图已锁定：按选定草案施工，不能重新设计');
                         if (args.assignment?.dimension !== run.dimension || args.assignment.region != null) throw new Error('需要当前维度的完整蓝图');
                         if (task.assignment && args.previousVersion === task.blueprintVersion &&
                             isDeepStrictEqual(args.assignment, task.assignment) && isDeepStrictEqual(args.design, task.design)) {
@@ -643,7 +644,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 }
                 if (method === 'parallel_drafts') {
                     requireRun();
-                    if (run.spec.benchmarkWork !== 'parallel' || name !== run.root) throw new Error('只有 Benchmark Parallel 的 Lead 可以审阅和选案');
+                    if (run.spec.draftCompetition !== true || name !== run.root) throw new Error('只有草案竞争的入口可以审阅和选案');
                     const drafts=parallelDrafts(state,run);
                     const draft=drafts.find(candidate=>candidate.id===args.draftId);
                     if (args.operation==='read') {
@@ -654,17 +655,17 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         return {status:'observed',draft:draftHeader(draft),coverage:draft.design?.coverage,
                             shapes:slice,nextOffset:offset+slice.length<shapes.length?offset+slice.length:null};
                     }
-                    if (args.operation!=='select') throw new Error('无效的 Parallel 草案操作');
+                    if (args.operation!=='select') throw new Error('无效的草案操作');
                     if (run.paused) throw new Error('团队工程已暂停');
                     if (run.parallelSelection) {
                         if (run.parallelSelection.draftId===args.draftId) return {status:'selected',...run.parallelSelection};
                         throw new Error('胜出蓝图已锁定');
                     }
-                    if (drafts.length!==3 || drafts.some(d=>d.status!=='completed'||!d.assignment))
-                        throw new Error('先等三名子 Agent 各自提交一份完整蓝图');
+                    if (drafts.length < 2 || drafts.some(d=>d.status!=='completed'||!d.assignment))
+                        throw new Error('先等所有候选提交完整草案');
                     if (!draft) throw new Error('必须选定一份已提交的蓝图 ID');
                     const reason=text(args.reason,'选择理由');
-                    const task=queueBenchmarkSite(state,run,draft.to,'selected_construction',draft);
+                    const task=queueSiteTask(state,run,draft.to,'selected_construction',draft.site,draft);
                     run.parallelSelection={draftId:draft.id,author:draft.to,version:draft.blueprintVersion,reason,taskId:task.id};
                     return {status:'selected',...run.parallelSelection};
                 }
@@ -932,7 +933,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (run.paused) throw new Error('团队工程已暂停');
                     if (run.finishVotes?.[name]) throw new Error('你已提交验收，不能继续施工；如需返修请等待验收结论');
                     const task = args.taskId ? requireTask() : null;
-                    if (task?.kind==='blueprint_draft') throw new Error('Parallel 草案阶段没有施工授权');
+                    if (task?.kind==='blueprint_draft') throw new Error('草案阶段没有施工授权，等选案后再建造');
                     if (independent && !task?.assignment) throw new Error('请先发布自己的局部蓝图');
                     if (args.blueprintVersion !== (task?.blueprintVersion ?? run.blueprintVersion)) throw new Error('拒绝旧蓝图施工');
                     if (task && !task.partIds.includes(args.partId)) throw new Error('超出委托部件范围');
@@ -1076,6 +1077,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (method === 'finish_run') {
                         if (run.designRevisionRequest) throw new Error('等待设计返修，不能结束工程');
                         if (!capabilities(run.spec, name).finishGate) throw new Error('缺少全局验收权限，请由持有 finishGate 的验收成员执行 finish');
+                        // 设计竞争：没有选定草案就结束等于没有产出，先要求选案。
+                        if (run.spec.draftCompetition === true && !run.parallelSelection) throw new Error('先选定一份草案再验收');
                     } else if (run.root !== name) throw new Error('只有协调者可以取消或失败整个工程');
                     if (method === 'finish_run') {
                         const summary = typeof args.summary === 'string' ? args.summary.slice(0, 1000) : '';

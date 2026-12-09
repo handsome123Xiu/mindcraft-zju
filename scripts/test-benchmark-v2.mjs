@@ -293,10 +293,11 @@ for(const [index,park] of parks.entries()) {
         assert(sites.every(({region},n)=>contains(slot.bounds,region.min)&&contains(slot.bounds,region.max)&&
             sites.slice(0,n).every(({region:other})=>!overlaps(region,other))));
         if (['parallel','swarm'].includes(park.preset)) {
-            assert.equal(sites.length,1);
             assert.equal(groups.length,1);
             assert.deepEqual(groups,siteLayout({id:slot.taskId,layout:slot.layout},'pipeline'));
         }
+        if (park.preset==='swarm') assert.equal(sites.length,1,'the shared lot is delegated to every member');
+        if (park.preset==='parallel') assert.equal(spec.benchmarkSites,undefined,'parallel builds one shared design: no per-member sites');
         if (park.preset==='competitive') assert.equal(sites.length,2);
     }
 }
@@ -443,8 +444,11 @@ assert.doesNotThrow(()=>validateBenchmarkBlueprint(statues(0),floorBlock,statueS
 assert.throws(()=>validateBenchmarkBlueprint(statues(-5),floorBlock,statueSite,firstLayer),
     error=>error.code==='BENCHMARK_OFF_CENTER'&&error.expected.issues.length===1&&
         error.expected.issues[0].offset.join(',')==='-5,0');
-const design=benchmarkSpec('parallel',compactT05,base);
-assert.deepEqual(design.benchmarkSites.map(({origin})=>origin),[sharedBlueprintOrigin(compactT05,base)]);
+// competitive 是草案竞争：题卡给出两个候选工位；parallel 改为共享蓝图并行施工，不再有独立工位。
+const design=benchmarkSpec('competitive',compactT05,base);
+assert.equal(design.draftCompetition,true);
+assert.equal(design.benchmarkSites.length,2);
+assert.equal(benchmarkSpec('parallel',compactT05,base).blueprintMode,undefined);
 
 const testTask={...getTask('T03'),layout:PARK_LAYOUT_VERSION};
 const testOrigin=sharedBlueprintOrigin(testTask,base);
@@ -455,10 +459,9 @@ assert.throws(()=>validateBenchmarkBlueprint(localPiece,floorBlock,testSite,test
 const outOfLot=compileBlueprint({shapes:[{kind:'point',at:[16,0,0],block:'stone'}]},testOrigin);
 assert.throws(()=>validateBenchmarkBlueprint(outOfLot,floorBlock,testSite,testOrigin,undefined,{partial:true}),err=>err.code==='BENCHMARK_SITE_BOUNDS');
 
-// Benchmark work modes. parallel keeps the three-way draft selection. swarm runs the
-// unified mechanics like every other paradigm: the entry assigns the listed sites,
-// each member publishes its own local blueprint, and every acceptance-gate member votes.
-for (const mode of ['swarm','parallel']) {
+// Benchmark specs: competitive is draft competition (two sites, drafts then selection);
+// swarm keeps the shared-lot local-blueprint flow with all-member acceptance.
+for (const mode of ['swarm','competitive']) {
     const spec=benchmarkSpec(mode,testTask,base),runtime=createTeamRuntime({spec});
     try {
         const root=entryAgent(spec),members=Object.keys(spec.agents).filter(name=>name!==root);
@@ -479,38 +482,36 @@ for (const mode of ['swarm','parallel']) {
             positions:[point],partId:'part-1'});
         const complete=(name,task)=>call(name,'task_result',{...token(task),status:'completed',blueprintVersion:1,
             summary:'verified',evidence:[{partId:'part-1',total:1,remaining:0}]});
-        if (mode==='parallel') {
-            assert.equal(spec.benchmarkWork,'parallel');
-            assert.equal(runtime.snapshot().tasks.length,3,'retrying open_run never duplicates work');
+        if (mode==='competitive') {
+            assert.equal(spec.draftCompetition,true);
+            assert.equal(spec.benchmarkSites.length,2,'competitive uses two candidate sites');
+            assert.equal(runtime.snapshot().tasks.length,0,'draft competition dispatches nothing by itself');
+            for (const [index,site] of spec.benchmarkSites.entries())
+                call(root,'delegate_site',{recipient:members[index],...site});
             tasks=members.map(name=>call(name,'take_task').task);
-            assert(tasks.every(task=>task.description==='One sculpture'&&task.site.origin.join()===testOrigin.join()));
-            assert.throws(()=>call(root,'parallel_drafts',{operation:'select',draftId:tasks[0].id,reason:'early'}),/三名/);
-            assert.equal(publish(0,0).draftSubmitted,true);
-            assert.equal(publish(0,0).draftSubmitted,true,'draft submission retry stays read-only');
-            assert.throws(()=>write(members[0],tasks[0]),/失效/);
-            assert.equal(runtime.benchmarkBlueprints(runId).sites.length,0);
-            assert.equal(publish(1,0).draftSubmitted,true);
-            assert.equal(publish(2,0).draftSubmitted,true,'drafts may propose overlapping geometry before selection');
+            assert(tasks.every(task=>task.kind==='blueprint_draft'&&task.status==='running'),'candidates only receive draft tasks');
+            assert.throws(()=>call(root,'finish_run'),/先选定一份草案/);
+            assert.throws(()=>call(root,'parallel_drafts',{operation:'select',draftId:tasks[0].id,reason:'early'}),/所有候选/);
+            assert.equal(publish(0,0,tasks[0].site.origin).draftSubmitted,true);
+            assert.equal(publish(0,0,tasks[0].site.origin).draftSubmitted,true,'draft submission retry stays read-only');
+            assert.equal(publish(1,0,tasks[1].site.origin).draftSubmitted,true);
             assert.throws(()=>call(members[1],'parallel_drafts',{operation:'read'}),/权限/);
             const review=call(root,'parallel_drafts',{operation:'read',draftId:tasks[1].id});
             assert.equal(review.shapes[0].part,'private-1');
             const selected=call(root,'parallel_drafts',{operation:'select',draftId:tasks[1].id,reason:'Best candidate'});
             assert.equal(call(root,'parallel_drafts',{operation:'select',draftId:tasks[1].id,reason:'Retry'}).taskId,selected.taskId);
             assert.throws(()=>call(root,'parallel_drafts',{operation:'select',draftId:tasks[0].id,reason:'Switch'}),/锁定/);
-            assert.equal(call(members[0],'take_task'),null);
-            assert.equal(call(members[2],'take_task'),null);
+            assert.equal(call(members[0],'take_task'),null,'the losing candidate stays idle');
             const winner=call(members[1],'take_task');
+            assert.equal(winner.task.kind,'selected_construction');
             assert.deepEqual(winner.run.assignment,runtime.benchmarkBlueprints(runId).parallelDrafts[1].assignment);
-            assert.equal(write(members[1],winner.task).status,'allowed');
+            assert.equal(write(members[1],winner.task,tasks[1].site.origin).status,'allowed');
             complete(members[1],winner.task);
             assert.equal(call(root,'finish_run').status,'completed');
         } else {
-            // 统一机制：swarm 不再有"同工地自动发任务、只能发请让路"的特例。园区布局不变——
-            // 三位成员仍共用一个工位：入口把题卡列出的同一工地分别委托给每人，各自发布局部蓝图；
+            // swarm：入口把题卡列出的同一工地分别委托给每人，各自发布局部蓝图；
             // 全员持有验收权，全部 finish 后工程才结束。
-            assert.equal(spec.benchmarkWork,undefined,'swarm runs the unified mechanics without a special work mode');
             assert.equal(spec.benchmarkSites.length,1,'the park still gives the three members one shared lot');
-            assert.match(spec.agents[root].instructions,/共用工地/,'the entry is told to hand the same lot to every member');
             assert.equal(runtime.snapshot().tasks.length,0,'open_run dispatches nothing by itself');
             const [lot]=spec.benchmarkSites;
             for (const name of members) call(root,'delegate_site',{recipient:name,...lot});
@@ -545,9 +546,9 @@ for (const mode of ['swarm','parallel']) {
     } finally { runtime.close(); }
 }
 
-// Exercise the publication/selection path through the actual Agent loop, tools and IPC client.
+// Exercise the draft-competition path through the actual Agent loop, tools and IPC client.
 {
-    const spec=benchmarkSpec('parallel',centeredT04,base), runtime=createTeamRuntime({spec});
+    const spec=benchmarkSpec('competitive',centeredT04,base), runtime=createTeamRuntime({spec});
     const root=entryAgent(spec), names=Object.keys(spec.agents), winner=names[2];
     const field=new Map(), proposals=[], clients=[], errors=[], writers=new Set();
     try {
@@ -567,9 +568,9 @@ for (const mode of ['swarm','parallel']) {
                 read:pos=>field.get(pos.join(','))??floorBlock.read(pos),
                 async prepare(){},
                 async place(cell){writers.add(name);field.set(cell.pos.join(','),cell.block);return 'placed';},
-                benchmarkDesignFrame:(origin,region)=>benchmarkDesignFrame({...sculptureSite,preset:'parallel'},origin,region),
+                benchmarkDesignFrame:(origin,region)=>benchmarkDesignFrame({...sculptureSite,preset:'competitive'},origin,region),
                 validateBlueprint:(blueprint,origin,region,options)=>
-                    validateBenchmarkBlueprint(blueprint,world,{...sculptureSite,preset:'parallel'},origin,region,options),
+                    validateBenchmarkBlueprint(blueprint,world,{...sculptureSite,preset:'competitive'},origin,region,options),
             };
             const plan=done=>({action:'update_plan',steps:[{id:'build',title:'Build',success:'row verified',
                 status:done?'done':'running',evidence:done?'row verified in the world':''}]});
@@ -585,24 +586,22 @@ for (const mode of ['swarm','parallel']) {
                 let action;
                 if (!context.plan.steps.length) action=plan(false);
                 else if (name===root) {
-                    const state=context.team.parallelReview;
-                    if (context.blueprint) action=context.lastInspection?.status!=='completed'?tool('inspect_build'):
-                        context.plan.steps[0].status!=='done'?plan(true):
-                        {action:'finish',summary:'Verified',requirementReview:[{requirementId:'goal',satisfied:true,evidence:'row verified'}]};
-                    else if (!state.selection&&state.drafts.every(draft=>draft.status==='completed')) {
-                        assert.equal(field.size,0);
-                        action=tool('parallel_drafts',{operation:'select',draftId:state.drafts.find(draft=>draft.author===winner).id,reason:'Compare submissions'});
-                    } else action={action:'wait_for_team',reason:'Waiting for candidates or builder'};
-                } else if (!context.blueprint) {
-                    assert.equal(assignment.kind,'blueprint_draft');
+                    const review=context.team.parallelReview;
+                    if (context.team.tasks.length<2) action=tool('delegate_site',{recipient:names[context.team.tasks.length+1],...spec.benchmarkSites[context.team.tasks.length]});
+                    else if (review.drafts.length<2 || review.drafts.some(draft=>draft.status!=='completed')) action={action:'wait_for_team',reason:'Waiting for the two drafts'};
+                    else if (!review.selection) action=tool('parallel_drafts',{operation:'select',draftId:review.drafts.find(draft=>draft.author===winner).id,reason:'Compare submissions'});
+                    else if (context.team.tasks.find(task=>task.id===review.selection.taskId)?.status!=='completed') action={action:'wait_for_team',reason:'Waiting for the selected blueprint'};
+                    else if (!context.lastInspection?.project) action=tool('inspect_build');
+                    else if (context.plan.steps[0].status!=='done') action=plan(true);
+                    else action={action:'finish',summary:'Verified',requirementReview:[{requirementId:'goal',satisfied:true,evidence:'row verified'}]};
+                } else if (assignment?.kind==='blueprint_draft') {
                     action={action:'skill',name:'design_blueprint',args:{}};
-                } else {
+                } else if (assignment?.kind==='selected_construction') {
                     assert.equal(name,winner);
-                    assert.equal(assignment.kind,'selected_construction');
                     if (context.constructionChecklist.remainingCells) action=tool('place_row',{start:[-14,0,0],end:[13,0,0],
                         coordinateSpace:'blueprint',partId:assignment.partIds[0],assignmentVersion:context.blueprint.version,block:'sandstone'});
                     else action=context.plan.steps[0].status!=='done'?plan(true):{action:'complete_task',summary:'Row inspected'};
-                }
+                } else action={action:'end_turn'};
                 return JSON.stringify(action);
             }};
             const loop=createBuildingLoop({model,world,team,agentName:name,save:async(id,type,data)=>{
@@ -616,7 +615,7 @@ for (const mode of ['swarm','parallel']) {
         while (runtime.snapshot().runs[0]?.status==='active' && Date.now()<deadline)
             await new Promise(resolve=>setTimeout(resolve,25));
         assert.equal(runtime.snapshot().runs[0].status,'completed',JSON.stringify(runtime.snapshot().tasks));
-        assert.equal(proposals.length,3);
+        assert.equal(proposals.length,2);
         assert.deepEqual([...writers],[winner]);
         assert.equal(field.size,28);
         assert.deepEqual(errors,[]);

@@ -796,6 +796,7 @@ function graphToSpec() {
     coordination: 'relationships',
     ...(graph.modules ? { modules: structuredClone(graph.modules) } : {}),
     ...(graph.blueprintMode ? { blueprintMode: graph.blueprintMode } : {}),
+    ...(graph.draftCompetition ? { draftCompetition: true } : {}),
     ...(Number.isInteger(graph.blockLimit) && graph.blockLimit > 0 ? { blockLimit: graph.blockLimit } : {}),
     agents: Object.fromEntries(Object.entries(graph.agents).map(([name, a]) => [name, { role: a.role ?? 'builder',
       ...(a.taskReportTo ? { taskReportTo: a.taskReportTo } : {}),
@@ -820,7 +821,7 @@ function specToGraph(spec) {
   const rect = svg.getBoundingClientRect();
   const names = Object.keys(spec.agents);
   const perRow = Math.ceil(Math.sqrt(names.length));
-  graph = { coordination: 'relationships', modules: spec.modules ? structuredClone(spec.modules) : undefined, entryAgent: spec.entryAgent, blueprintMode: spec.blueprintMode, blockLimit: spec.blockLimit,
+  graph = { coordination: 'relationships', modules: spec.modules ? structuredClone(spec.modules) : undefined, entryAgent: spec.entryAgent, blueprintMode: spec.blueprintMode, draftCompetition: spec.draftCompetition, blockLimit: spec.blockLimit,
     edges: (spec.edges ?? []).map(({ from, to, description, label, note }) => ({ from, to, description, ...(label ? { label } : {}), ...(note ? { note } : {}) })),
     agents: Object.fromEntries(names.map((name, i) => [name, {
       profile: spec.agents[name].profile, instructions: spec.agents[name].instructions, taskReportTo: spec.agents[name].taskReportTo, taskAfter: spec.agents[name].taskAfter, taskAcceptanceTo: spec.agents[name].taskAcceptanceTo,

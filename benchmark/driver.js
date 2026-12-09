@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { createTeamSupervisor } from '../console/team-supervisor.js';
 import { TEAM_PRESETS, validateTeamSpec } from '../src/building/team-state.js';
 import { entryAgent } from '../src/building/team-runtime.js';
-import { benchmarkWorkMode, getTask, hasSharedSeparators, isCenteredPark, isParkLayout, jobSites, PARK_LAYOUT_VERSION, sharedBlueprintOrigin, siteCenter, siteLayout, taskPrompt, toWorld, trialBounds } from './tasks.js';
+import { getTask, hasSharedSeparators, isCenteredPark, isParkLayout, jobSites, PARK_LAYOUT_VERSION, sharedBlueprintOrigin, siteCenter, siteLayout, taskPrompt, toWorld, trialBounds } from './tasks.js';
 import { AIR, assertParkSurface, connectObserver, inPlot, isSpectator, observerColumns, validateOrigin } from './world.js';
 import { addWalking, evaluateWorld } from './rules.js';
 import { renderEvidence } from './render.js';
@@ -41,7 +41,6 @@ function matchesCheckpoint(state, checkpoint) {
 }
 export function benchmarkSpec(preset, task, origin) {
     const spec = TEAM_PRESETS[preset === 'debating' ? 'peers' : preset]();
-    const workMode=benchmarkWorkMode(task,preset);
     // The selected construction model is the same for all agents.
     for (const node of Object.values(spec.agents)) delete node.profile;
     if (spec.blueprintMode === 'independent' && origin) {
@@ -50,29 +49,14 @@ export function benchmarkSpec(preset, task, origin) {
             region: { min: toWorld(site.min, origin), max: toWorld(site.max, origin) },
             origin: toWorld(isCenteredPark(task.layout)?siteCenter(site):site.min, origin),
         }));
-        if(workMode) {
-            spec.benchmarkWork=workMode;
-            const lead=entryAgent(spec);
-            root.instructions='三名成员自动收到同一题卡并且只提交草案。用 update_plan 登记工作后 wait_for_team 等三份草案。用 parallel_drafts 的 read 查看和比较三案，可按 draftId 分页读形状；用 select 提交选定的 draftId 与理由。选中者是唯一施工者。待其提交后用 inspect_build 取现场证据并 finish。';
-            if(workMode==='parallel') root.permissions.allow.push('parallel_drafts');
-            for(const [name,agent] of Object.entries(spec.agents)) if(name!==lead) {
-                agent.instructions='若当前是 blueprint_draft 委托，按原题生成整件作品的一份完整蓝图。调用 design_blueprint 提交即结束设计阶段。若随后收到 selected_construction 委托，使用已经提交的正式蓝图施工，不重新设计。对照该蓝图核验后 complete_task。';
-                agent.permissions.deny=[...new Set([...(agent.permissions.deny??[]),'parallel_drafts','broadcast','set_demolition_target'])];
-                agent.permissions.finishGate=false;
-            }
-            spec.edges=spec.edges.map(edge=>({...edge,
-                label:'并行出图与选案',
-                description:'各 Builder 独立提交完整草案；Lead 比较后选定一份，只有草案作者施工。'}));
-        } else {
-            // 独立工地范式：有多余工位时由团队自行分配；工位少于成员数（swarm 共用一整个工位）时，
-            // 入口把同一工地分别委托给每位成员，各自在其中发布局部蓝图。
-            const builders = Object.keys(spec.agents).length - 1;
-            const oneLotForAll = sites.length < builders;
-            root.instructions += oneLotForAll
-                ? '\n题卡只提供一个共用工地：用 delegate_site 把同一工位的 region 和 origin 分别委托给每位成员，他们各自 design_blueprint 发布局部蓝图并完成作品的一部分（允许重叠，按覆盖处理）。工位：' + JSON.stringify(sites)
-                : '\n可用施工工位及坐标基准：' + JSON.stringify(sites) + '。各工位由团队自行分配。';
-            if (task.layout===PARK_LAYOUT_VERSION && !oneLotForAll) root.instructions += '派工时从清单选一处，原样使用其 region 和 origin。';
-        }
+        // 独立工地范式（competitive / swarm）：工位由题卡给出；工位少于成员数时，
+        // 入口把同一工地分别委托给每位成员，各自发布局部蓝图。
+        const builders = Object.keys(spec.agents).length - 1;
+        const oneLotForAll = sites.length < builders;
+        root.instructions += oneLotForAll
+            ? '\n题卡只提供一个共用工地：用 delegate_site 把同一工位的 region 和 origin 分别委托给每位成员，他们各自 design_blueprint 发布局部蓝图并完成作品的一部分（允许重叠，按覆盖处理）。工位：' + JSON.stringify(sites)
+            : '\n可用施工工位及坐标基准：' + JSON.stringify(sites) + '。各工位由团队自行分配。';
+        if (task.layout===PARK_LAYOUT_VERSION && !oneLotForAll) root.instructions += '派工时从清单选一处，原样使用其 region 和 origin。';
         if (task.layout===PARK_LAYOUT_VERSION) spec.benchmarkSites=sites;
         if (preset === 'competitive')
             root.instructions += '\n择优后请明确报告胜出成员的机器人名。以单行“胜出者：机器人名”开头，作为正式作品认定依据。';

@@ -120,10 +120,19 @@ export function validateTeamSpec(spec) {
     }
     if (spec?.modules?.blackboard != null && (typeof spec.modules.blackboard !== 'object' || typeof spec.modules.blackboard.enabled !== 'boolean')) errors.push('modules.blackboard.enabled 必须是布尔');
     if (spec?.blueprintMode != null && spec.blueprintMode !== 'independent') errors.push('未知 blueprintMode');
-    if (spec?.benchmarkWork != null && (spec.benchmarkWork !== 'parallel' ||
-        spec.blueprintMode !== 'independent' || names.length !== 4 || spec.benchmarkSites?.length !== 1 ||
-        !Array.isArray(spec.benchmarkSites) || !spec.benchmarkSites[0]?.region || !spec.benchmarkSites[0]?.origin))
-        errors.push('并行出图与选案需要一个共同工位、一个入口和三个出图成员');
+    if (spec?.draftCompetition != null && typeof spec.draftCompetition !== 'boolean') errors.push('draftCompetition 必须是布尔');
+    if (spec?.draftCompetition === true) {
+        // 设计竞争：候选各自在独立工地提交完整草案，入口择优后只有胜者施工。
+        const root = spec.entryAgent ?? names.find(name => spec.agents[name]?.role === 'lead') ?? names[0];
+        const candidates = names.filter(name => name !== root);
+        if (spec.blueprintMode !== 'independent') errors.push('草案竞争需要独立工地模式');
+        if (candidates.length < 2) errors.push('草案竞争至少需要两位候选');
+        if (!names.includes(root) || !candidates.every(name => edgeAllows(spec, root, name) &&
+            actionAllowed(spec, name, 'design_blueprint').allowed && capabilities(spec, name).canBuild))
+            errors.push('每位候选都需要与入口直连、能设计并施工');
+        if (!actionAllowed(spec, root, 'delegate_site').allowed || !actionAllowed(spec, root, 'parallel_drafts').allowed)
+            errors.push('草案竞争的入口需要 delegate_site 与 parallel_drafts 权限');
+    }
     if (spec?.blockLimit != null && (!Number.isInteger(spec.blockLimit) || spec.blockLimit < 1 || spec.blockLimit > 2000000)) errors.push('blockLimit 必须是 1–2000000 的整数');
     if (spec?.entryAgent && !names.includes(spec.entryAgent)) errors.push('团队入口必须是已有成员');
     if (!Array.isArray(spec?.edges ?? [])) return { ok: false, errors: [...errors, 'edges 必须是数组'] };
@@ -238,14 +247,15 @@ const PRESET_INSTRUCTIONS = {
     },
     parallel: {
         entry: workers => [
-            '你负责划分工地、派工和整体验收。先按原始任务做派工与验收计划，观察能支撑建筑的场地，为 ' + workers.join('、') + ' 分别划出可独立完成完整任务的工地。尽量让工地的水平投影互不重叠，并给支撑、开口和通行留下空间。若用户限制的位置容不下全部建筑，向用户确认。',
-            '用 delegate_site 给每名 Builder 登记一次绝对世界坐标 region 和施工 origin。origin 的 Y 是建筑第一层的位置。工地大小按用户要求估算。不要指定建筑形状、材质或内部做法，原始任务由工具原样交给每位 Builder。三项委托都登记后 wait_for_team。',
-            '一个工地受阻时让其他分支继续。用 list_tasks 检查并按需向原执行者 reassign_task。三份建筑完工后会收到汇总验收清单。调用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），逐座对照原始要求判断整体是否可接受，再更新计划和验收记录并执行 finish；差异只是证据，不再阻断提交。'
+            '你是并行施工的领队：负责设计、分区和整体验收。先观察场地并用 update_plan 制定整体计划，再调用 design_blueprint 发布覆盖全场的共享蓝图。你没有施工权限，施工由成员完成。',
+            '蓝图发布后按区域或部件切分给 ' + workers.join('、') + '：优先单独调用 prepare_parallel_build（自动按 X/Z 均分给全部施工成员），也可以用 delegate_task + partIds 手工分块，或用 scope 收窄每块范围。每块都要有明确的 partIds 和验收标准；有真实支撑依赖的块必须登记 dependsOn，不能提前开工。',
+            '分块后 wait_for_team。施工成员只建自己的一块；blocked 的任务用 reassign_task 恢复。全部交付后调用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），对照原始要求判断整体是否可接受，再更新计划并执行 finish；差异只是证据，不再阻断提交。'
         ].join('\n'),
         member: lead => [
-            '你的委托包含完整原始建筑任务及独立工地。读取 team.assignment.site 的世界坐标 region 和 origin，核对自己的地面支撑与空间，用 update_plan 制定本建筑的计划。你可以自行选择原始要求允许的造型、结构和材料，无需等 Lead 决定设计。',
-            '调用 design_blueprint 发布自己的蓝图。设计原点是委托的 origin，所有建筑方块与有意保留的空位都要落在本工地。发布后通过 inspect_part 和施工工具完成本建筑。与别的工地没有工序依赖。',
-            '验收自己整座建筑，标记计划完成，再用 complete_task 向 ' + lead + ' 提交建筑特征和现场证据。若发现边界或支撑条件无法满足原始要求，报告具体坐标和原因。'
+            '你负责并行施工中的一块。领取任务后读取 workScope 和已发布的共享蓝图，核对自己的地面支撑与空间，用 update_plan 制定本块的施工步骤。你没有设计权限：不要调用 design_blueprint，也不要修改蓝图。',
+            '按蓝图的 partIds、坐标和材料施工；其他块由队友并行完成，不要等他们，也不要越出自己的 workScope。先 inspect_part 得到缺失格与建议，再按支撑顺序施工。',
+            '放置失败时按具体错误调整站位或换材料；需要让路时用 send_message 直接协商；真正受阻时用 blocked 报告具体坐标、期望方块和原因，由 ' + lead + ' 恢复或重派。',
+            '本块完工后现场核验，把已有证据的步骤标 done，再 complete_task 交付（写清范围、蓝图版本和 remaining=0）。最后移到不挡路的位置待命。'
         ].join('\n')
     },
     peers: {
@@ -330,17 +340,16 @@ const PRESET_INSTRUCTIONS = {
     },
     competitive: {
         entry: (candidates) => [
-            '你是竞争择优的 Lead。更新整体计划并观察场地。用 delegate_site 给 ' + candidates.join(' 和 ') + ' 各划一块独立工地：两块工地水平并列、面积相近，origin 分别落在各自工地内，工地大小按用户要求估算。把同一份用户原始要求原样交给两位候选，不指定建筑形状、材质或内部做法。',
-            '派工前核对站位，若占用工地或通路，先移到范围外再派工。派工后用 wait_for_team 等事件；两位候选会各自独立设计蓝图并在本工地施工。你全程不设计、不发布蓝图，也不生成共享蓝图或追加施工委托。',
-            '两位候选都完成施工后，用 inspect_build 分别核对两处现场，再按同一套标准逐项评分：统一 4 项各 5 分（满分 20）——①硬性要求符合度（结构/尺寸/功能是否满足用户原始要求）②美观与比例 ③材料搭配与层次 ④支撑稳固与方量效率。先给两位候选逐项打分并算出各自总分，把每项分数和总分都记录到计划证据，作为下面比较结论的依据。',
-            '比较必须给出明确胜负。胜出者即总分高者，用 send_message 向玩家真正发出结论（recipient 留空即默认发给玩家；不能只把结论写进计划证据或 finish 就跳过发送）。text 只用一行，且必须以「胜出者：」开头：先写胜出者与双方总分对比，再写一句比较理由和一处现场证据。例：胜出者 candidate_a（17 分 > 15 分），理由：比例更经典、三色层次分明；证据：两处 inspect_build 均 0 差异。不要用换行或制表符；若工具报「控制字符」，删掉换行和制表符后用更短一行重发。只有 send_message 反复失败时，才退而把同一句「胜出者：…」结论写进 finish 的 summary，且 summary 仍须以胜负结论开头，不能只罗列双方做了什么。',
-            '若一处未完成或明显不符要求，说明具体差异后仍须按可比较的评分给出结论，或向用户报告缺口。最后按用户原始要求整体验收，再调用 finish 汇报（summary 同样只用一行、以胜负结论开头）。'
+            '你是设计竞争的领队：负责划工地、审阅草案、择优和最终验收；你自己不设计、不施工、不发布蓝图。先观察场地并用 update_plan 制定计划。',
+            '用 delegate_site 给 ' + candidates.join(' 和 ') + ' 各划一块可比工地（面积相近、条件相当，origin 落在各自工地内），把同一份用户原始要求原样交给他们；不要指定形状、材质或内部做法。候选只提交完整草案，不施工。',
+            '等全部草案提交后，用 parallel_drafts 的 read 查看并比较（可按 draftId 分页读形状），按同一套标准逐项评分：①硬性要求符合度（结构/尺寸/功能是否满足用户原始要求）②美观与比例 ③材料搭配与层次 ④支撑稳固与方量效率，各 5 分；把每项分数和总分记录到计划证据。',
+            '用 parallel_drafts select 选定总分最高的一份（同一份选定后不能更换）。选定后只有该作者按这份草案施工。等待其交付，再用 inspect_build 取现场证据；判断整体可接受后，用 send_message 向玩家发一行以「胜出者：」开头的结论（含双方分数对比与现场证据），最后 finish。',
+            '若某份草案未提交或明显不符要求，说明具体差异后仍按可比较的评分给出结论；无法完成时向用户报告缺口。send_message 反复失败时，才退而把同一句「胜出者：…」结论写进 finish 的 summary。'
         ].join('\n'),
         member: (lead) => [
-            '你是在独立工地参赛的候选。收到 ' + lead + ' 的工地委托后，读取 team.assignment.site 的世界坐标 region 和 origin，核对自己的地面支撑与空间，用 update_plan 制定本建筑的方案。',
-            '本次竞争限制：本建筑最多使用 ' + COMPETITION_BLOCK_LIMIT + ' 个方块。调用 design_blueprint 发布蓝图时必须把方块数控制在该上限内，超出会直接报错，请缩小设计后再发。',
-            '设计原点是委托的 origin，所有建筑方块与有意保留的空位都要落在本工地。发布蓝图后通过 inspect_part 和施工工具完成本建筑。',
-            '核验自己整座建筑，标记计划完成，再用 complete_task 向 ' + lead + ' 提交建筑特征和现场证据。若发现边界或支撑条件无法满足原始要求，报告具体坐标和原因。'
+            '你是在独立工地参赛的候选。收到 ' + lead + ' 的工地委托后，读取 team.assignment.site 的世界坐标 region 和 origin，核对地面支撑与空间，用 update_plan 制定本建筑的方案。',
+            '本阶段只做设计竞争：不施工，只提交一份覆盖整道题的完整草案。调用 design_blueprint 发布蓝图，设计原点必须是委托的 origin，所有建筑方块与有意保留的空位都要落在本工地。本次竞争限制：本建筑最多使用 ' + COMPETITION_BLOCK_LIMIT + ' 个方块，超出会直接报错，请缩小设计后再发。',
+            '草案提交后结束本阶段。若被选中，你会收到要求按同一份草案施工的任务：严格按它建造并现场核验，不再重新设计；没有被选中就等待工程结束。'
         ].join('\n')
     },
     voting: {
@@ -476,22 +485,19 @@ function parallelPreset(names = ['lead', 'builder1', 'builder2', 'builder3']) {
     const [lead, ...workers] = names;
     const instructions = PRESET_INSTRUCTIONS.parallel;
     const entry = coordinator(instructions.entry(workers));
-    entry.permissions.allow = entry.permissions.allow.filter(name => !['design_blueprint', 'delegate_task'].includes(name));
-    entry.permissions.allow.push('delegate_site');
-    return {
-        ...teamSpec(lead, {
-            [lead]: entry,
-            ...Object.fromEntries(workers.map(name => [name, {
-                role: 'module_builder',
-                permissions: { deny: [
-                    'delegate_site', 'delegate_task', 'prepare_parallel_build', 'reassign_task', ...NO_SHARE
-                ] },
-                instructions: instructions.member(lead)
-            }]))
-        }, workers.map(name => relation(lead, name, '工地委托与验收',
-            lead + ' 划定工地和基准点。' + name + ' 独立设计、施工并提交整座建筑，' + lead + ' 统一验收。'))),
-        blueprintMode: 'independent'
-    };
+    // 施工并行：入口设计共享蓝图并分区，施工成员只按蓝图建造自己的一块。
+    entry.permissions.allow.push('prepare_parallel_build');
+    return teamSpec(lead, {
+        [lead]: entry,
+        ...Object.fromEntries(workers.map(name => [name, {
+            role: 'module_builder',
+            permissions: { deny: [
+                'design_blueprint', 'delegate_site', 'delegate_task', 'prepare_parallel_build', 'reassign_task', ...NO_SHARE
+            ] },
+            instructions: instructions.member(lead)
+        }]))
+    }, workers.map(name => relation(lead, name, '分块施工与验收',
+        lead + ' 发布共享蓝图并按区域/部件分块。' + name + ' 只按蓝图建自己的一块，与其他施工块并行。')));
 }
 // 接力协作：全员全权限、全连接，无预设顺序。每一步交接由持任务的成员
 // 自主选择下一棒；末棒直接 finish（全员 finishGate），入口保持空闲兜底验收。
@@ -628,21 +634,24 @@ function competitivePreset(names = ['lead', 'candidate_a', 'candidate_b']) {
     const [lead, ...candidates] = names;
     const instructions = PRESET_INSTRUCTIONS.competitive;
     const entry = coordinator(instructions.entry(candidates));
+    // 设计竞争：入口只划工地、审阅草案、择优和验收；候选只提交草案，选中者才施工。
     entry.permissions.allow = entry.permissions.allow.filter(name => !['design_blueprint', 'delegate_task'].includes(name));
-    entry.permissions.allow.push('delegate_site');
+    entry.permissions.allow.push('delegate_site', 'parallel_drafts');
     return {
         ...teamSpec(lead, {
             [lead]: entry,
             ...Object.fromEntries(candidates.map(name => [name, {
                 role: 'candidate',
                 permissions: { deny: [
-                    'delegate_site', 'delegate_task', 'prepare_parallel_build', 'reassign_task', ...NO_SHARE
+                    'delegate_site', 'delegate_task', 'prepare_parallel_build', 'reassign_task', 'parallel_drafts',
+                    'broadcast', ...NO_SHARE
                 ] },
                 instructions: instructions.member(lead)
             }]))
         }, candidates.map(candidate => relation(lead, candidate, '竞争工地与择优',
-            lead + ' 划出独立工地并给出统一方量限制。' + candidate + ' 在本工地独立设计并施工，完成后 ' + lead + ' 现场检查并评选更优者。'))),
+            lead + ' 划出可比工地并给出统一方量限制。' + candidate + ' 在工地内独立提交完整草案，择优后只有胜者按自己的草案施工。'))),
         blueprintMode: 'independent',
+        draftCompetition: true,
         blockLimit: COMPETITION_BLOCK_LIMIT
     };
 }
