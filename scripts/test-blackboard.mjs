@@ -201,7 +201,12 @@ try{
 {
  const f=fixture(spec,':memory:',false),clients=[],controllers=[],errors=[],results=[];
  const blocks=new Map();
- const world={snapshot:()=>({dimension:'overworld',position:[0,2,2],gameMode:'creative'}),read:p=>blocks.get(p.join(','))??(p[1]<0?'stone':'air'),async prepare(){},async place(cell){blocks.set(cell.pos.join(','),cell.block);return 'placed'}};
+ const designerMoves=[];
+ let playerBlocksSite = true;
+ const world={snapshot:()=>({dimension:'overworld',position:[0,2,2],gameMode:'creative'}),
+  read:p=>blocks.get(p.join(','))??(p[1]<0?'stone':'air'),async prepare(){},
+  blockingEntities:p=>playerBlocksSite&&p.join(',')==='0,0,0'?[{name:'tester',self:false}]:[],
+  async place(cell){if(this.blockingEntities(cell.pos).length)return 'entity_in_way';blocks.set(cell.pos.join(','),cell.block);return 'placed'}};
  for(const name of Object.keys(spec.agents)){
   const channel=new EventEmitter();channel.connected=true;
   channel.send=(message,callback)=>{let response;try{response={result:f.call(name,message.method,message.args)}}catch(error){response={error:error.message}}queueMicrotask(()=>channel.emit('message',{type:'team_response',id:message.id,...response}));callback?.()};
@@ -237,17 +242,34 @@ try{
    else {assert(c.nextStep.includes('next action is finish'));action={action:'finish',summary:'黑板协作完成',requirementReview:[{requirementId:'goal',satisfied:true,evidence:'两格平台现场核验通过'}]};}
    return JSON.stringify(action);
   }};
-  const controller=createBuildingLoop({world,model,team,agentName:name,peers:team.peers,save:async()=>{},sendMessage:async()=>{},maxModelRequests:100,timeLimitMs:20000,report:(event,data)=>{if(event==='result')results.push({name,...data})}});
+  let position = name === 'designer1' ? [0.5,0,0.5] : [0,2,2];
+  const agentWorld = { ...world, snapshot: () => ({ ...world.snapshot(), position }),
+   async flyTo(target) { designerMoves.push({ name, target }); position = target; return true; } };
+  const controller=createBuildingLoop({world:agentWorld,model,team,agentName:name,peers:team.peers,save:async()=>{},sendMessage:async()=>{},maxModelRequests:100,timeLimitMs:20000,report:(event,data)=>{if(event==='result')results.push({name,...data})}});
   controllers.push(controller);team.attach(controller);
  }
  try{
   controllers.at(-1).start({request:'建造两格石头平台',origin:[0,0,0],dimension:'overworld',owner:'tester'}).catch(e=>errors.push(e));
   const until=Date.now()+18000;
+  while (!results.some(r=>r.name==='builder' && r.status==='waiting_user')) {
+   if(Date.now()>until)throw new Error('Blackboard builder did not wait on the occupied site: '+JSON.stringify(results));
+   await new Promise(r=>setTimeout(r,30));
+  }
+  assert.equal(f.runtime.snapshot().runs[0].status,'active','physical obstruction preserves the approved design and run');
+  assert.match(results.find(r=>r.name==='builder'&&r.status==='waiting_user').reason,/tester 占用/);
+  while (!designerMoves.length) {
+   if(Date.now()>until)throw new Error('The designer did not leave after publication: '+JSON.stringify(controllers.map(c=>c.status())));
+   await new Promise(r=>setTimeout(r,30));
+  }
+  playerBlocksSite=false;
+  controllers.at(-1).resume().catch(e=>errors.push(e));
   while(!f.runtime.snapshot().runs.some(r=>r.status==='completed')){
    if(Date.now()>until)throw new Error('Real loop board flow timed out: '+JSON.stringify({errors:errors.map(e=>e.message),states:controllers.map(c=>c.status()),results}));
    await new Promise(r=>setTimeout(r,30));
   }
   assert.equal(blocks.size,2);
+  assert.deepEqual(designerMoves.map(move => move.name), ['designer1'], 'only the designer standing on the published site moves out');
+  assert(designerMoves[0].target[0] < 0 || designerMoves[0].target[0] > 1 || designerMoves[0].target[2] !== 0);
   const run=f.runtime.snapshot().runs[0];
   assert.equal(Object.keys(run.blackboard.entries).filter(k=>k.startsWith('review/')).length,5);
   assert(!f.requests.some(r=>r.method==='message'||r.method==='delegate'),'business exchange only uses shared resource');

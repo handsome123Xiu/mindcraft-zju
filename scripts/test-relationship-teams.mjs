@@ -244,8 +244,8 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     } finally { f.runtime.close(); }
 }
 
-// Router (independent mode) selects ONE builder via delegate_site; that builder
-// designs its own blueprint and builds; only the delegated site gates the finish.
+// Router can delegate a single-specialty build in one scoped task. Its selected
+// Builder designs the blueprint, builds it and verifies it before project finish.
 {
     const routing = TEAM_PRESETS.router();
     assert(validateTeamSpec(routing).ok);
@@ -253,7 +253,7 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     assert.equal(routing.blueprintMode, 'independent');
     assert.deepEqual(Object.keys(routing.agents), ['router', 'builder_1', 'builder_2', 'builder_3', 'builder_4']);
     // Router routes and inspects but never designs or builds.
-    assert(actionAllowed(routing, 'router', 'delegate_site').allowed);
+    assert(!actionAllowed(routing, 'router', 'delegate_site').allowed);
     assert(!actionAllowed(routing, 'router', 'design_blueprint').allowed);
     assert(!actionAllowed(routing, 'router', 'place_block').allowed);
     assert(capabilities(routing, 'router').finishGate);
@@ -268,41 +268,40 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     const team = { runtime: true, self: 'router', spec: () => routing };
     const decision = decisionInstructions({ assignment, teamTask: null, events: [] }, team, 'router');
     assert.match(decision.instructions, /石材与砖类/);
-    assert(decision.nativeFunctions.some(fn => fn.name === 'delegate_site'));
+    assert(!decision.nativeFunctions.some(fn => fn.name === 'delegate_site'));
     assert(decision.nativeFunctions.some(fn => fn.name === 'delegate_task'), '路由入口可以按专长把工作拆给多人');
     assert(!decision.nativeFunctions.some(fn => fn.name === 'design_blueprint' || fn.name === 'place_block'));
 
     const f = fixture(routing, ':memory:', false);
     try {
         // The router chooses builder_3 and hands over the whole task as one site.
-        const { taskId } = f.call('router', 'delegate_site', { runId: 'run', recipient: 'builder_3',
-            origin: [0, 0, 0], region: { min: [0, 0, 0], max: [3, 0, 3] } });
+        const { taskId } = f.call('router', 'delegate', { runId: 'run', recipient: 'builder_3', key: 'floor',
+            description: '建石质地板', success: '核验地板', scope: { region: { min: [0, 0, 0], max: [2, 0, 2] } } });
         assert(taskId);
         // Unselected builders receive no task.
         assert.equal(f.call('builder_1', 'take_task'), null);
         assert.equal(f.call('builder_2', 'take_task'), null);
         assert.equal(f.call('builder_4', 'take_task'), null);
-        // 判断式验收：路由器认为整体可接受即可 finish，不再由工地完成度阻断。
-        const task = f.call('builder_3', 'take_task').task;
+        const {task, run} = f.call('builder_3', 'take_task');
         // The chosen builder designs its own blueprint at the site origin.
         f.call('builder_3', 'publish', { runId: 'run', taskId: task.id, token: task.token, previousVersion: 0,
-            design: { origin: [0, 0, 0], summary: '独立设计石质地板' },
+            design: { origin: run.origin, summary: '独立设计石质地板' },
             assignment: { version: 1, dimension: 'overworld',
                 blueprint: compileBlueprint({ shapes: [
-                    { kind: 'box', part: 'floor', min: [0, 0, 0], max: [3, 0, 3], block: 'stone' }
-                ] }, [0, 0, 0]) } });
+                    { kind: 'box', part: 'floor', min: [-1, 0, -1], max: [1, 0, 1], block: 'stone' }
+                ] }, run.origin) } });
         f.call('builder_3', 'task_result', { runId: 'run', taskId: task.id, token: task.token,
             blueprintVersion: 1, status: 'completed', summary: '石质地板施工验收通过',
-            evidence: [{ partId: 'part-1', total: 16, remaining: 0 }] });
+            evidence: [{ partId: 'part-1', total: 9, remaining: 0 }] });
         assert.equal(f.call('router', 'finish_run', { runId: 'run' }).status, 'completed');
     } finally { f.runtime.close(); }
-    // 验收者可以在任何时候判断后结束工程，完工度不再是硬闸。
+    // Router cannot skip an outstanding construction segment.
     {
         const early = fixture(routing, ':memory:', false);
         try {
-            early.call('router', 'delegate_site', { runId: 'run', recipient: 'builder_3',
-                origin: [0, 0, 0], region: { min: [0, 0, 0], max: [3, 0, 3] } });
-            assert.equal(early.call('router', 'finish_run', { runId: 'run' }).status, 'completed');
+            early.call('router', 'delegate', { runId: 'run', recipient: 'builder_3', key: 'floor',
+                description: '建石质地板', success: '核验地板', scope: { region: { min: [0, 0, 0], max: [3, 0, 3] } } });
+            assert.throws(() => early.call('router', 'finish_run', { runId: 'run' }), /所有施工段完成验收/);
         } finally { early.runtime.close(); }
     }
 }
@@ -759,9 +758,12 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     }
 }
 {
-    // Relay handoff: autonomous next-leg selection via recursive delegation; the
-    // last leg finishes the run itself (finishGate on every relay member).
-    const f = fixture(TEAM_PRESETS.handoff());
+    // Custom shared-blueprint delegation can still transfer subsets recursively
+    // and use multiple project finishers.
+    const config = TEAM_PRESETS.handoff();
+    config.agents.entry.role = 'custom';
+    for (const agent of Object.values(config.agents)) agent.permissions = { allow: ['*'], deny: [], finishGate: true };
+    const f = fixture(config);
     const chat = [];
     const transcript = createTeamTranscript({ snapshot: () => f.runtime.snapshot(), log: () => {},
         notify: (speaker, text) => chat.push({ speaker, text }) });
@@ -822,50 +824,55 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
 }
 
 {
-// Swarm: independent blueprints. The entry only assigns sites; every member
-    // decides its own design and location inside its site and stops on its own.
+    // Swarm members independently design contributions to one artifact in one site.
     const f = fixture(TEAM_PRESETS.swarm(), ':memory:', false);
     try {
-        f.call('entry', 'delegate_site', { runId: 'run', recipient: 'builder_1',
-            origin: [0,0,0], region: { min: [-3,0,-3], max: [10,14,10] } });
-        f.call('entry', 'delegate_site', { runId: 'run', recipient: 'builder_2',
-            origin: [20,0,0], region: { min: [17,0,-3], max: [30,14,10] } });
-        f.call('entry', 'delegate_site', { runId: 'run', recipient: 'builder_3',
-            origin: [40,0,0], region: { min: [37,0,-3], max: [50,14,10] } });
+        const site = { origin: [0,0,0], region: { min: [-3,0,-3], max: [10,14,10] } };
+        const dispatch = (recipient, location = site) => f.call('entry', 'delegate_site', { runId: 'run', recipient, ...location });
+        const first = dispatch('builder_1');
+        assert.equal(dispatch('builder_1').taskId, first.taskId, 'retry preserves the original task');
+        assert.throws(() => dispatch('builder_2', {
+            origin: [20,0,0], region: { min: [17,0,-3], max: [30,14,10] }
+        }), /同一工地和原点/);
+        assert.throws(() => dispatch('builder_2', { ...site, origin: [1,0,0] }), /同一工地和原点/);
+        assert.deepEqual(f.call('entry', 'context', { runId: 'run' }).swarm, { site, unassigned: ['builder_2','builder_3'] });
+        dispatch('builder_2');
+        dispatch('builder_3');
         const s1 = f.call('builder_1', 'take_task');
         const s2 = f.call('builder_2', 'take_task');
         const s3 = f.call('builder_3', 'take_task');
         assert.deepEqual(f.runtime.snapshot().tasks.map(task => [task.to, task.status]),
             [['builder_1', 'running'], ['builder_2', 'running'], ['builder_3', 'running']],
             'all members build in parallel with no dependencies');
-        // Each member publishes its OWN blueprint (shapes are relative to the site origin).
-        const own = (o, block, min = [0,0,0], max = [3,2,3]) => compileBlueprint({ shapes: [
-            { kind: 'box', part: 'house', min, max, block } ] }, o);
+        assert([s1,s2,s3].every(({task}) => task.site.origin.join() === site.origin.join() && task.success.includes('局部贡献')));
+        // Each member chooses a separate layer of the same pyramid, with no shared design.
+        const own = (block, min, max) => compileBlueprint({ shapes: [
+            { kind: 'box', part: 'tier', min, max, block } ] }, site.origin);
         f.call('builder_1', 'publish', { runId: 'run', taskId: s1.task.id, token: s1.task.token, previousVersion: 0,
-            assignment: { version: 1, dimension: 'overworld', blueprint: own([0,0,0], 'oak_planks') },
-            design: { origin: [0,0,0], summary: 'builder_1 的木屋' } });
+            assignment: { version: 1, dimension: 'overworld', blueprint: own('sandstone', [-2,0,-2], [2,0,2]) },
+            design: { origin: site.origin, summary: 'private-bottom-tier' } });
+        const peerView = f.call('builder_2', 'context', { runId: 'run', taskId: s2.task.id, token: s2.task.token });
+        assert.equal(peerView.sharedAssignment, undefined);
+        assert(!JSON.stringify(peerView).includes('private-bottom-tier'));
         f.call('builder_2', 'publish', { runId: 'run', taskId: s2.task.id, token: s2.task.token, previousVersion: 0,
-            assignment: { version: 1, dimension: 'overworld', blueprint: own([20,0,0], 'sandstone') },
-            design: { origin: [20,0,0], summary: 'builder_2 的砂岩塔' } });
+            assignment: { version: 1, dimension: 'overworld', blueprint: own('cut_sandstone', [-1,1,-1], [1,1,1]) },
+            design: { origin: site.origin, summary: 'middle tier' } });
         f.call('builder_3', 'publish', { runId: 'run', taskId: s3.task.id, token: s3.task.token, previousVersion: 0,
-            assignment: { version: 1, dimension: 'overworld', blueprint: own([40,0,0], 'stone') },
-            design: { origin: [40,0,0], summary: 'builder_3 的石台' } });
-        // A blueprint straying outside its own site is rejected — placement is free
-        // but bounded by the site.
+            assignment: { version: 1, dimension: 'overworld', blueprint: own('gold_block', [0,2,0], [0,2,0]) },
+            design: { origin: site.origin, summary: 'top tier' } });
         assert.throws(() => f.call('builder_2', 'publish', { runId: 'run', taskId: s2.task.id, token: s2.task.token, previousVersion: 1,
-            assignment: { version: 1, dimension: 'overworld', blueprint: own([20,0,0], 'glass', [0,0,0], [11,0,0]) },
-            design: { origin: [20,0,0], summary: '越界的地板' } }), /被委托的范围/);
-        // Members stop independently; the runtime combines blueprints once all sites complete.
-        const settle = (member, taken, part) => f.call(member, 'task_result', { runId: 'run',
+            assignment: { version: 1, dimension: 'overworld', blueprint: own('glass', [0,0,0], [11,0,0]) },
+            design: { origin: site.origin, summary: '越界的地板' } }), /被委托的范围/);
+        const settle = (member, taken, total) => f.call(member, 'task_result', { runId: 'run',
             taskId: taken.task.id, token: taken.task.token, blueprintVersion: 1,
             status: 'completed', summary: member + ' remaining=0',
-            evidence: [{ partId: part, total: 48, remaining: 0 }] });
-        settle('builder_1', s1, 'part-1');
-        settle('builder_2', s2, 'part-1');
-        // Combined blueprint waits for every site; the dispatcher can read it via context.
-        assert(!f.call('entry', 'context', { runId: 'run' }).sharedAssignment, 'combined blueprint waits for every site');
-        settle('builder_3', s3, 'part-1');
-        assert(f.call('entry', 'context', { runId: 'run' }).sharedAssignment, 'runtime combines all independent blueprints');
+            evidence: [{ partId: 'part-1', total, remaining: 0 }] });
+        settle('builder_1', s1, 25);
+        settle('builder_2', s2, 9);
+        assert(!f.call('entry', 'context', { runId: 'run' }).sharedAssignment, 'the aggregate waits for every contribution');
+        assert.throws(() => f.call('entry', 'finish_run', { runId: 'run' }), /局部贡献/);
+        settle('builder_3', s3, 1);
+        assert.equal(f.call('entry', 'context', { runId: 'run' }).sharedAssignment.blueprint.blocks.length, 35);
         // The dispatcher and every member hold the acceptance gate: the dispatcher's
         // finish is recorded first and the run closes after all builders have voted.
         const vote = f.call('entry', 'finish_run', { runId: 'run' });

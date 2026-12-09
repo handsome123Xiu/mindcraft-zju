@@ -239,7 +239,8 @@ export async function startBuildingAgent() {
                         return;
                     }
                     if (event === 'progress') {
-                        console.log('[Build] 尝试' + (data.action?.startsWith('dig_') ? '拆除 ' : '放置 ') + data.attempts + ' 次，目标 ' + data.total + ' 格');
+                        if (data.verified != null) console.log('[Build] 本次放置 ' + data.verified + '/' + data.total + ' 格已确认');
+                        else console.log('[Build] 尝试拆除 ' + data.attempts + ' 次，目标 ' + data.total + ' 格');
                         return;
                     }
                     const first = data.differences?.[0];

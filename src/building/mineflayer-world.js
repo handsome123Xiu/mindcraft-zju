@@ -153,6 +153,7 @@ export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions
 
     return {
         read,
+        canReferenceMaterial: name => bot.registry.blocksByName[name]?.boundingBox === 'block',
         blockingEntities: pos => blockingEntities(new Vec3(...pos)).slice(0, 8).map(entity => ({
             name: entity.username ?? entity.name ?? entity.type, self: entity === bot.entity,
             position: ['x', 'y', 'z'].map(axis => Math.round(entity.position[axis] * 100) / 100)

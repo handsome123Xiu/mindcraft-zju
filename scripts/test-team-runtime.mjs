@@ -30,6 +30,49 @@ const open = (runtime, blueprint = assignment) => {
 const delegate = (key, recipient, partIds, dependsOn = []) => ({ runId: 'run', blueprintVersion: 1, key, recipient, partIds, dependsOn, description: 'Build ' + key, success: 'Matches blueprint' });
 const scoped = task => ({ runId: task.runId, taskId: task.id, token: task.token, blueprintVersion: task.blueprintVersion });
 
+{
+    const router = TEAM_PRESETS.router();
+    router.agents.router.permissions.allow.push('delegate_site'); // Existing canvas saved with the old permission.
+    router.benchmarkSites = [{ origin: [0, 0, 0], region: { min: [0, 0, 0], max: [31, 5, 8] } }];
+    const runtime = createTeamRuntime({ spec: router });
+    try {
+        const call = (name, method, args) => runtime.request(name, sessions[name], method, args);
+        const sessions = Object.fromEntries(Object.keys(router.agents).map(name => [name, runtime.connect(name)]));
+        for (const name of Object.keys(sessions)) call(name, 'heartbeat', { status: 'idle', canAcceptTask: true });
+        const placementProgress = { total: 169, verified: 25, updatedAt: Date.now() };
+        const builderState = () => runtime.snapshot().agents.find(agent => agent.name === 'builder_1');
+        call('builder_1', 'heartbeat', { status: 'building', placementProgress });
+        assert.deepEqual(builderState().placementProgress, placementProgress);
+        call('builder_1', 'heartbeat', { status: 'thinking', placementProgress, canAcceptTask: true });
+        assert.equal(builderState().placementProgress, undefined);
+        call('router', 'open_run', { id: 'run', request: 'Build a gate and a path', owner: 'tester', origin: [0, 0, 0], dimension: 'overworld' });
+        const dispatch = (key, recipient, min, max, description) => ({ runId: 'run', key, recipient, description,
+            success: 'Inspect ' + description, scope: { region: { min, max } } });
+        const gate = dispatch('gate', 'builder_1', [0, 0, 0], [4, 2, 4], 'Build the gate');
+        const path = dispatch('path', 'builder_2', [25, 0, 0], [31, 2, 4], 'Build the path');
+        assert.throws(() => call('router', 'delegate_site', { runId: 'run' }), /delegate_site/);
+        const first = call('router', 'delegate', gate);
+        assert.equal(call('router', 'delegate', gate).taskId, first.taskId, 'an identical request is safe to retry');
+        assert.throws(() => call('router', 'delegate', path), /尚未验收完成/);
+        const take = () => call('builder_1', 'take_task', {}).task;
+        let task = take();
+        assert.equal(task.description, gate.description);
+        assert.throws(() => call('router', 'delegate', path), /尚未验收完成/);
+        const block = () => call('builder_1', 'task_result', { ...scoped(task), status: 'blocked',
+            summary: 'No placement reference', confirmedPlacements: 0, removalCount: 0 });
+        block();
+        block(); // A lost response must not count as a second failure.
+        assert.throws(() => call('router', 'delegate', path), /尚未验收完成/);
+        assert.throws(() => call('router', 'finish_run', { runId: 'run' }), /所有施工段完成验收/);
+        const reassign = recipient => call('router', 'reassign', { runId: 'run', taskId: task.id, recipient });
+        reassign('builder_1');
+        task = take();
+        block();
+        assert.throws(() => reassign('builder_1'), /连续两次/);
+        assert.throws(() => reassign('builder_2'), /连续两次/);
+    } finally { runtime.close(); }
+}
+
 // Graph permissions, dependency order, idempotency, lease fencing, and evidence.
 {
     const runtime = createTeamRuntime({ spec });
@@ -209,6 +252,55 @@ try {
     assert.equal(after.task.id, before.task.id);
     assert.notEqual(after.task.token, before.task.token);
     runtime.close();
+
+    // Simulate a run saved by the previous console, when Router accepted a batch.
+    const routerPath = join(directory, 'router-legacy-queue.sqlite');
+    const router = TEAM_PRESETS.router();
+    const legacy = structuredClone(router);
+    legacy.agents.router.role = 'lead';
+    legacy.agents.router.permissions.allow.push('delegate_site');
+    runtime = createTeamRuntime({ spec: legacy, path: routerPath });
+    const entrySession = runtime.connect('router');
+    runtime.request('router', entrySession, 'open_run', { id: 'old-router', request: 'Build the gate and path',
+        owner: 'tester', origin: [0, 0, 0], dimension: 'overworld' });
+    for (const [i, key] of ['gate', 'path'].entries()) {
+        runtime.request('router', entrySession, 'delegate', { runId: 'old-router', key, recipient: 'builder_' + (i + 1),
+            description: key, success: 'verified', scope: { region: { min: [i, 0, 0], max: [i, 0, 0] } } });
+    }
+    const legacyTokens = ['builder_1', 'builder_2'].map(name => runtime.request(name, runtime.connect(name), 'take_task').task.token);
+    runtime.close();
+    const legacyDb = new DatabaseSync(routerPath);
+    const legacyState = JSON.parse(legacyDb.prepare("SELECT value FROM state WHERE id = 'runtime'").get().value);
+    legacyState.runs['old-router'].spec = router;
+    legacyDb.prepare("UPDATE state SET value = ? WHERE id = 'runtime'").run(JSON.stringify(legacyState));
+    legacyDb.close();
+    runtime = createTeamRuntime({ spec: router, path: routerPath, pauseOnRestore: true });
+    try {
+        const sessions = Object.fromEntries(['router', 'builder_2', 'builder_3'].map(name => [name, runtime.connect(name)]));
+        const request = (name, method, args) => runtime.request(name, sessions[name], method, args);
+        request('builder_3', 'heartbeat', { status: 'idle', canAcceptTask: true });
+        request('router', 'resume_run', { runId: 'old-router' });
+        assert.equal(request('builder_2', 'take_task'), null, 'the later segment cannot claim while the first Builder is offline');
+        assert.deepEqual(runtime.snapshot().tasks.map(task => task.to), ['builder_1', 'builder_2'], 'no automatic specialty changes');
+        sessions.builder_1 = runtime.connect('builder_1');
+        let first = request('builder_1', 'take_task').task;
+        assert.notEqual(first.token, legacyTokens[0], 'a prior lease does not survive restart');
+        assert.equal(request('builder_2', 'take_task'), null, 'a running first segment fences all later claims');
+        request('builder_1', 'task_result', { ...scoped(first), status: 'blocked', summary: 'Missing support' });
+        assert.equal(request('builder_2', 'take_task'), null, 'a blocked segment has not been delivered');
+        request('router', 'reassign', { runId: 'old-router', taskId: first.id, recipient: 'builder_1' });
+        first = request('builder_1', 'take_task').task;
+        request('builder_1', 'publish', { ...scoped(first), previousVersion: 0, design: { origin: [0, 0, 0] },
+            assignment: { version: 1, dimension: 'overworld', blueprint: compileBlueprint({ shapes: [
+                { kind: 'point', part: 'gate', at: [0, 0, 0], block: 'stone' }
+            ] }, [0, 0, 0]) } });
+        assert.equal(request('builder_2', 'take_task'), null, 'publication alone does not unlock the next segment');
+        request('builder_1', 'task_result', { ...scoped(first), blueprintVersion: 1, status: 'completed', summary: 'verified',
+            evidence: [{ partId: 'part-1', total: 1, remaining: 0 }] });
+        const second = request('builder_2', 'take_task').task;
+        assert.equal(second.key, 'path');
+        assert.notEqual(second.token, legacyTokens[1]);
+    } finally { runtime.close(); }
 
     // Real child processes use the production supervisor, IPC client, task
     // runtime, model loop, blueprint skill and physical-operation tool layer.

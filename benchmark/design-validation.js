@@ -22,14 +22,23 @@ export function benchmarkWriteGuard(site) {
     };
 }
 
+function intersectRegion(region, limit) {
+    if (!limit) return region;
+    const min = region.min.map((n, axis) => Math.max(n, limit.min[axis]));
+    const max = region.max.map((n, axis) => Math.min(n, limit.max[axis]));
+    return min.every((n, axis) => n <= max[axis]) ? { min, max } : null;
+}
+
 export function benchmarkDesignFrame(site, blueprintOrigin, assignedRegion) {
     const { origin, taskId, preset } = site;
     const task=site.task??getTask(taskId);
     const sites = siteLayout(task, preset);
-    const localRegions = sites.flatMap(({districts})=>districts.map(district=>({
-        min:toWorld(district.min,origin), max:toWorld(district.max,origin),
-        center:toWorld(siteCenter(district),origin)
-    }))).filter(({min,max})=>!assignedRegion || contains(assignedRegion,min)&&contains(assignedRegion,max))
+    const localRegions = sites.flatMap(({districts}) => districts.flatMap(district => {
+        const region = intersectRegion({ min: toWorld(district.min, origin), max: toWorld(district.max, origin) }, assignedRegion);
+        if (!region) return [];
+        const center = toWorld(siteCenter(district), origin).map((n, axis) => Math.min(region.max[axis], Math.max(region.min[axis], n)));
+        return [{ ...region, center }];
+    }))
         .map(({min,max,center})=>({
             min:relative(min,blueprintOrigin), max:relative(max,blueprintOrigin), center:relative(center,blueprintOrigin)
         }));
@@ -142,10 +151,7 @@ export function validateBenchmarkBlueprint(blueprint, world, site, blueprintOrig
     const area=trialBounds(task,preset);
     const authorized = groups.flatMap((group) => group.districts);
     const asWorld = ({min,max}) => ({min:toWorld(min,origin),max:toWorld(max,origin)});
-    const regions = authorized.map(asWorld).map(region => assignedRegion ? {
-        min:region.min.map((n,axis) => Math.max(n,assignedRegion.min[axis])),
-        max:region.max.map((n,axis) => Math.min(n,assignedRegion.max[axis])),
-    } : region).filter(({min,max}) => min.every((n,axis) => n <= max[axis]));
+    const regions = authorized.map(asWorld).map(region => intersectRegion(region, assignedRegion)).filter(Boolean);
     const clearanceRegions = assignedRegion || hasSharedSeparators(task.layout) ? regions :
         [asWorld({...area,min:[area.min[0],1,area.min[2]]})];
     validateBounds(blueprint, site, blueprintOrigin, regions, clearanceRegions, assignedRegion);

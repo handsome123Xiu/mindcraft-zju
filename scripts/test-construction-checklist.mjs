@@ -148,21 +148,31 @@ const base = [
 // Full loop completion still re-reads the world after all parts were checked.
 // A tampered saved checkbox cannot authorize completion after a block vanished.
 {
-    const f = fixture([{ kind: 'box', part: '平台', min: [0, 0, 0], max: [1, 0, 0], block: 'stone' }]);
-    const done = { action: 'update_plan', steps: [{ id: 's1', title: '施工', success: '现场两格正确', status: 'done', evidence: '部件通过' }] };
+    const f = fixture([{ kind: 'box', part: '平台', min: [0, 0, 0], max: [5, 0, 4], block: 'stone' }]);
+    const done = { action: 'update_plan', steps: [{ id: 's1', title: '施工', success: '现场三十格正确', status: 'done', evidence: '部件通过' }] };
     const finish = { action: 'finish', summary: '完成', requirementReview: [{ requirementId: 'goal', satisfied: true, evidence: '现场通过' }] };
     const script = [tool('observe_environment', { region: { min: origin.map((n, i) => n - (i === 1 ? 1 : 0)),
         max: origin.map(n => n + 2) } }), done, { action: 'skill', name: 'design_blueprint', args: {} },
-        { summary: '平台', coverage: [{ requirementId: 'goal', evidence: '两格平台' }], shapes: f.job.design.shapes },
-        tool('place_row', { start: [0, 0, 0], end: [1, 0, 0], block: 'stone', coordinateSpace: 'blueprint' }),
+        { summary: '平台', coverage: [{ requirementId: 'goal', evidence: '三十格平台' }], shapes: f.job.design.shapes },
+        tool('place_rectangle', { min: [0, 0, 0], max: [5, 0, 4], block: 'stone', coordinateSpace: 'blueprint' }),
         tool('inspect_part', { partId: 'part-1' }),
         () => { f.blocks.delete(origin.join(',')); return finish; }, { action: 'blocked', reason: '需要修复缺失格' }];
     const files = new Map();
+    const progress = [];
     const agent = createBuildingLoop({ world: f.world, model: { async sendRequest() {
         const item = script.shift(); return JSON.stringify(typeof item === 'function' ? item() : item);
-    } }, save: async (id, type, data) => files.set(type, structuredClone(data)) });
+    } }, save: async (id, type, data) => {
+        files.set(type, structuredClone(data));
+        if (type === 'state' && data.placementProgress) {
+            assert.equal(data.status, 'building');
+            assert.equal(agent.placementProgress().verified, data.placementProgress.verified);
+            progress.push([data.placementProgress.verified, data.placementProgress.total, Object.keys(data.placed).length]);
+        }
+    } });
     const result = await agent.start({ request: '建造平台', origin, dimension: 'overworld', owner: 'tester' });
     assert.equal(result.status, 'blocked');
+    assert.deepEqual(progress, [[0, 30, 0], [25, 30, 25]]);
+    assert.equal(agent.placementProgress(), undefined);
     assert(agent.snapshot().events.some(event => event.output.message?.includes('现场验收尚未通过')));
     const saved = files.get('state');
     saved.checklist.parts.forEach(part => { part.status = 'verified'; part.remaining = 0; });
@@ -170,6 +180,25 @@ const base = [
     resumed.restore(saved);
     await resumed.resume();
     assert.equal(resumed.snapshot().checklist.parts.find(part => part.id === 'part-1').remaining, 1);
+}
+
+// A teammate standing on the first target must not hold up the rest of a row.
+{
+    const h = fixture([{ kind: 'box', part: '平台', min: [0, 0, 0], max: [3, 0, 0], block: 'stone' }]);
+    let standsOnSite = true;
+    h.world.blockingEntities = pos => standsOnSite && pos.join(',') === origin.join(',') ? [{ name: 'designer1', self: false }] : [];
+    const inspect = () => h.tools.call('inspect_part', { partId: 'part-1' });
+    const first = await inspect();
+    assert.deepEqual(first.suggestions.entityBlockedCells, [{ pos: origin, blockers: [{ name: 'designer1', self: false }] }]);
+    assert.deepEqual(first.suggestions.actions[0].args.start, [1, 0, 0], 'recommend the clear remainder of the row');
+    const alternative = first.suggestions.actions[0];
+    await h.tools.call(alternative.name, alternative.args);
+    assert.equal((await inspect()).remaining, 1, 'deferred cells still count toward acceptance');
+    standsOnSite = false;
+    const last = await inspect();
+    assert.deepEqual(last.suggestions.actions[0].args.position, [0, 0, 0], 'resume the deferred cell when the designer moves');
+    await h.tools.call(last.suggestions.actions[0].name, last.suggestions.actions[0].args);
+    assert.equal((await inspect()).remaining, 0);
 }
 
 console.log('Checklist checks passed: metadata compatibility, registry materials/gravity policy, missing cake sides, geometric suggestions, part/air verification, revisions and resume.');

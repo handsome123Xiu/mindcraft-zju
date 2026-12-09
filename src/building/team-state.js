@@ -42,6 +42,7 @@ export function roleOf(spec, agentName) {
 }
 
 export function actionAllowed(spec, agentName, toolName) {
+    if (toolName === 'delegate_site' && spec?.agents?.[agentName]?.role === 'router') return { allowed: false, role: 'router' };
     if (BLACKBOARD_TOOLS.has(toolName)) return {allowed:!!blackboardPermission(spec,agentName,toolName),role:spec?.agents?.[agentName]?.role??'custom'};
     const role = roleOf(spec, agentName);
     const allowed = role.whitelistOnly
@@ -54,7 +55,8 @@ export function actionAllowed(spec, agentName, toolName) {
 export function capabilities(spec, agentName) {
     const role = roleOf(spec, agentName);
     return { name: role.name, canBuild: actionAllowed(spec, agentName, 'place_block').allowed,
-        canDelegate: actionAllowed(spec, agentName, spec?.blueprintMode === 'independent' ? 'delegate_site' : 'delegate_task').allowed,
+        canDelegate: actionAllowed(spec, agentName,
+            spec?.blueprintMode === 'independent' && role.name !== 'router' ? 'delegate_site' : 'delegate_task').allowed,
         finishGate: role.finishGate === true };
 }
 
@@ -175,7 +177,8 @@ export function validateTeamSpec(spec) {
     if (names.length) {
         const entry = spec.entryAgent ?? names.find(name => spec.agents[name].role === 'lead') ?? names[0];
         if (spec.blueprintMode === 'independent') {
-            if (names.length < 2 || !actionAllowed(spec, entry, 'delegate_site').allowed) errors.push('独立蓝图模式需要派工入口和至少一名执行者');
+            const dispatchTool = spec.agents[entry]?.role === 'router' ? 'delegate_task' : 'delegate_site';
+            if (names.length < 2 || !actionAllowed(spec, entry, dispatchTool).allowed) errors.push('独立蓝图模式需要派工入口和至少一名执行者');
             for (const name of names.filter(name => name !== entry)) {
                 const caps = capabilities(spec, name);
                 if (!edgeAllows(spec, entry, name) || !caps.canBuild || !actionAllowed(spec, name, 'design_blueprint').allowed) {
@@ -278,16 +281,16 @@ const PRESET_INSTRUCTIONS = {
     },
     handoff: {
         entry: members => [
-            '你是接力协作的入口，也是全队平等的一员。收到用户目标后，用 update_plan 制定计划。共享蓝图不是前置：用 delegate_task + scope.region 把第一棒的范围交给选定的成员，由他自行设计局部蓝图；描述写清总目标、这一棒要做什么、怎样算完成，然后 wait_for_team。',
-            '后续每一步交接都由持任务的成员自主决定下一棒，不由你指挥。交接只是把总目标、当前进度和下一步告诉下一棒，不转交蓝图。只有 blocked 或超时未领取时才核对原因，用 reassign_task 恢复原任务。',
-            '全员都持有验收权。接力链上的成员各自完成自己的部分后调用 finish；全部 finishGate 成员提交后工程结束。你自己也在需要时用 inspect_build 取现场证据并 finish。'
+            '你是接力入口。观察场地，根据用户目标用 update_plan 登记原始要求、必要工序和整体验收。用一次 delegate_task 派第一棒，scope.region 是第一棒的世界坐标施工范围。额外传 handoffPlan={projectRegion:{min,max},stages:[按顺序的工序目标文字]}；整场范围应覆盖所有工序，第一棒包含在内。stages 只描述各棒的交付目标，蓝图和后续接手人由施工成员自己决定。',
+            '工程 origin 的 Y 是地表上方的首个可施工高度。地表是支撑面，scope.region 从其上方起。分派层叠结构时说明相邻工序的对接面，上层从下层顶面正上方起建，保留实体支撑。',
+            '派第一棒后用 wait_for_team。接力成员自行决定与谁交接，只有遇到范围错误、阻塞或成员离线才介入恢复。需要纠正范围时，对原任务用 reassign_task 并传正确的 scope.region，保留正式的前序依赖。',
+            '每一棒都用 complete_task 交付。全部交付后，由你用 inspect_build 检查整场并逐条对照用户原始要求。例：三层金字塔需要现场证实有三个不同高度的实体层。所有工序完成且现场符合原始要求才用 finish；若发现缺项，应报告并纠正该棒的任务范围或施工。'
         ].join('\n'),
         member: (peers, entryName) => [
-            '你是接力成员，拥有完整的设计、施工、派发与验收权限。领到任务后用 update_plan 拆分本范围步骤；任务没有蓝图时，先 design_blueprint 发布自己的局部蓝图——只设计你自己这一棒要做的部分，不需要沿用上一棒的蓝图。',
-            '需要接力时，用 list_peers 查看同伴状态，用 send_message 简短协商后自主选择下一棒——不能选 ' + entryName + '（入口保持空闲）、不能选你的上游派发者或正在执行任务的成员。',
-            '交接只需要告诉下一棒三件事：总目标、你现在做到哪了、下一步该做什么。用 delegate_task 把这三件事写进 description，并给出下一棒负责的 scope.region（须在你被委托的范围内），success 写怎样算完成。不交接你的蓝图，下一棒自己设计并发布自己的局部蓝图。',
-            '登记后继续完成并交付自己的部分，不必等下一棒：自留范围现场核验通过后，用 update_plan 标记 done 并附证据，再 complete_task 向上游交付，summary 写清完成范围与现场 remaining=0。下一棒 blocked 时核对原因，可用 reassign_task 重派原任务。',
-            '你可能是末棒（无人可接或工作已近完成）：自留部分施工后用 inspect_build 取现场证据，判断整体可接受就 finish——你有全局验收权，finish 会自动结算你的任务；全部 finishGate 成员都提交后工程结束，不需要回到上游或入口。'
+            '你是接力成员。根据 team.handoff.stages 和 team.assignment.handoffStage（从 1 开始）确定本棒目标。用 update_plan 制定本棒施工计划，调用 design_blueprint 生成自己范围内的局部蓝图，按局部原点换算高度，施工后核验本棒现场与交付条件。',
+            '以系统提供的 origin 和 scope.region 为准，team.handoff.firstBuildY 以下只观察。若交接文字与实际高度冲突，先核对现场实体支撑，必要时要求派工人修正范围。',
+            '本棒核验通过后，如果还有后续工序，查看成员状态并自行选择下一棒，入口 ' + entryName + ' 只负责接单和整体验收。用 delegate_task 登记下一棒：description 写总目标、已完成部分的实际坐标与接口、下一步；success 写验收条件；scope.region 用世界坐标，包含下一棒实际要建的位置，可在整场范围内超出你当前的施工范围。下一棒独立设计。',
+            '登记后用 update_plan 记录实测证据并 complete_task，下一棒在你交付后才可领取。末棒直接用 complete_task 交付，由入口验收整题。遇到范围错误或无法完成的要求，用 blocked 告知具体坐标和原因，等待正式纠正。'
         ].join('\n')
     },
     blackboard: {
@@ -297,7 +300,7 @@ const PRESET_INSTRUCTIONS = {
             '你的审查是独立判断，不需要等其他设计师先批准。读完本版 shapes 后，下一步提交自己的审查或发起具体修订；不要反复查看别人的审查代替自己的工作。审查用简短 JSON 字符串，包含 draftId、approve、evidence 或 issues，通常 100–300 字即可。若本版已有你自己有效的审查且无新问题，直接 wait_for_blackboard。',
             '黑板还没有草稿时，仅 '+first+' 用 blueprint_blackboard(operation=draft,brief=原始需求与场地依据) 生成初稿，其他人发布必要观察后 wait_for_blackboard。已有草稿时逐项检查原始目标、支撑、范围和材质；需要修改就用 revise(baseDraftId,brief) 生成修订版，版本冲突先读最新版再决定，不盲目重试。',
             '审查意见写在 review/草稿ID/'+name+'，content 写清 draftId、approve=true 或具体未解决问题及证据。更新自己的同版审查时 expectedRevision 填该条目当前版本；不是全局版本。每次改稿旧审查不再用于新稿。确认为本版无未解决问题才批准；所有设计师都确认同版由 Builder 自主接续，系统不会替你计票、定稿或派工。重复同样意见不算进展。',
-            '看到 publishedDraftId 与当前草稿相同且无 revisionRequest 时直接 end_turn，后续黑板变化会唤醒你。Builder 提交 revisionRequest 后，读取问题和 protected 保留约束，按 protected.nextOffset 分页查阅；基于已发布草稿修订，保留所有已建坐标与方块。无法同时满足保留约束和原始要求时写明冲突并等用户，不擅自拆改。',
+            '看到 publishedDraftId 与当前草稿相同且无 revisionRequest 时，在已发布工地边界外待命并结束协调回合。Builder 提交 revisionRequest 后，读取问题和 protected 保留约束，按 protected.nextOffset 分页查阅；基于已发布草稿修订，保留所有已建坐标与方块。无法同时满足保留约束和原始要求时写明冲突并等用户，不擅自拆改。',
             '设计回合只调用观察、黑板与草稿工具，不施工、不 publish。验收默认由 Builder 负责。完成本轮设计贡献后 wait_for_blackboard 或 end_turn；没有新事实不反复改写条目。'
         ].join('\n'),
         builder: designers => [
@@ -305,34 +308,34 @@ const PRESET_INSTRUCTIONS = {
             '设计成员为 '+designers.join('、')+'。指定 currentDraft.id，按 draft.nextOffset 分页读完具体 shapes，再用 prefix=review/当前草稿ID/ 查询本版审查，条目 nextOffset 不为空就继续翻页。每位成员的审查必须真实 author 对应本人、content.draftId 对应同一 currentDraft.id、明确批准且无未解决问题，才 blueprint_blackboard(operation=publish,draftId)。设计共识由你按 Profile 检查，工具不强制人数。发布指定草稿，不调用原 design_blueprint 重新生成。',
             '发布成功后按原有 inspect_part 建议、施工工具与计划独立建造，必要时认领部件租约，施工顺序和移动问题自行处理。若必须改设计，用 blueprint_blackboard(operation=request_revision,brief=具体坐标/预期/现状/失败原因) 保存已建部分并暂停施工；然后 wait_for_blackboard。所有设计师确认新版后 publish 该草稿继续原工程，不重建世界，不拆除已锁定部分。',
             '施工顺序：inspect_part 得到实际缺失坐标与建议后，claim_part 认领该部件；返回 claimed 后下一步直接执行对应放置建议，不等待别人的开工信号，不重复认领同一部件、不反复取同一份清单。若放置提示缺少租约，认领一次后立即重试刚才的放置。租约由心跳自动续期，重复 claim 不是施工进展。',
+            '遇到 entity_in_way 时按新建议先做无阻挡格。剩余仅有占位格时，告知玩家具体阻挡者和坐标并等待施工区腾空。',
             '收尾顺序：施工完成后用 inspect_build 取现场证据，判断整体建筑是否可接受；可接受就把已有现场证据的步骤用 update_plan(patch=true) 标 done，然后单独调用 finish，summary 说明成果，requirementReview 按原始要求逐条填写 satisfied 与 evidence。实际仍有未满足要求就先处理，不凭蓝图一致宣称全部完成。存在 revisionRequest 时不得结束或继续放置。模块关闭时明确报告需要启用或调整配置。'
         ].join('\n')
     },
     swarm: {
         entry: members => [
-            '你是群体并行协作的传令成员：收到用户目标后，不设计、不发布共享蓝图、不自己施工。先用单独一轮 update_plan 登记原始要求。然后逐个调用 delegate_site：每次决策只发一个动作，为 ' + members.join('、') + ' 依次划工地（尽量让水平投影互不重叠；origin 落在各自工地内，工地大小按任务估算并给支撑和通行留空间），一次 delegate_site 一轮，不要把多个 delegate_site 合进 batch——长嵌套批量输出容易括号出错。原始任务由工具原样交给每位成员——不要在委托里指定建筑形状、位置或材料，选址和设计完全由成员自己决定。',
-            '分地后 wait_for_team。各成员会自行设计蓝图、自行搭建、自行验收；边界与让路由成员之间直接协商，你不指挥。所有工地完工后运行时会汇总各处蓝图，你收到汇总后用 inspect_build 取现场证据，对照原始要求判断整体是否可接受。',
-            '判断可接受后 finish，requirementReview 按原始要求逐条填写 satisfied 和 evidence；差异只是证据，不再阻断提交。若有成员 blocked，核对原因后用 reassign_task 恢复原任务。'
+            '你是 Swarm 的传令成员。用 update_plan 登记原始要求，观察场地，选择一块能容纳用户要求的共用工地。依次调用 delegate_site，将完全相同的 region 和 origin 交给 ' + members.join('、') + '，每次只派一人。原始指令由工具原样转发。传令成员的职责是登记工地、转发目标、等待交付和汇总验收。',
+            '所有施工成员的目标是在这一个工地合建一件作品。具体贡献由成员自己决定。全部派出后 wait_for_team。成员分别核验并交付自己的贡献，汇总只在交付后用于整体验收。用 inspect_build 查看现场，再按原始要求填写 requirementReview，逐项如实报告已经满足与仍有缺口的要求。',
+            '若有成员 blocked，核对原因后用 reassign_task 恢复原任务。'
         ].join('\n'),
         member: () => [
-            '你是群体并行协作的成员，拥有完整的设计、施工与验收权限。领到工地委托后立即独立开工，无需等待他人——各工地之间没有依赖。读取 team.assignment.site 的世界坐标 region 和 origin，自己观察场地、自己决定在本工地内搭什么、搭在哪里、用什么材料。',
-            '用 update_plan 制定本建筑计划，然后调用 design_blueprint 发布你自己的独立蓝图：设计原点必须是工地 origin，蓝图相对坐标基于该原点，所有方块与预留空位都必须落在本工地范围内。',
-            '发布后用 inspect_part 对照自己的蓝图施工到 remaining=0。需要同伴让路或配合时用 send_message 直接协商；你只在本工地内施工。',
-            '你独立决定自己何时停止：本建筑现场验收完毕即停，先移出施工区，再 complete_task 提交附证据的结果；summary 写清自己的设计要点、完成范围与 remaining=0。停止时机由你自己判断，不需要请示任何人。若发现场地条件无法满足原始要求，用 blocked 报告具体坐标和原因。'
+            '你和其他施工成员在同一工地合建同一件作品。team.assignment.site 的 region 和 origin 对所有成员完全相同。根据用户原始目标和现场观察，自主选定该作品的一项局部贡献。可以独立开工；需要让路或处理现场接口时直接沟通。',
+            '用 update_plan 记录你的贡献，然后用 design_blueprint 生成只覆盖该贡献的私有蓝图。沿用共用工地 origin，把所有方块和留空限制在共用 region 内。禁止把蓝图、未建的方块清单或坐标方案发给队友，也禁止请求队友提供这些内容。观察现场已有方块来衔接自己的工作。',
+            '用 inspect_part 核验自己的施工，完成后移出施工区并 complete_task。证据写已完成的范围和现场核验。若有占位或缺失支撑，报告实际坐标和原因。'
         ].join('\n')
     },
 
     router: {
         entry: [
             '你负责模型路由和整体验收。收到用户目标后，先观察场地（observe_environment 指定世界坐标 region）并评估需要的能力：材料风格、结构类型、尺寸，以及是否涉及装饰或景观。',
-            '每条「模型路由」关系的说明写明对应 Builder 的专长（提示词 profile）。按专长把任务拆给最匹配的成员：可以用 delegate_site 给一位成员独立工地做整件，也可以用 delegate_task + scope.region 把不同部分（例如造型外立面 / 内部通道）交给不同专长的成员，由他们各自 design_blueprint 发布局部蓝图。专长不匹配的部分不要硬派。',
-            '用 delegate_site 时给选中的 Builder 登记一次绝对世界坐标 region 和施工 origin。origin 的 Y 是建筑第一层的位置。工地大小按用户要求估算，不要指定建筑形状、材质或内部做法，原始任务由工具原样交给该 Builder。',
-            '派工前核对站位，若占用工地或通路，先移到范围外再派工。派工后用 wait_for_team 等事件；成员会自行设计局部蓝图并施工。',
+            '先用 update_plan 登记用户的全部要求和所有施工段。按连线专长选择接单者，并把需要承重、定位或对接的部分排在依赖它的部分之前。只需一个专长时可以只派一个任务。',
+            '只用 delegate_task + scope.region 按绝对世界坐标派工。description 和 success 只写本段施工要求、验收条件和必要的对接尺寸；分段时不把其他段写进委托。预留互不重叠的施工范围，具体蓝图由接单者生成。',
+            '每轮至多派一段。派工后用 wait_for_team 等待，确认任务状态为 completed 后才派下一段；收到 task_started 或 blocked 时都不能派下一段。遇到阻塞先核对原因和现场变化，只有可行的新办法才用原任务 ID 重派，无法解决时说明坐标和原因并请求用户介入。',
             '完工后调用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），对照原始要求判断整体是否可接受，再更新计划并执行 finish。若现场条件无法满足，报告具体坐标和原因。'
         ].join('\n'),
         builder: (router, specialty) => [
-            '你的委托包含原始建筑任务中由你负责的部分。读取 team.assignment.site 或 scope 的世界坐标范围和 origin，核对自己的地面支撑与空间，用 update_plan 制定计划。',
-            '原始题卡的尺寸、材料、功能与场地约束优先。在题卡允许的设计空间内，按以下专长确定构件布局、施工顺序和自检重点。',
+            '只把接到的委托及其验收标准写入自己的计划。读取 team.assignment.scope 和 origin，核对本段的支撑、尺寸和施工空间。团队总目标仅用于理解用途与对接关系。',
+            '在本段委托允许的设计空间内，按以下专长确定构件布局、施工顺序和自检重点。从有现成实体支撑的构件开始，逐步连接上层和装饰。',
             ...specialty,
             '调用 design_blueprint 时，在 args.brief 中简明写入实际选定的构件关系、用材和关键留空，让设计模型据此生成蓝图。若委托给了具体范围，蓝图必须落在该范围内。发布后通过 inspect_part 和施工工具完成自己的部分。',
             '验收自己负责的部分，标记计划完成，再用 complete_task 向 ' + router + ' 提交建筑特征和现场证据。若发现边界或支撑条件无法满足原始要求，报告具体坐标和原因。'
@@ -500,8 +503,8 @@ function parallelPreset(names = ['lead', 'builder1', 'builder2', 'builder3']) {
         lead + ' 发布共享蓝图并按区域/部件分块。' + name + ' 只按蓝图建自己的一块，与其他施工块并行。')));
 }
 // 接力协作：全员全权限、全连接，无预设顺序。每一步交接由持任务的成员
-// 自主选择下一棒；末棒直接 finish（全员 finishGate），入口保持空闲兜底验收。
-const RELAY_PERMISSIONS = { allow: ['*'], deny: [], finishGate: true };
+// 自主选择下一棒；成员交付各棒，入口负责整体验收。
+const RELAY_PERMISSIONS = { allow: ['*'], deny: ['delegate_site', 'prepare_parallel_build', ...NO_SHARE], finishGate: false };
 function handoffPreset(names = ['entry', 'relay_1', 'relay_2', 'relay_3']) {
     if (!Array.isArray(names) || names.length < 3 || names.length > 5 || new Set(names).size !== names.length ||
         names.some(name => typeof name !== 'string' || !name)) {
@@ -510,7 +513,8 @@ function handoffPreset(names = ['entry', 'relay_1', 'relay_2', 'relay_3']) {
     const [entry, ...members] = names;
     const instructions = PRESET_INSTRUCTIONS.handoff;
     return teamSpec(entry, {
-        [entry]: { role: 'relay', permissions: { ...RELAY_PERMISSIONS }, instructions: instructions.entry(members) },
+        [entry]: { role: 'relay', permissions: { ...COORDINATOR_PERMISSIONS,
+            allow: COORDINATOR_PERMISSIONS.allow.filter(tool => tool !== 'design_blueprint') }, instructions: instructions.entry(members) },
         ...Object.fromEntries(members.map(name => [name,
             { role: 'relay', permissions: { ...RELAY_PERMISSIONS },
                 instructions: instructions.member(members.filter(peer => peer !== name), entry) }]))
@@ -536,8 +540,7 @@ function blackboardPreset(names = ['designer1','designer2','designer3','designer
     },[]);
     return {...spec,modules:{blackboard:{enabled:true}}};
 }
-// 群体并行：独立蓝图模式。传令成员只划工地和汇总验收，不设计不施工；
-// 每位成员在自己的工地内自主选址、自主设计、自主搭建、自主决定停止。
+// 群体协作：工地和原点共用，每位成员自主设计和施工局部贡献。
 const SWARM_PERMISSIONS = { allow: ['*'], deny: [], finishGate: true };
 function swarmPreset(names = ['entry', 'builder_1', 'builder_2', 'builder_3']) {
     if (!Array.isArray(names) || names.length < 3 || names.length > 5 || new Set(names).size !== names.length ||
@@ -560,8 +563,8 @@ function swarmPreset(names = ['entry', 'builder_1', 'builder_2', 'builder_3']) {
             [entry]: dispatcher,
             ...Object.fromEntries(workers.map(name => [name,
                 { role: 'swarm', permissions: { ...SWARM_PERMISSIONS }, instructions: instructions.member() }]))
-        }, fullMesh(names, (from, to) => relation(from, to, '平等并行',
-            from + ' 与 ' + to + ' 平行独立施工，直接协调边界与让路；各自独立决定设计与完工时机，协作一律用正式委托登记。'))),
+        }, fullMesh(names, (from, to) => relation(from, to, '群体协作',
+            from + ' 与 ' + to + ' 围绕同一作品协作，可直接沟通现场接口与让路；施工成员各自保有局部蓝图。'))),
         blueprintMode: 'independent'
     };
 }
@@ -614,7 +617,7 @@ function routerPreset(names = ['router', 'builder_1', 'builder_2', 'builder_3', 
                     'get_tool_help', 'send_message', 'list_peers', 'list_tasks', 'reassign_task',
                     'observe_environment', 'observe_cells', 'inspect_block', 'look_at', 'move_to', 'fly_to', 'land_at',
                     'list_materials', 'inspect_blueprint', 'get_build_checklist', 'inspect_part', 'inspect_build',
-                    'delegate_site', 'delegate_task'
+                    'delegate_task'
                 ] },
                 instructions: instructions.entry
             },
@@ -624,7 +627,7 @@ function routerPreset(names = ['router', 'builder_1', 'builder_2', 'builder_3', 
                 instructions: instructions.builder(router, ROUTER_BUILDERS[i].specialty)
             }]))
         }, builders.map((name, i) => relation(router, name, '模型路由',
-            router + ' 根据用户要求匹配 ' + name + ' 的专长，选中后把整项任务交给它独立设计并施工；未选中者不施工。' + name + ' 的专长：' + ROUTER_BUILDERS[i].summary))),
+            router + ' 根据当前施工段匹配 ' + name + ' 的专长。只有上一段验收完成，才交付本段要求和范围，由接单者独立设计施工。' + name + ' 的专长：' + ROUTER_BUILDERS[i].summary))),
         blueprintMode: 'independent'
     };
 }
@@ -704,7 +707,30 @@ async function readJson(path) {
 export function teamSpecPath(botsDir) { return join(botsDir, 'team.json'); }
 export function claimsPath(botsDir) { return join(botsDir, 'claims.sqlite'); }
 
-export async function readTeamSpec(botsDir) { return readJson(teamSpecPath(botsDir)); }
+export function refreshSwarmInstructions(spec) {
+    if (spec?.blueprintMode !== 'independent' || spec.agents?.[spec.entryAgent]?.role !== 'swarm') return spec;
+    const names = Object.keys(spec.agents);
+    const root = spec.entryAgent;
+    const updated = PRESET_INSTRUCTIONS.swarm;
+    const agents = Object.fromEntries(Object.entries(spec.agents).map(([name, config]) => {
+        const oldStart = name === root ? '你是群体并行协作的传令成员：' : '你是群体并行协作的成员，';
+        if (!config.instructions?.startsWith(oldStart)) return [name, config];
+        const oldEnd = name === root ? '若有成员 blocked，核对原因后用 reassign_task 恢复原任务。'
+            : '若发现场地条件无法满足原始要求，用 blocked 报告具体坐标和原因。';
+        const end = config.instructions.indexOf(oldEnd);
+        if (end < 0) return [name, config];
+        const suffix = config.instructions.slice(end + oldEnd.length);
+        const instructions = name === root ? updated.entry(names.filter(peer => peer !== root)) : updated.member();
+        return [name, { ...config, instructions: instructions + suffix }];
+    }));
+    const edges = (spec.edges ?? []).map(edge => edge.description === edge.from + ' 与 ' + edge.to +
+        ' 平行独立施工，直接协调边界与让路；各自独立决定设计与完工时机，协作一律用正式委托登记。'
+        ? { ...edge, label: '群体协作', description: edge.from + ' 与 ' + edge.to +
+            ' 围绕同一作品协作，可直接沟通现场接口与让路；施工成员各自保有局部蓝图。' } : edge);
+    return { ...spec, agents, edges };
+}
+
+export async function readTeamSpec(botsDir) { return refreshSwarmInstructions(await readJson(teamSpecPath(botsDir))); }
 export async function readClaims(botsDir) {
     const store = openTeamStore(join(botsDir, 'claims.sqlite'));
     try { return store.read('claims', { version: 1, claims: {} }); }

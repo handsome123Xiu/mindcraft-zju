@@ -1,15 +1,15 @@
 // 十种协作范式预设固化：validateTeamSpec 通过；验收权（finish）默认按角色给、用户可以在前端改——
-// 流水线只有验收成员持有，由入口接单的范式只有入口持有，接力 / 群体协作全员持有（全员 finish 才结束）；
+// 流水线只有验收成员持有，群体协作全员持有，其余默认由入口验收。
 // 权限层不被关系文字改写；每位成员的提示词体积有上限。
 import assert from 'node:assert/strict';
-import { TEAM_PRESETS, ROLE_PERMISSIONS, capabilities, actionAllowed, validateTeamSpec } from '../src/building/team-state.js';
+import { TEAM_PRESETS, ROLE_PERMISSIONS, capabilities, actionAllowed, refreshSwarmInstructions, validateTeamSpec } from '../src/building/team-state.js';
 import { createDecisionRequest } from '../src/building/loop-agent.js';
 import { decisionInstructions } from '../src/building/decision-context.js';
 import { createBuildingTools } from '../src/building/tools.js';
 import { compileBlueprint } from '../src/building/blueprint.js';
 
-const EVERYONE = ['handoff', 'swarm'];
-const ENTRY_ONLY = ['centralized', 'router', 'competitive', 'parallel', 'voting', 'peers', 'blackboard'];
+const EVERYONE = ['swarm'];
+const ENTRY_ONLY = ['centralized', 'router', 'competitive', 'parallel', 'voting', 'peers', 'blackboard', 'handoff'];
 const LAST_MEMBER = ['pipeline'];
 const DEFAULTS = {
     pipeline: ['designer', 'builder', 'acceptor'], peers: ['arch_1', 'arch_2', 'arch_3'],
@@ -239,9 +239,22 @@ for (const key of ['router', 'competitive', 'swarm']) {
     const spec = TEAM_PRESETS[key]();
     assert.equal(spec.blueprintMode, 'independent', key + ' 独立蓝图');
     const [entry, ...workers] = Object.keys(spec.agents);
-    assert(actionAllowed(spec, entry, 'delegate_site').allowed && !actionAllowed(spec, entry, 'design_blueprint').allowed, key + ' 入口只分工地');
+    assert(actionAllowed(spec, entry, key === 'router' ? 'delegate_task' : 'delegate_site').allowed &&
+        !actionAllowed(spec, entry, 'design_blueprint').allowed, key + ' 入口只派工');
+    if (key === 'router') assert(!actionAllowed(spec, entry, 'delegate_site').allowed, 'Router 只派发带局部说明的范围任务');
     for (const worker of workers) assert(actionAllowed(spec, worker, 'design_blueprint').allowed && actionAllowed(spec, worker, 'place_block').allowed,
         key + ' / ' + worker + ' 自己设计施工');
+}
+{
+    const saved = TEAM_PRESETS.swarm();
+    saved.agents.entry.instructions = '你是群体并行协作的传令成员：分开派地。若有成员 blocked，核对原因后用 reassign_task 恢复原任务。\n用户备注';
+    saved.agents.builder_1.instructions = '你是群体并行协作的成员，独立完成建筑。若发现场地条件无法满足原始要求，用 blocked 报告具体坐标和原因。';
+    saved.agents.builder_2.instructions = '自定义的职责';
+    const loaded = refreshSwarmInstructions(saved);
+    assert.match(loaded.agents.entry.instructions, /相同的 region 和 origin/);
+    assert.match(loaded.agents.entry.instructions, /用户备注$/);
+    assert.match(loaded.agents.builder_1.instructions, /自主选定该作品的一项局部贡献/);
+    assert.equal(loaded.agents.builder_2.instructions, saved.agents.builder_2.instructions);
 }
 // 竞争择优 = 设计竞争：候选只交草案，入口择优后只有胜者施工。
 {
@@ -282,14 +295,15 @@ for (const [key, worker] of [['centralized', 'builder_1'], ['peers', 'arch_2'], 
 }
 assert(!actionAllowed(TEAM_PRESETS.voting(), 'voter_1', 'delegate_task').allowed, '投票者不派工');
 assert(actionAllowed(TEAM_PRESETS.peers(), 'arch_2', 'delegate_task').allowed, '平权协商成员可以相互登记任务');
-// 接力：交接只是告诉下一棒总目标、当前进度、下一步，不交接蓝图，也不等下一棒完成。
+// 接力成员提交现场证据，交付后下一棒才可领取。
 {
     const relay = TEAM_PRESETS.handoff();
     const member = relay.agents.relay_1.instructions;
-    for (const phrase of ['总目标', '你现在做到哪了', '下一步该做什么', '不交接你的蓝图', '不必等下一棒']) assert(member.includes(phrase), '接力职责说明缺少：' + phrase);
+    for (const phrase of ['总目标', '已完成部分的实际坐标', '下一步', '下一棒独立设计', '下一棒在你交付后才可领取']) assert(member.includes(phrase), '接力职责说明缺少：' + phrase);
     assert(!/子任务完成后抽查|交出后 wait_for_team 等待结果/.test(member), '接力成员不再被要求等下一棒或验收下一棒');
     assert(relay.edges.every(edge => !/转交.*蓝图/.test(edge.description) || /不转交蓝图/.test(edge.description)), '关系说明不要求转交蓝图');
-    for (const name of Object.keys(relay.agents)) assert(actionAllowed(relay, name, 'delegate_task').allowed && actionAllowed(relay, name, 'design_blueprint').allowed,
+    assert(actionAllowed(relay, 'entry', 'delegate_task').allowed && !actionAllowed(relay, 'entry', 'design_blueprint').allowed);
+    for (const name of Object.keys(relay.agents).filter(name => name !== 'entry')) assert(actionAllowed(relay, name, 'delegate_task').allowed && actionAllowed(relay, name, 'design_blueprint').allowed,
         '接力成员 ' + name + ' 既能交棒也能自己设计');
 }
 

@@ -517,7 +517,8 @@ for (const mode of ['swarm','competitive']) {
             for (const name of members) call(root,'delegate_site',{recipient:name,...lot});
             tasks=members.map(name=>call(name,'take_task').task);
             assert.deepEqual(tasks.map(task=>task.to),members);
-            assert(tasks.every(task=>task.description==='One sculpture'&&task.site.origin.join()===lot.origin.join()));
+            assert(tasks.every(task=>task.description==='One sculpture'&&task.success.includes('局部贡献')));
+            for (const task of tasks) assert.deepEqual(task.site,lot);
             assert.throws(()=>call(members[1],'delegate_site',{recipient:members[0],...lot}),/入口/,'only the entry assigns sites');
             const before=call(members[1],'context',token(tasks[1]));
             assert.equal(before.sharedAssignment,undefined,'a member without a blueprint has no construction target yet');

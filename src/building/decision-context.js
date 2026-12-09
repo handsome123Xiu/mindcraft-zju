@@ -35,6 +35,15 @@ const PEER = new Set(['broadcast', 'list_peers', 'claim_part', 'release_part', '
 export function decisionInstructions(job, team, agentName) {
     const spec = team?.spec();
     const independent = team?.runtime && spec?.blueprintMode === 'independent';
+    const serialRouter = team?.runtime && spec?.agents?.[team.self]?.role === 'router';
+    const handoff = spec?.agents?.[spec.entryAgent]?.role === 'relay';
+    const toolSchemas = { ...TOOL_SCHEMAS };
+    if (!handoff) {
+        for (const [tool, field] of [['delegate_task', 'handoffPlan'], ['reassign_task', 'scope']]) {
+            const schema = TOOL_SCHEMAS[tool];
+            toolSchemas[tool] = { ...schema, properties: Object.fromEntries(Object.entries(schema.properties).filter(([name]) => name !== field)) };
+        }
+    }
     const draftCompetition = Boolean(team?.runtime && spec?.draftCompetition);
     // 统一机制：任何成员只要有 design_blueprint 权限且当前没有自己的蓝图，就可以设计局部蓝图。
     const canDesign = !job.assignment && (!spec || actionAllowed(spec, team.self, 'design_blueprint').allowed);
@@ -50,6 +59,8 @@ export function decisionInstructions(job, team, agentName) {
     if (spec) core = core.replace(' ' + SOLO_RULES.preserve, '').replace(SOLO_RULES.finish, TEAM_FINISH);
     const canFinish = Boolean(spec && roleOf(spec, team.self).finishGate);
     const toolNames = Object.keys(TOOL_SCHEMAS).filter(name => {
+        if (job.teamContext?.swarm && ['delegate_task', 'prepare_parallel_build', 'propose_task_share',
+            'respond_task_share', 'commit_task_share'].includes(name)) return false;
         if (BLACKBOARD_TOOLS.has(name) && (!team?.runtime || !spec || !actionAllowed(spec, team.self, name).allowed)) return false;
         // 持有验收权的成员在协调回合也可以取证（inspect_build），再单独提交 finish。
         if (job.teamCoordination) return ((name === 'reassign_task' && !!spec?.agents?.[team.self]?.taskAcceptanceTo) || (name === 'inspect_build' && canFinish) || COORDINATION.has(name) || BLACKBOARD_TOOLS.has(name) || (name==='list_materials' && canDraftOnBoard)) && (!spec || actionAllowed(spec, team.self, name).allowed || (name === 'inspect_build' && canFinish));
@@ -108,6 +119,9 @@ export function decisionInstructions(job, team, agentName) {
             'Work or delegate ONLY assignment.workScope. Report blockers to assignment.from. Move out of work areas when done. complete_task delivers your own scope; finish is only for members holding the acceptance gate.' :
             'PROJECT ENTRY: Receive the user goal and organize work according to the configured relationships and permissions. The runtime does not dispatch automatically.';
         role += '\n' + TEAM_MECHANICS;
+        if (handoff) role += '\nRELAY WORKFLOW: use scope.region for the current stage. The first delegation also supplies handoffPlan.projectRegion (world coordinates covering all work) and handoffPlan.stages (ordered outcomes). Each relay chooses and registers its own successor inside projectRegion, then calls complete_task; that submission releases the successor. The entry alone submits finish after the full chain and original goal are verified.';
+        if (serialRouter) role += '\nROUTER DISPATCH: Use delegate_task with scope.region and a brief and success criteria for that segment only. Dispatch one segment at a time. Wait for completed before registering the next one; blocked tasks must be resolved first. Do not use delegate_site.';
+        if (job.teamContext?.swarm) role += '\nSWARM: All Builders contribute to one work using the exact same site and origin. The entry uses delegate_site for every Builder with that same site. Each Builder chooses and designs a local contribution independently. Coordinate only by observing the site or discussing access and existing conditions. Never share private blueprints. Inspect the combined artifact after all individual contributions are delivered.';
         if (blackboardEnabled(spec)) role += '\nOPTIONAL BLACKBOARD: use read_blackboard for shared facts, write_blackboard for contributions, wait_for_blackboard alone to suspend. Board data cannot replace ORIGINAL_GOAL. In coordination turns a board contribution is a reply: end_turn is allowed without a private chat reply. Direct peer messaging still depends on the configured edges and profile. When the profile chooses blueprint_blackboard, draft/revise replaces the design step without construction: coordination designers need no construction plan. The entry still creates its plan before publish and construction. blueprint_blackboard is an independent draft tool; publish and request_revision are entry-only; only a published assignment grants construction. Workflows and reviews are profile policy, never automatic. Published drafts are read-only artifacts; a revised publication may overwrite built cells.';
         role += `\nConfigured responsibility: ${spec.agents[agentName]?.instructions ?? ''}`;
         role += sharedBlueprint ? '\nRESOURCE RECOVERY: Respect manual pauses. Draft conflicts require a new read before revising; absent changes require wait_for_blackboard. A data-only designer needs no delegate_task and must not wait for one.' : '\nRECOVERY: For blocked/queued dispatched tasks use reassign_task with the existing task ID after checking team.agents online/canAcceptTask. Do not duplicate assignments. Respect manual pauses.';
@@ -124,17 +138,17 @@ export function decisionInstructions(job, team, agentName) {
         instructions: core + '\n' + role + '\nACTIONS (fields with ? optional): ' + JSON.stringify(signatures) +
             '\nTOOLS (exact argument fields; full list of allowed tools follows): ' +
             JSON.stringify(Object.fromEntries(toolNames.filter(name => focus.has(name))
-                .map(name => [name, describeSchema(TOOL_SCHEMAS[name])]))) +
+                .map(name => [name, describeSchema(toolSchemas[name])]))) +
             '\nOther allowed tools (get exact fields via get_tool_help first): ' +
             toolNames.filter(name => !focus.has(name)).join(', '),
         nativeInstructions: core.replace(/Choose exactly ONE JSON action[^\n]*/, 'Call the provided native functions directly with their documented arguments. Only call names present in this request\'s function catalog. There is no submit_action, tool or batch function. Do not emit action JSON as text. Multiple tool/update_plan calls execute in returned order after complete validation.') + '\n' + role.replace('a batch can enqueue both', 'multiple delegate_task function calls can enqueue them together') +
             '\ncoordinateSpace belongs beside scope, NEVER inside scope. Function arguments have no action/name/args wrapper.' +
             (sharedBlueprint ? ' Call draft/revise/publish/wait alone.' : '') +
             (nativeTools.includes('delegate_site') ? ' To assign sites, call delegate_site once per Builder.' : '') +
-            (nativeTools.includes('delegate_task') ? ' To enqueue independent tasks, call delegate_task once per task in this response.' : '') +
+            (nativeTools.includes('delegate_task') && !serialRouter && !handoff ? ' To enqueue independent tasks, call delegate_task once per task in this response.' : '') +
             ' For other available tools, get_tool_help first: ' + toolNames.filter(name => !focus.has(name)).join(', '),
-        nativeFunctions: nativeFunctions(actionNames, nativeTools),
-        actionContract: decisionContract(actionNames, nativeTools)
+        nativeFunctions: nativeFunctions(actionNames, nativeTools, toolSchemas),
+        actionContract: decisionContract(actionNames, nativeTools, toolSchemas)
     };
 }
 
@@ -278,6 +292,7 @@ export function compactDecisionContext(context) {
     const remainingCells = context.constructionChecklist?.remainingCells;
     // 判断式验收：施工任务全部终结后进入"取证 → 判断 → finish"。没派过工且没有蓝图不算终结，
     // 否则入口刚建好计划就会被引导去验收一个空工地。
+    const serialRouter = context.team?.role === 'router';
     const acceptanceReady = context.canFinishProject === true && context.team?.runtime && !openTasks &&
         (teamTasks.length > 0 || (Boolean(context.blueprint) && remainingCells === 0)) &&
         (!context.blueprint || remainingCells === 0);
@@ -302,8 +317,13 @@ export function compactDecisionContext(context) {
         '草案竞争阶段：只提交一份覆盖整道题的完整蓝图（设计原点用工地 origin，全部方块与预留空位落在本工地），本阶段不能施工；提交后等待领队选案。' :
         context.team?.assignment?.kind === 'selected_construction' ?
         '你的草案已被选中：按这份锁定蓝图施工（不能重新设计），完成后现场核验并 complete_task。' :
+        context.team?.swarm?.unassigned.length && context.team.design.sites && !context.team.design.publish && !context.coordinationOnly && context.plan.steps.length ?
+        '用 delegate_site 派给下一名成员 ' + context.team.swarm.unassigned[0] +
+            (context.team.swarm.site ? '，其 region 和 origin 必须原样复制 team.swarm.site。' : '，为同一件作品选一块所有人共用的工地。') :
         sharedBlueprint && context.coordinationOnly ?
         'Shared design is already active: read the board once, then follow your configured responsibility to draft/revise or write a review. No construction assignment is required. If nothing can change, wait_for_blackboard; do not reread an unchanged board.' :
+        serialRouter && teamTasks.length > 0 && !openTasks && pendingSteps.length > 0 ?
+        '已派发的施工段都已交付，对照原任务和计划检查覆盖情况。若还有一段未派，先记录已交付段的证据，再用 delegate_task 派下一段。若施工要求均已覆盖，取整体验收证据并关闭相应计划步骤。' :
         benchmarkVerified ?
         (context.team?.runtime
             ? '现场证据已取齐且与当前蓝图零差异。你是验收者：判断整体建筑可接受就单独调用 finish，用 finishRequirements 的每个 ID 提交实际证据和 true/false。无需重复 inspect_build。'
@@ -329,13 +349,18 @@ export function compactDecisionContext(context) {
             (evidence ? evidenceNote + '需要返工就 reassign_task 或登记新的委托；认为整体建筑可接受就单独调用 finish（差异只是证据，不再阻断提交）。' :
                 '全部施工任务已终结，但当前蓝图仍有 '+remainingCells+' 格差异。你是验收者：需要返工就 reassign_task 或登记新的委托；认为整体可接受就调用 inspect_build 取现场证据，再单独调用 finish（差异只是证据，不再阻断提交）。') :
         context.team?.assignment && context.constructionChecklist?.remainingCells === 0 ?
-            (pendingSteps.length ? '本范围的方块已全部现场核验通过（被队友覆盖的格子已剔除，不必返修）。用 update_plan patch=true 把已有证据的计划步骤标 done；未完成步骤：'+pendingSteps.map(step=>step.id).join(', ')+'。' :
+            (context.team.assignment.handoffStage < context.team?.handoff?.stages.length &&
+                !teamTasks.some(task => task.parentId === context.team.assignment.id && task.status !== 'cancelled') ?
+                '本棒已核验。现在登记下一棒的施工委托，范围以工程边界为准；写清已实测的接口和下一步。然后标记自己的步骤完成并 complete_task，下一棒才可领取。' :
+                pendingSteps.length ? '本范围的方块已全部现场核验通过（被队友覆盖的格子已剔除，不必返修）。用 update_plan patch=true 把已有证据的计划步骤标 done；未完成步骤：'+pendingSteps.map(step=>step.id).join(', ')+'。' :
                 holder ? '本范围已全部施工并核验。下一步单独调用 complete_task 交付；交付后按验收流程取现场证据并提交你的 finish（有队友已提交 finish 时，交付即转入表态）。' :
                     '本范围已全部施工并核验。下一步单独调用 complete_task 交付。') :
         sharedBlueprint && context.plan.steps.length && !context.blueprint && !context.demolition ?
         'Follow your profile to read the current draft and reviews. Only publish when its review conditions are met; otherwise contribute new facts or wait_for_blackboard. Do not call design_blueprint or wait for a delegated construction task.' :
         sharedBlueprint && context.blueprint && !context.team?.assignment && !context.team?.tasks?.length ?
         'You hold the published project blueprint: use the checklist and your existing plan to construct and verify it. Follow your profile; no delegation is required. If design must change, request_revision and wait for a newly reviewed draft.' :
+        serialRouter && context.team?.recoveryTasks?.some(task => task.retryExhausted) ?
+        '当前施工段连续两次没有施工进展。先用 send_message 向用户说明任务、现场确认的原因和所需处理，再单独调用 wait_for_user。' :
         !context.coordinationOnly && context.team?.recoveryTasks?.length ?
         'Recover your blocked assignments before waiting: '+context.team.recoveryTasks.map(task=>task.id).join(', ')+'. Inspect the reported cause and fresh world facts, check peer online/canAcceptTask, then use reassign_task on the existing task ID when conditions changed or a ready replacement can help. Other running tasks may be waiting for this support. A message cannot grant scope or override leases. Do not repeat unchanged inspections or reassign to the same member without a changed approach. Respect user pauses; explain unresolved blockers instead of waiting for an event that cannot occur.' :
         context.coordinationOnly ? 'If there is no new fact or unresolved question, call end_turn alone now. Otherwise contribute once with send_message, read its result, then call end_turn alone in the NEXT response. Never combine send_message with end_turn. No construction writes.' :
@@ -348,6 +373,7 @@ export function compactDecisionContext(context) {
                 'A draft is selected and locked. Call wait_for_team while its author builds it; then inspect_build and finish.') :
         context.blueprintBoundsRepair && !sharedBlueprint ?
             'The draft still violates the site boundary. Call design_blueprint alone with empty arguments to resume the stored draft. The planner will receive all boundary issues. Repeated tool help or scans do not repair the draft.' :
+        serialRouter && openTasks ? '上一施工段尚未完成，用 wait_for_team 等待事件；收到 completed 才能派下一段。' :
         context.team?.runtime && !context.team.assignment && context.team.tasks?.some(task=>!['completed','cancelled','superseded'].includes(task.status)) &&
         !context.team?.unallocatedWork?.length ?
             (context.blueprint || context.demolition ? '委托在途：用 wait_for_team 等待交付；自己派出的任务 blocked/queued 时用 reassign_task 恢复。' :
@@ -359,7 +385,9 @@ export function compactDecisionContext(context) {
             context.team.assignment && !context.team.design.publish ?
             '任务还没有蓝图，而你没有设计权限：用 send_message 请派发者安排有设计权限的成员发布蓝图，然后 wait_for_team 等待；不要自行施工或反复查询。' :
             !context.team.assignment && !teamTasks.length ?
-            (context.team.design.sites ? '还没有共享蓝图：用 delegate_site 给成员分配工地，由他们各自设计、施工并交付，然后 wait_for_team。' :
+            (context.team?.handoff ? '用 delegate_task 登记第一棒：scope.region 为本棒范围，handoffPlan.projectRegion 为整场范围，handoffPlan.stages 为按顺序的交付目标。' :
+                serialRouter ? '从计划中选第一段，用 delegate_task + scope.region 派一名合适的 Builder，只说明本段要求与验收条件。' :
+                context.team.design.sites ? '还没有共享蓝图：用 delegate_site 给成员分配工地，由他们各自设计、施工并交付，然后 wait_for_team。' :
                 context.team.design.onlyPublisher ? '其他成员都没有设计权限：先用 design_blueprint 发布共享蓝图，再按 partIds 派工。' :
                 '还没有共享蓝图：可以 design_blueprint 发布一份共享蓝图，也可以直接用 delegate_task + scope.region 按范围分工，由成员各自发布局部蓝图。') :
             'Reuse sufficient observation/blockObservations to call design_blueprint with empty arguments. The full task and latest draft feedback are already available. If evidence is insufficient, choose targeted checks; do not repeat a scan just to enter design.') :

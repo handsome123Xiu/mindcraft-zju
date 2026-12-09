@@ -77,6 +77,9 @@ export async function executePlacement(primitive, world, { dimension, signal, on
     if (initial.differences.some(cell => cell.reason !== 'missing')) return describe(initial);
     let failed;
     const pending = primitive.cells.filter(cell => world.read(cell.pos) !== cell.block);
+    let verified = primitive.cells.length - pending.length;
+    let reportedAt = Date.now();
+    if (pending.length) await onProgress?.({ attempts, verified, total: primitive.cells.length });
     while (pending.length) {
         signal?.throwIfAborted();
         // Pick an attachable cell inside THIS primitive only. This permits an
@@ -87,7 +90,10 @@ export async function executePlacement(primitive, world, { dimension, signal, on
             break;
         }
         const [cell] = pending.splice(index, 1);
-        if (world.read(cell.pos) === cell.block) continue;
+        if (world.read(cell.pos) === cell.block) {
+            verified++;
+            continue;
+        }
         attempts++;
         let reason;
         try { reason = await world.place(cell, signal); }
@@ -97,10 +103,14 @@ export async function executePlacement(primitive, world, { dimension, signal, on
             failed = { pos: cell.pos, reason, detail: error.message };
         }
         signal?.throwIfAborted();
-        if (attempts % 25 === 0) onProgress?.({ attempts, total: primitive.cells.length });
         if (world.read(cell.pos) !== cell.block) {
             failed ??= { pos: cell.pos, reason: ['placed', 'already_present', null, undefined].includes(reason) ? 'placement_unconfirmed' : reason };
             break;
+        }
+        verified++;
+        if (onProgress && (attempts % 25 === 0 || Date.now() - reportedAt >= 10000)) {
+            reportedAt = Date.now();
+            await onProgress({ attempts, verified, total: primitive.cells.length });
         }
         failed = null;
     }

@@ -13,7 +13,7 @@ import { decisionInstructions, recentModelEvents, compactDecisionContext, action
 import { roleOf, actionAllowed } from './team-state.js';
 import { scopeSummary, taskScope } from './task-scope.js';
 import { markObservationsStale } from './observation-memory.js';
-import { createBlackboardBlueprintDesigner } from './blueprint-blackboard.js';
+import { createBlackboardBlueprintDesigner, leavePublishedBuildArea } from './blueprint-blackboard.js';
 
 class LoopLimitError extends Error {}
 class InputChangedError extends Error {}
@@ -102,10 +102,13 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
                 onlyPublisher: actionAllowed(team.spec(), team.self, 'design_blueprint').allowed &&
                     !Object.keys(team.spec().agents).some(peer => peer !== team.self && actionAllowed(team.spec(), peer, 'design_blueprint').allowed) },
             ...(job.teamContext?.parallelReview ? {parallelReview:job.teamContext.parallelReview} : {}),
+            ...(job.teamContext?.handoff ? { handoff: job.teamContext.handoff } : {}),
+            ...(job.teamContext?.swarm ? { swarm: job.teamContext.swarm } : {}),
             // 紧凑任务视图：完整记录（长描述/凭据/scope）由 list_tasks 按需读取。
             tasks: (job.teamContext?.tasks ?? []).map(task => {
                 const view = { id: task.id, key: task.key, to: task.to, partIds: task.partIds, status: task.status,
                     attempt: task.attempt, dependsOn: task.dependsOn, ...(task.claimStalled ? { claimStalled: true } : {}),
+                    ...(task.handoffStage ? { handoffStage: task.handoffStage } : {}),
                     ...(task.parentId ? { parentId: task.parentId } : {}), scope: scopeSummary(task.scope) };
                 if (task.site) {
                     view.site = task.site;
@@ -127,6 +130,7 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
                 job.checklist?.parts.some(item => item.id === part.partId && item.remaining > 0)) : undefined,
             proposals: job.teamContext?.proposals ?? [],
             assignment: job.teamTask ? { id: job.teamTask.id, kind:job.teamTask.kind, partIds: job.teamTask.partIds, success: job.teamTask.success,
+                ...(job.teamTask.handoffStage ? { handoffStage: job.teamTask.handoffStage } : {}),
                 from: job.teamTask.from, teamGoal: job.teamGoal, ...(job.teamTask.site ? { site: job.teamTask.site } : {}), scope: scopeSummary(job.teamTask.scope),
                 workScope: scopeSummary(taskScope(job.teamTask)), parentId: job.teamTask.parentId,
                 helpers: job.teamContext?.tasks?.filter(task => task.parentId === job.teamTask.id) ?? [] } : null,
@@ -141,7 +145,8 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
     };
     const protocol = decisionInstructions(job, team, agentName);
     const blockers = dispatchedBlockers(job,team);
-    if (context.team && blockers.length) context.team.recoveryTasks = blockers.map(task=>({id:task.id,to:task.to,partIds:task.partIds,reason:task.reason??task.summary}));
+    if (context.team && blockers.length) context.team.recoveryTasks = blockers.map(task=>({id:task.id,to:task.to,partIds:task.partIds,
+        reason:task.reason??task.summary, ...(task.routerRetryExhausted ? { retryExhausted: true } : {})}));
     if (protocol.blueprintTool) {
         context.blueprintTool = protocol.blueprintTool;
     }
@@ -380,12 +385,18 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             }
         };
         let tools;
+        let attemptedBoardClearance;
         try {
             if (team?.runtime && !job.teamRunId) await team.openRun(job);
             if (team?.runtime && !job.teamTask && !job.teamCoordination) await resumeTeamRun(job);
             job.supportedMaterials = world.supportedMaterials?.() ?? MATERIALS;
             tools = createBuildingTools({ world, job, design: createBlueprintSkill(countedModel), blackboardDesign: createBlackboardBlueprintDesigner(countedModel), checkpoint, sendMessage, peers, team,
-                onProgress: info => report('progress', info) });
+                async onProgress(info) {
+                    report('progress', info);
+                    if (info.verified == null) return;
+                    job.placementProgress = { ...info, updatedAt: Date.now() };
+                    await checkpoint();
+                } });
             job.status = 'thinking';
             // The model chooses whether and where to observe from the task and
             // current snapshot. Never silently scan a fixed region on start/resume.
@@ -410,6 +421,17 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                     if (job.teamContext?.paused) {
                         job.teamPaused = true;
                         throw new LoopLimitError('团队工程已暂停，等待协调者恢复');
+                    }
+                    const board = job.teamContext?.blackboard;
+                    if (job.teamCoordination && board?.publishedBounds && !board.revisionRequest && attemptedBoardClearance !== board.publishedDraftId &&
+                        roleOf(team.spec(), team.self).name === 'board_designer' && actionAllowed(team.spec(), team.self, 'fly_to').allowed) {
+                        attemptedBoardClearance = board.publishedDraftId;
+                        const clearance = await leavePublishedBuildArea(world, board.publishedBounds, signal);
+                        if (clearance) {
+                            markObservationsStale(job, 'movement');
+                            record('tool', 'fly_to', { phase: 'published_blueprint' }, clearance);
+                            await checkpoint();
+                        }
                     }
                     tools.refreshChecklist();
                     const request = createDecisionRequest(job, world.snapshot(), {
@@ -532,6 +554,10 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                     }
                     if (action.action === 'complete_task') {
                         if (!job.teamTask) throw new Error('当前不是团队子任务，请使用 finish');
+                        if (job.teamTask.handoffStage < job.teamContext?.handoff?.stages.length &&
+                            !job.teamContext.tasks.some(task => task.parentId === job.teamTask.id && !['cancelled', 'superseded'].includes(task.status))) {
+                            throw new Error('请先用 delegate_task 登记下一棒，再提交本棒的现场验收');
+                        }
                         if (pendingChildren(job).length) throw new Error('协作子任务尚未完成，请 wait_for_team 或联系 lead 处理阻塞');
                         if (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done')) throw new Error('子任务计划仍有未完成步骤');
                         result = { status: 'completed', summary: requiredText(action.summary, '完成说明'), teamEvidence: tools.inspectTask() };
@@ -547,7 +573,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                                 throw new Error('建筑任务不能用 end_turn 跳过验收，请使用 finish 或 wait_for_user');
                             }
                             result = { status: 'completed', outcome: 'conversation' };
-                            if (team?.runtime && !job.teamTask && !job.teamCoordination) await team.finish(job);
+                            if (team?.runtime && !job.teamTask && !job.teamCoordination) await team.finish(job, { outcome: 'conversation' });
                         } else result = { status: 'waiting_user', reason: requiredText(action.reason, '待澄清事项') };
                         output = result;
                     }
@@ -558,6 +584,8 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                         if (job.teamTask && !gate) throw new Error('请用 complete_task 完成自己的委托部件');
                         if (team?.spec() && !gate) throw new Error('缺少全局验收权限，请向团队入口汇报完成情况');
                         const judged = Boolean(team?.spec());
+                        const handoff = Boolean(job.teamContext?.handoff);
+                        if (handoff && job.teamTask) throw new Error('接力成员用 complete_task 交付本棒，入口负责整体验收');
                         const inspection = tools.inspect({project:judged});
                         if (!judged) {
                             if (inspection.differences.length) throw Object.assign(
@@ -566,13 +594,19 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             if (job.assignment && job.checklist.parts.some(part => part.status !== 'verified')) throw Object.assign(
                                 new Error('部件验收尚未全部通过，请查看施工清单'),
                                 { code: 'PARTS_UNVERIFIED', recovery: 'get_build_checklist -> inspect_part(nextPartId) -> execute suggestions; every part reaches verified before finish.' });
-                            if (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done')) throw Object.assign(
+                        }
+                        if ((!judged || handoff || roleOf(team.spec(), team.self).name === 'router') &&
+                            (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done'))) throw Object.assign(
                                 new Error('整体计划仍有未完成步骤：' + job.plan.steps.filter(step => step.status !== 'done').map(step => step.id).join(', ')),
                                 { code: 'PLAN_INCOMPLETE', recovery: 'Steps with observed evidence should be marked done via update_plan {patch:true, steps:[{id, status:"done", evidence:"observed fact"}]}; genuinely unfinished steps need construction or inspection first.' });
-                        }
                         const review = validateFinishReview(job.plan,world.benchmarkFinishRequirements,action.requirementReview);
+                        if (handoff && (!inspection.blueprint || inspection.blueprint.differenceCount || inspection.site?.unloaded ||
+                            review.some(item => !item.satisfied))) {
+                            throw new Error('接力整体验收尚有缺项：核查汇总蓝图差异和现场对原始要求的覆盖，再安排补建');
+                        }
                         const summary = requiredText(action.summary, '完成说明');
-                        const finishResult = team?.runtime ? await team.finish(job, { summary }) : null;
+                        const finishResult = team?.runtime ? await team.finish(job, { summary,
+                            ...(handoff ? { verifiedVersion: inspection.blueprint.version } : {}) }) : null;
                         result = { ...inspection, status: 'completed', summary,
                             structuralVerification: judged ? 'machine_reported' : 'machine_verified',
                             semanticVerification: 'model_reported', requirementReview: review,
@@ -678,10 +712,15 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                     catch { /* Do not defer work based on stale or unavailable observations. */ }
                 }
                 if (dependency?.length) result.supportPositions = dependency.flatMap(support => support.sampleWorld);
-                const detail = dependency ? '相邻支撑未施工：'+dependency.map(support=>
+                const routerFailure = team?.spec()?.agents[job.teamTask.from]?.role === 'router' &&
+                    job.lastPlacement?.assignmentVersion === job.assignmentVersion &&
+                    job.lastPlacement.differences?.find(cell => ['missing_reference', 'unreachable'].includes(cell.reason));
+                const detail = dependency?.length ? '相邻支撑未施工：'+dependency.map(support=>
                     support.partId+' @ '+support.sampleWorld.map(pos=>pos.join(',')).join(' / ')).join('；') :
+                    routerFailure ? '最近放置失败 '+routerFailure.pos.join(',')+' （'+routerFailure.reason+'）' :
                     job.lastPlacement?.unreachable && '最近不可达的放置坐标 '+job.lastPlacement.unreachable.join(',');
-                if (detail) result.reason = [result.reason,detail].filter(Boolean).join('；');
+                if (detail) result.reason = routerFailure ? [detail,result.reason].filter(Boolean).join('；').slice(0, 1000) :
+                    [result.reason,detail].filter(Boolean).join('；');
             }
             if (job.teamTask && result?.status === 'paused' && !session.stop && !job.teamPaused) {
                 result = { ...result, status: 'blocked', reason: result.reason + '；已报告协调者，可重派此任务' };
@@ -693,7 +732,22 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             }
             if (team?.runtime && !job.teamTask && !job.teamCoordination &&
                 (result?.status === 'blocked' || (result?.status === 'paused' && !session.stop && !job.teamPaused))) {
-                result = { ...result, status: 'failed' };
+                const boardBuilder = job.teamContext?.blackboard?.publishedDraftId &&
+                    roleOf(team.spec(), team.self).name === 'board_builder';
+                let obstruction;
+                if (boardBuilder && job.lastPlacement?.assignmentVersion === job.assignmentVersion) {
+                    try {
+                        for (const cell of job.lastPlacement.differences ?? []) {
+                            if (cell.reason !== 'entity_in_way') continue;
+                            const blockers = world.blockingEntities?.(cell.pos)?.filter(entity => !entity.self);
+                            if (blockers?.length) { obstruction = { pos: cell.pos, blockers }; break; }
+                        }
+                    } catch { /* A disconnected world cannot confirm a continuing obstruction. */ }
+                }
+                result = obstruction ? { ...result, status: 'waiting_user',
+                    reason: '施工坐标 ' + obstruction.pos.join(',') + ' 仍被 ' +
+                        obstruction.blockers.map(entity => entity.name).join('、') +
+                        ' 占用。已保留批准的蓝图和现有施工进度，清空站位后可继续。' } : { ...result, status: 'failed' };
             }
             job.status = result?.status ?? 'blocked';
             job.result = { ...result, status: job.status, runId: job.id, modelRequests: job.modelRequests,
@@ -940,6 +994,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             return false;
         },
         status() { return active?.stop ? 'stopping' : job?.status ?? 'idle'; },
+        placementProgress() { return active && !active.stop && job?.status === 'building' ? job.placementProgress : undefined; },
         summary() {
             if (!job) return '等待用户消息';
             const step = job.plan.steps.find(item => item.status !== 'done');

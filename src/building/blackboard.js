@@ -14,6 +14,7 @@ export function boardDigest(run) {
     return { revision: b.revision, entries: Object.keys(b.entries).length,
         currentDraft: latest ? { id: latest.id, author: latest.author, summary: latest.summary, origin: latest.origin,
             blocks: latest.blueprint.blocks.length, shapes: latest.shapes.length } : null,
+        ...(run.publishedDraftId && run.assignment ? { publishedBounds: run.assignment.blueprint.bounds } : {}),
         publishedDraftId: run.publishedDraftId ?? null, revisionRequest: run.designRevisionRequest ?? null };
 }
 export function putBoard(run, author, { key, content, expectedRevision = 0 }, now = Date.now()) {

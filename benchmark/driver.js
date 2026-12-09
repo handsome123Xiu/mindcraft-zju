@@ -43,21 +43,34 @@ export function benchmarkSpec(preset, task, origin) {
     const spec = TEAM_PRESETS[preset === 'debating' ? 'peers' : preset]();
     // The selected construction model is the same for all agents.
     for (const node of Object.values(spec.agents)) delete node.profile;
+    if (preset === 'handoff' && origin) {
+        const sites = jobSites(task, preset);
+        spec.benchmarkSites = sites.map(site => ({
+            region: { min: toWorld(site.min, origin), max: toWorld(site.max, origin) },
+            origin: toWorld(siteCenter(site), origin)
+        }));
+        spec.agents[entryAgent(spec)].instructions += '\n题卡授权工位（世界坐标）：' + JSON.stringify(spec.benchmarkSites) +
+            '。handoffPlan.projectRegion 必须在其中一处完整工位内；根据题意自行决定实际工序与施工范围。';
+    }
     if (spec.blueprintMode === 'independent' && origin) {
         const root = spec.agents[entryAgent(spec)];
         const sites = jobSites(task, preset).map((site) => ({
             region: { min: toWorld(site.min, origin), max: toWorld(site.max, origin) },
             origin: toWorld(isCenteredPark(task.layout)?siteCenter(site):site.min, origin),
         }));
-        // 独立工地范式（competitive / swarm）：工位由题卡给出；工位少于成员数时，
-        // 入口把同一工地分别委托给每位成员，各自发布局部蓝图。
-        const builders = Object.keys(spec.agents).length - 1;
-        const oneLotForAll = sites.length < builders;
-        root.instructions += oneLotForAll
-            ? '\n题卡只提供一个共用工地：用 delegate_site 把同一工位的 region 和 origin 分别委托给每位成员，他们各自 design_blueprint 发布局部蓝图并完成作品的一部分（允许重叠，按覆盖处理）。工位：' + JSON.stringify(sites)
-            : '\n可用施工工位及坐标基准：' + JSON.stringify(sites) + '。各工位由团队自行分配。';
-        if (task.layout===PARK_LAYOUT_VERSION && !oneLotForAll) root.instructions += '派工时从清单选一处，原样使用其 region 和 origin。';
-        if (task.layout===PARK_LAYOUT_VERSION) spec.benchmarkSites=sites;
+        if (preset === 'router') {
+            root.instructions += '\n可用园内工位：' + JSON.stringify(sites) +
+                '。按建造依赖和专长依次安排施工段，每段的 scope.region 必须完全落在其中一个工位里。每次只发本段目标和验收标准，等它完成才派下一段。';
+            spec.benchmarkSites = sites;
+        } else if (preset === 'swarm') {
+            spec.benchmarkSites = sites.slice(0, 1);
+            root.instructions += '\n题卡的共用工地（世界坐标）：' + JSON.stringify(spec.benchmarkSites[0]) +
+                '。向每名施工成员原样发送同一组 region 和 origin。';
+        } else {
+            root.instructions += '\n可用施工工位及坐标基准：' + JSON.stringify(sites) + '。各工位由团队自行分配。';
+            if (task.layout===PARK_LAYOUT_VERSION) root.instructions += '派工时从清单选一处，原样使用其 region 和 origin。';
+            if (task.layout===PARK_LAYOUT_VERSION) spec.benchmarkSites=sites;
+        }
         if (preset === 'competitive')
             root.instructions += '\n择优后请明确报告胜出成员的机器人名。以单行“胜出者：机器人名”开头，作为正式作品认定依据。';
     }

@@ -101,6 +101,16 @@ export function suggestPartActions(part, world, origin, assignmentVersion, limit
         .sort((a, b) => a.pos[1] - b.pos[1] || a.pos[0] - b.pos[0] || a.pos[2] - b.pos[2])
         .map(cell => [cell.pos.join(','), cell.block]));
     const deferredCells = [...deferred].filter(key => pending.delete(key));
+    const occupiedCells = [];
+    let occupiedCount = 0;
+    if (world.blockingEntities) for (const key of pending.keys()) {
+        const pos = key.split(',').map(Number);
+        const blockers = world.blockingEntities(pos).filter(entity => !entity.self);
+        if (!blockers.length) continue;
+        pending.delete(key);
+        occupiedCount++;
+        if (occupiedCells.length < 8) occupiedCells.push({ pos, blockers });
+    }
     const extra = new Map(cells.filter(cell => world.read(cell.pos) != null &&
         world.read(cell.pos) !== 'air' && world.read(cell.pos) !== cell.block)
         .sort((a, b) => b.pos[1] - a.pos[1] || a.pos[0] - b.pos[0] || a.pos[2] - b.pos[2])
@@ -146,8 +156,9 @@ export function suggestPartActions(part, world, origin, assignmentVersion, limit
         Object.assign(args, name === 'place_block' ? { position: min } : name === 'place_row' ? { start: min, end: max } : { min, max });
         actions.push({ action: 'tool', name, args });
     }
-    return { actions, moreMissingCells: pending.size + extra.size + deferredCells.length,
+    return { actions, moreMissingCells: pending.size + extra.size + deferredCells.length + occupiedCount,
         ...(deferredCells.length ? { deferredUnreachable: deferredCells.map(key => key.split(',').map(Number)) } : {}),
+        ...(occupiedCount ? { entityBlockedCount: occupiedCount, entityBlockedCells: occupiedCells } : {}),
         note: '缺失格子给出 place，多余或材料错误的占位给出 dig（expectedBlock 为现场材料，自上而下）。dig 后重新 inspect_part 确认空气再放置；未知区块先观察。建议不是拆除授权，执行仍受任务范围、租约及站位核验。逐项调用对应函数，不要调用 batch。' };
 }
 
@@ -202,7 +213,9 @@ export function inspectPart(job, world, partId, { offset = 0, limit = 32, fullTa
         suggestions, supportingParts,
         ...(superseded.size ? { supersededNote: '被队友覆盖的格子已从差异与建议中剔除；不要反复拆改别人的成果。' } : {}),
         ...(outsideSupport.length ? { outsideSupport } : {}),
-        ...(suggestions.deferredUnreachable?.length ? {
+        ...(suggestions.entityBlockedCount ? {
+            movementRecovery: 'entityBlockedCells 是仍有人或生物占用的世界坐标。优先执行 suggestions 中的可施工动作；仅在现场让开后补这些格。'
+        } : suggestions.deferredUnreachable?.length ? {
             movementRecovery: 'deferredUnreachable 是上一次放置未能抵达的世界坐标。先做其余可执行格，或者观察站位后从另一侧接近，确认路径变化再单格重试。'
         } : {}),
         ...(outsideSupport.length ? {

@@ -48,7 +48,8 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
         }
         results.set(job.teamTask.id, { ...scope(job), status: result.status === 'completed' ? 'completed' : result.status === 'cancelled' ? 'cancelled' : 'blocked',
             summary: result.summary ?? result.reason ?? result.status, evidence: result.teamEvidence,
-            supportPositions: result.supportPositions });
+            supportPositions: result.supportPositions, confirmedPlacements: result.confirmedPlacements,
+            removalCount: result.removalCount });
         try { await flushResults(); } catch (error) { onError(error); }
     }
     async function flushResults() {
@@ -100,14 +101,14 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
         } catch (error) { onError(error); }
         finally { ticking = false; }
     }
-    const heartbeat = setInterval(() => {
-        if (controller && !closed) send('heartbeat', { status: controller.status(), canAcceptTask: !busy && controller.canAcceptTask() }).catch(onError);
-    }, 2000);
+    const sendHeartbeat = () => send('heartbeat', { status: controller.status(), canAcceptTask: !busy && controller.canAcceptTask(),
+        placementProgress: controller.placementProgress?.() });
+    const heartbeat = setInterval(() => { if (controller && !closed) sendHeartbeat().catch(onError); }, 2000);
     const poll = setInterval(tick, 1000);
     heartbeat.unref?.(); poll.unref?.();
     return {
         runtime: true, self: name, spec: () => spec, close,
-        attach(value) { controller = value; send('heartbeat', { status: controller.status(), canAcceptTask: !busy && controller.canAcceptTask() }).then(tick).catch(onError); },
+        attach(value) { controller = value; sendHeartbeat().then(tick).catch(onError); },
         async openRun(job) {
             const result = await send('open_run', { id: job.id, request: job.request, owner: job.owner, origin: job.origin, dimension: job.dimension });
             job.teamRunId = result.runId;

@@ -963,7 +963,12 @@ async function refreshTeamRuntime() {
     }
     $('#activeTaskCount').textContent = state.tasks.filter(t => t.status === 'running').length;
     $('#startTeam').disabled = state.running; $('#resumeTeam').disabled = state.running; $('#stopTeam').disabled = !state.running;
-    $('#teamStatus').textContent = state.running ? state.agents.map(a => a.name + ': ' + a.status).join(' · ') : '团队未运行；端口使用“控制”页配置。';
+    $('#teamStatus').textContent = state.running ? state.agents.map(agent => {
+      const progress = agent.placementProgress;
+      if (!progress) return agent.name + ': ' + agent.status;
+      const seconds = Math.max(0, Math.floor((Date.now() - progress.updatedAt) / 1000));
+      return agent.name + '：放置 ' + progress.verified + '/' + progress.total + ' 格（' + seconds + ' 秒前更新）';
+    }).join(' · ') : '团队未运行；端口使用“控制”页配置。';
     const describeBounds = ({ min, max }) => '[' + min.join(',') + '] 至 [' + max.join(',') + ']';
     const describeScope = scope => !scope || scope.kind === 'whole-module' ? '完整模块' :
       scope.count === 0 ? '已交由协作者施工，等待验收' : `${scope.count} 格 · [${scope.bounds.min.join(',')}] 至 [${scope.bounds.max.join(',')}]`;

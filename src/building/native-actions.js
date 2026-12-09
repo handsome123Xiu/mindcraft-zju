@@ -20,9 +20,9 @@ const descriptions = {
 
 // The API sees individual flat functions, not a function containing a second
 // tool protocol or a large discriminated union. Local execution stays canonical.
-export function nativeFunctions(actionNames, toolNames) {
+export function nativeFunctions(actionNames, toolNames, toolSchemas = TOOL_SCHEMAS) {
     const functions = toolNames.map(name => ({ type: 'function', name, description: descriptions[name] ?? name.replaceAll('_', ' '),
-        parameters: TOOL_SCHEMAS[name] }));
+        parameters: toolSchemas[name] }));
     for (const action of actionNames) {
         if (['tool', 'batch'].includes(action)) continue;
         const name = action === 'skill' ? 'design_blueprint' : action;

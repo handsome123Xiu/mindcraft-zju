@@ -26,13 +26,14 @@ export const TOOL_SCHEMAS = Object.freeze({
     parallel_drafts: object({ operation: { enum: ['read', 'select'] }, draftId: string, reason: string, ...paging }, ['operation']),
     prepare_parallel_build: object({ axis: { enum: ['auto', 'x', 'z'] } }),
     delegate_task: object({ key: string, recipient: string, partIds: array(string, 512),
-        description: string, success: string, dependsOn: array(string, 200), scope: taskScope, coordinateSpace }, ['key', 'recipient', 'description', 'success']),
+        description: string, success: string, dependsOn: array(string, 200), scope: taskScope, coordinateSpace,
+        handoffPlan: object({ projectRegion: region, stages: array(string, 20) }, ['projectRegion', 'stages']) }, ['key', 'recipient', 'description', 'success']),
     propose_task_share: object({ key: string, recipient: string, partIds: { ...array(string, 512), minItems: 1 },
         scope: taskScope, coordinateSpace, description: string, success: string }, ['key', 'recipient', 'partIds', 'scope', 'description', 'success']),
     respond_task_share: object({ proposalId: string, accept: { type: 'boolean' } }, ['proposalId', 'accept']),
     commit_task_share: object({ proposalId: string }, ['proposalId']),
     list_tasks: object({}),
-    reassign_task: object({ taskId: string, recipient: string, dependsOn: array(string, 200) }, ['taskId', 'recipient']),
+    reassign_task: object({ taskId: string, recipient: string, dependsOn: array(string, 200), scope: object({ region }, ['region']) }, ['taskId', 'recipient']),
     send_message: object({ text: string, recipient: string }, ['text']),
     broadcast: object({ text: string }, ['text']),
     list_peers: object({}),
@@ -235,7 +236,7 @@ export function parseAction(text) {
     return action;
 }
 
-export function decisionContract(actionNames, toolNames) {
+export function decisionContract(actionNames, toolNames, toolSchemas = TOOL_SCHEMAS) {
     // Reuse identical leaf schemas instead of paying for the same coordinate
     // and text constraints in every tool. Validation still uses full schemas.
     const common = { Text: string, Position: vector, Region: region };
@@ -263,6 +264,6 @@ export function decisionContract(actionNames, toolNames) {
     });
     return { type: 'object', anyOf: schemas.map(schema => compact(schema)), $defs: {
         ...Object.fromEntries(Object.entries(common).map(([name, schema]) => [name, compact(schema, true)])),
-        ...Object.fromEntries(toolNames.map(name => [name, compact(TOOL_SCHEMAS[name], true)]))
+        ...Object.fromEntries(toolNames.map(name => [name, compact(toolSchemas[name], true)]))
     } };
 }

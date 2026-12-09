@@ -12,8 +12,27 @@ import { normalizeScope, scopedParts, taskScope, scopeSummary } from './task-sco
 
 const initial = () => ({ runs: {}, tasks: {}, claims: {}, messages: [], proposals: {}, writes: {} });
 const terminal = task => ['completed', 'cancelled', 'superseded'].includes(task.status);
+const isRouterRun = run => run?.spec.agents[run.root]?.role === 'router';
+const containsRegion = (outer, inner) => containsPosition(outer, inner.min) && containsPosition(outer, inner.max);
+const handoffOrigin = region => region.min.map((n, i) => i === 1 ? n : Math.floor((n + region.max[i]) / 2));
+const handoffWriteRegion = (run, region) => {
+    const firstBuildY = run.origin[1];
+    if (region.max[1] < firstBuildY) return null;
+    return { min: [region.min[0], Math.max(region.min[1], firstBuildY), region.min[2]], max: region.max };
+};
+function clearHandoffDesign(task) {
+    task.blueprintVersion++;
+    task.partIds = [];
+    delete task.assignment;
+    delete task.design;
+    delete task.evidence;
+    delete task.summary;
+    delete task.finishedToken;
+    delete task.finishedStatus;
+}
 const dependencies = task => [...task.dependsOn, ...(task.supportTasks ?? [])];
 const faces = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+const ROUTER_NO_PROGRESS_LIMIT = 2;
 const text = (value, label, max = 1000) => {
     if (typeof value !== 'string' || !value.trim() || value.length > max) throw new Error(label + ' 无效');
     return value.trim();
@@ -129,9 +148,15 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         ...(design?.summary ? { designSummary: design.summary } : {}),
         scope: scopeSummary(scope), workScope: scopeSummary(workScope ?? scope) });
     // 局部蓝图任务在发布前没有自己的蓝图：报任务自己的版本（0），不借用团队蓝图的版本。
-    const taskRun = (run, task) => task?.site || task?.assignment || task?.localBlueprint ? { ...run, origin: task.site?.origin ?? run.origin, assignment: task.assignment ?? null,
+    const taskRun = (run, task) => task?.site || task?.assignment || task?.localBlueprint ? { ...run, origin: task.site?.origin ?? task.localOrigin ?? run.origin, assignment: task.assignment ?? null,
         design: task.design ?? null, blueprintVersion: task.blueprintVersion ?? 0 } : run;
     const runTasks = (state, run) => Object.values(state.tasks).filter(task => task.runId === run.id);
+    const swarmMembers = run => Object.keys(run.spec.agents).filter(member => member !== run.root);
+    const swarmContributionsReady = (run, tasks) => swarmMembers(run).every(member =>
+        tasks.some(task => task.to === member && task.site && task.assignment && task.status === 'completed'));
+    // Persisted tasks retain dispatch order, even if an old runtime queued several at once.
+    const nextRouterTask = (state, run) => runTasks(state, run).find(task => task.status !== 'completed');
+    const canStartTask = (state, run, task) => !isRouterRun(run) || nextRouterTask(state, run)?.id === task.id;
     const parallelDrafts = (state, run) => runTasks(state, run).filter(task => task.kind === 'blueprint_draft');
     const draftHeader = task => ({ id: task.id, author: task.to, status: task.status, version: task.blueprintVersion,
         ...(task.assignment ? { blocks: task.assignment.blueprint.blocks.length, bounds: task.assignment.blueprint.bounds,
@@ -219,6 +244,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
     function aggregateIfSettled(state, run) {
         if (run.assignment && (run.blueprintSource ?? 'shared') !== 'aggregate' && run.spec.blueprintMode !== 'independent') return false;
         const construction = runTasks(state, run).filter(t => !['blueprint_draft', 'acceptance'].includes(t.kind));
+        if (run.swarmWorkflow && !swarmContributionsReady(run, construction)) return false;
         const built = construction.filter(t => t.assignment);
         if (!built.length || !built.every(t => t.status === 'completed') || construction.some(t => !t.assignment && !terminal(t))) return false;
         const aggregate = aggregateAssignments(run.dimension, built);
@@ -318,7 +344,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         for (const [id, claim] of Object.entries(state.claims)) if (claim.expiresAt <= now()) delete state.claims[id];
         // 验收兜底：已有成员提交 finish，超时后未表态的 finishGate 成员视为弃权。
         for (const run of Object.values(state.runs)) {
-            if (run.status !== 'active' || !run.finishVotes || run.finishDeadline == null || now() < run.finishDeadline) continue;
+            if (run.status !== 'active' || run.handoffWorkflow || !run.finishVotes || run.finishDeadline == null || now() < run.finishDeadline) continue;
             const abstained = finishHolders(run).filter(agent => !run.finishVotes[agent]);
             // 超时兜底没有唯一的结束者：通知全体（含尚未表态的入口）。
             endRun(state, run, 'completed', abstained.length
@@ -337,7 +363,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         for (const task of Object.values(state.tasks)) {
             if (task.status !== 'queued' || task.site || live.has(task.to)) continue;
             const run = state.runs[task.runId];
-            if (run.status !== 'active' || run.paused) continue;
+            if (run.status !== 'active' || run.paused || isRouterRun(run) || run.handoffWorkflow) continue;
             const replacement = [...live.keys()].find(name => name !== run.root &&
                 peerState(name).canAcceptTask &&
                 !ancestorOwns(state, task, name) &&
@@ -349,7 +375,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         for (const task of Object.values(state.tasks)) {
             if (task.status !== 'queued') continue;
             const run = state.runs[task.runId];
-            if (run.status !== 'active' || run.paused) {
+            if (run.status !== 'active' || run.paused || !canStartTask(state, run, task)) {
                 delete task.claimWaitSince;
                 continue;
             }
@@ -382,6 +408,21 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         state.claims = {};
         for (const task of Object.values(state.tasks)) if (task.status === 'running') {
             task.status = 'queued'; task.token = null; task.reason = '运行时已重启，等待重新执行';
+        }
+        for (const task of Object.values(state.tasks)) {
+            const run = state.runs[task.runId];
+            const region = task.scope?.region;
+            if (!run?.handoffWorkflow || run.status !== 'active' || terminal(task) || !region || region.min[1] >= run.origin[1]) continue;
+            const buildable = handoffWriteRegion(run, region);
+            clearHandoffDesign(task);
+            if (buildable) {
+                task.scope = { region: buildable };
+                task.localOrigin = handoffOrigin(buildable);
+                task.reason = '已移除地表及以下施工权限，请在修正后的原点重新设计';
+            } else {
+                task.status = 'blocked';
+                task.summary = '原委托全部位于地表及以下，请入口修正 scope.region 再派工';
+            }
         }
         for (const task of Object.values(state.tasks)) if (task.status === 'queued') resetClaimWait(task);
         return state;
@@ -444,7 +485,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         snapshot() {
             const state = current;
             return { agents: Object.entries(spec.agents).map(([name, config]) => ({ name, ...config,
-                ...peerState(name) })),
+                ...peerState(name), placementProgress: live.get(name)?.placementProgress })),
             runs: Object.values(state.runs).map(({ assignment, design, ...run }) => run),
             tasks: Object.values(state.tasks).map(publicTask), proposals: Object.values(state.proposals).map(publicProposal), claims: state.claims };
         },
@@ -455,6 +496,10 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
             if (method === 'heartbeat') {
                 peer.status = args.status ?? 'idle';
                 peer.canAcceptTask = args.canAcceptTask === true;
+                const { total, verified, updatedAt } = args.placementProgress ?? {};
+                peer.placementProgress = peer.status === 'building' && Number.isSafeInteger(total) && total > 0 &&
+                    Number.isSafeInteger(verified) && verified >= 0 && verified <= total && Number.isFinite(updatedAt)
+                    ? { total, verified, updatedAt } : undefined;
             }
             const readOnly = ['peers', 'context', 'claims', 'assert_write', 'inbox', 'blackboard_read', 'blackboard_wait', 'blackboard_draft_context', 'superseded', 'overwrites', 'run_status'].includes(method);
             const execute = readOnly ? fn => structuredClone(fn(current)) : mutate;
@@ -468,6 +513,17 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     message: args.recipient ? 'send_message' : 'broadcast' }[method];
                 if (permission && !actionAllowed(run?.spec ?? spec, name, permission).allowed) throw new Error('权限不足：' + permission + '；请调整协作方案或由用户修改权限');
                 const independent = run?.spec.blueprintMode === 'independent';
+                const serialRouter = isRouterRun(run);
+                const serialHandoff = run?.handoffWorkflow === true;
+                if (run?.swarmWorkflow && ['delegate', 'prepare_parallel', 'propose_share', 'respond_share', 'commit_share'].includes(method)) {
+                    throw new Error('Swarm 只用 delegate_site 分配共用工地，成员自行设计和完成局部贡献');
+                }
+                if (serialHandoff && ['prepare_parallel', 'propose_share', 'respond_share', 'commit_share', 'blackboard_publish'].includes(method)) {
+                    throw new Error('接力施工由正式的下一棒委托推进');
+                }
+                if (serialHandoff && ['assert_write', 'note_write', 'claim'].includes(method) && !args.taskId) {
+                    throw new Error('接力施工需要本棒的正式委托');
+                }
                 const requireRun = () => {
                     if (!run || !run.spec.agents[name] || run.status !== 'active') throw new Error('工程不存在或已结束');
                     return run;
@@ -477,6 +533,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     const task = state.tasks[args.taskId];
                     if (!task || task.runId !== run.id || task.to !== name || task.status !== 'running' ||
                         task.token !== args.token || (!task.site && !task.assignment && !task.localBlueprint && task.blueprintVersion !== run.blueprintVersion)) throw new Error('任务或执行租约已失效');
+                    if (!canStartTask(state, run, task)) throw new Error('Router 前一段尚未验收交付，本段没有执行权限');
                     return task;
                 };
                 if (method.startsWith('blackboard_')) {
@@ -497,7 +554,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (!state.runs[id]) {
                         const opened = state.runs[id] = { id, root: name, owner: text(args.owner, '用户', 16),
                             request: text(args.request, '工程目标'), origin: coordinates(args.origin, '施工原点'),
-                            dimension: text(args.dimension, '维度', 100), spec, status: 'active', blueprintVersion: 0 };
+                            dimension: text(args.dimension, '维度', 100), spec, status: 'active', blueprintVersion: 0,
+                            ...(spec.agents[name].role === 'relay' ? { handoffWorkflow: true } : {}),
+                            ...(spec.blueprintMode === 'independent' && spec.agents[name].role === 'swarm' ? { swarmWorkflow: true } : {}) };
                     }
                     const opened=state.runs[id];
                     if (blackboardEnabled(opened.spec) && !opened.blackboard) {
@@ -515,7 +574,11 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     const view = task?.assignment || task?.site ? task
                         : (independent || task?.localBlueprint) && name !== run.root ? {} : run;
                     const tasks=runTasks(state,run);
-                    return { ...(blackboardPermission(run.spec,name,'read_blackboard') ? {blackboard:boardDigest(run)} : {}), tasks:tasks.map(publicTask),
+                    return { ...(blackboardPermission(run.spec,name,'read_blackboard') ? {blackboard:boardDigest(run)} : {}),
+                        tasks: tasks.map(task => publicTask(run.swarmWorkflow && task.to !== name ? { ...task, design: undefined } : task)),
+                        ...(run.swarmWorkflow ? { swarm: { site: run.swarmSite ?? run.spec.benchmarkSites?.[0] ?? null,
+                            unassigned: swarmMembers(run).filter(member => !tasks.some(task => task.to === member && task.site)) } } : {}),
+                        ...(serialHandoff ? { handoff: { stages: [], ...run.handoffPlan, firstBuildY: run.origin[1] } } : {}),
                         ...(run.spec.draftCompetition === true && name===run.root ? {
                             parallelReview:{drafts:parallelDrafts(state,run).map(draftHeader),selection:run.parallelSelection??null}
                         } : {}),
@@ -554,13 +617,17 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (!edgeAllows(run.spec, name, to)) throw new Error('执行者需要与入口直连');
                     const region = bounds(args.region, '工地边界');
                     const origin = coordinates(args.origin, '施工原点');
+                    const site = { origin, region };
                     if (run.spec.benchmarkSites && !run.spec.benchmarkSites.some(site => isDeepStrictEqual(site,{region,origin})))
                         throw new Error('委托工位必须使用题卡列出的园内 region 和 origin');
                     if (!containsPosition(region, origin)) throw new Error('施工原点必须在工地内');
-                    const tasks = Object.values(state.tasks).filter(t => t.runId === run.id);
+                    if (run.swarmWorkflow && run.swarmSite && !isDeepStrictEqual(site, run.swarmSite)) {
+                        throw new Error('Swarm 所有成员必须使用同一工地和原点，请使用 ' + JSON.stringify(run.swarmSite));
+                    }
+                    const tasks = runTasks(state, run);
                     const existing = tasks.find(task => task.to === to);
                     if (existing) {
-                        if (!isDeepStrictEqual(existing.site, { origin, region })) throw new Error(to + ' 已经分配了工地');
+                        if (!isDeepStrictEqual(existing.site, site)) throw new Error(to + ' 已经分配了工地');
                         return { taskId: existing.id, recipient: to, site: existing.site, status: existing.status };
                     }
                     // 工地之间允许水平投影重叠：多人可以在同一片区域各做自己的部分，
@@ -569,9 +636,11 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         throw new Error('工地超出工程原点周围 256 格的范围');
                     }
                     bounds(enclosingBounds([...tasks.map(task => task.site.region), region]), '工地总范围');
-                    const task = { id: randomUUID(), runId: run.id, from: name, to, site: { origin, region },
+                    if (run.swarmWorkflow) run.swarmSite ??= site;
+                    const task = { id: randomUUID(), runId: run.id, from: name, to, site,
                         scope: { region }, partIds: [], dependsOn: [], blueprintVersion: 0, description: run.request,
-                        success: run.spec.draftCompetition === true ? '提交一份覆盖整道题的完整蓝图草案'
+                        success: run.swarmWorkflow ? '在共用工地完成同一件作品中的自主局部贡献，独立发布私有局部蓝图并核验自己的施工'
+                            : run.spec.draftCompetition === true ? '提交一份覆盖整道题的完整蓝图草案'
                             : '在本工地独立交付符合原始要求的完整建筑，核验实体和预留空位',
                         ...(run.spec.draftCompetition === true ? { kind: 'blueprint_draft' } : {}),
                         status: 'queued', attempt: 0, createdAt: now() };
@@ -580,6 +649,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 }
                 if (method === 'publish') {
                     requireRun();
+                    if (serialHandoff && !args.taskId) throw new Error('Handoff 蓝图由各棒在自己的正式委托内发布');
                     // 方量上限：权威闸口，与 tools.useSkill 的生成期校验互补。
                     const blockLimit = run.spec?.blockLimit;
                     if (blockLimit && (args.assignment?.blueprint?.blocks?.length ?? 0) > blockLimit) {
@@ -598,13 +668,17 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         // 选案后按草案施工：获选蓝图锁定，施工中不能再重新设计。
                         if (task.kind === 'selected_construction') throw new Error('获选蓝图已锁定：按选定草案施工，不能重新设计');
                         if (args.assignment?.dimension !== run.dimension || args.assignment.region != null) throw new Error('需要当前维度的完整蓝图');
+                        if (serialHandoff && args.assignment.blueprint?.bounds?.min[1] < run.origin[1]) {
+                            throw new Error('接力蓝图不得占用现有地表或以下方块；首个可施工高度 Y=' + run.origin[1]);
+                        }
                         if (task.assignment && args.previousVersion === task.blueprintVersion &&
                             isDeepStrictEqual(args.assignment, task.assignment) && isDeepStrictEqual(args.design, task.design)) {
                             return { assignmentVersion: task.blueprintVersion, currentTask: taskForWorker(task) };
                         }
                         if (args.previousVersion !== (task.blueprintVersion ?? 0)) throw new Error('蓝图版本已变化');
-                        if (task.site) {
-                            if (!isDeepStrictEqual(args.design?.origin, task.site.origin)) throw new Error('设计原点必须使用工地原点');
+                        const localOrigin = task.site?.origin ?? task.localOrigin;
+                        if (localOrigin && !isDeepStrictEqual(args.design?.origin, localOrigin)) {
+                            throw new Error('设计原点必须使用工地原点');
                         }
                         const region = task.site?.region ?? task.scope?.region;
                         if (region) {
@@ -701,6 +775,14 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 if (method === 'delegate') {
                     requireRun();
                     if (run.paused) throw new Error('团队工程已暂停');
+                    if (args.handoffPlan && !serialHandoff) throw new Error('handoffPlan 只用于接力的第一棒');
+                    if (serialHandoff && (args.partIds?.length || args.scope?.positions || args.dependsOn?.length)) {
+                        throw new Error('Handoff 使用 scope.region 派工，前序依赖由接力顺序登记');
+                    }
+                    if (serialRouter && (name !== run.root || args.partIds?.length || args.scope?.positions ||
+                        (run.assignment && run.blueprintSource !== 'aggregate'))) {
+                        throw new Error('Router 只能由入口使用 scope.region 派发独立施工段');
+                    }
                     // 工程里没有任何蓝图：只能按范围委托，接收者自行设计并发布自己的局部蓝图。
                     // 只有完工后的汇总参考蓝图、且没有指定 partIds：同样按范围委托。
                     // 入口可以直接划范围；持任务的成员也可以把自己范围内的一块交给下一棒（接力）。
@@ -713,33 +795,83 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         if (!edgeAllows(run.spec, name, recipient)) throw new Error('画布没有允许此委托的连线');
                         if (!canWork(run.spec, recipient)) throw new Error('任务接收者需要施工或范围内委托权限');
                         if (recipient === run.root || (parent && (recipient === parent.to || ancestorOwns(state, parent, recipient)))) throw new Error('不能委托给正在等待它的上级任务执行者或工程入口');
-                        const region = args.scope?.region ? bounds(args.scope.region, '委托范围') : null;
-                        if (!region) throw new Error('请用 scope.region 指定该成员负责的范围，由其自行设计局部蓝图');
+                        const requestedRegion = args.scope?.region ? bounds(args.scope.region, '委托范围') : null;
+                        if (!requestedRegion) throw new Error('请用 scope.region 指定该成员负责的范围，由其自行设计局部蓝图');
+                        const region = serialHandoff ? handoffWriteRegion(run, requestedRegion) : requestedRegion;
+                        if (!region) throw new Error('接力委托范围必须覆盖可施工高度 Y=' + run.origin[1] + ' 或以上，保留现有地表');
                         // 按范围委托的任务由接收者自己设计局部蓝图：没有设计权限的成员（如流水线施工段）
                         // 领了也无法开工，直接拒绝并指路"先发布共享蓝图，再按 partIds 派工"。
                         if (!actionAllowed(run.spec, recipient, 'design_blueprint').allowed) throw new Error('按范围委托需要 ' + recipient +
                             ' 自己设计局部蓝图，但它没有设计权限：请先 design_blueprint 发布共享蓝图，再按 partIds 派工');
                         // 持任务的成员只能交出自己被委托范围内的区域。
                         const ownRegion = parent?.scope?.region;
-                        if (parent && (!ownRegion || !containsPosition(ownRegion, region.min) || !containsPosition(ownRegion, region.max))) throw new Error('不能委托自己施工范围以外的方块');
+                        if (parent && !serialHandoff && (!ownRegion || !containsRegion(ownRegion, region))) throw new Error('不能委托自己施工范围以外的方块');
                         const localKey = text(args.key, '委托 key', 80);
                         const localDescription = text(args.description, '子任务目标'), localSuccess = text(args.success, '验收标准');
-                        const localDependsOn = [...new Set(args.dependsOn ?? [])];
+                        const localDependsOn = serialHandoff && parent ? [parent.id] : [...new Set(args.dependsOn ?? [])];
                         if (localDependsOn.some(id => !state.tasks[id] || state.tasks[id].runId !== run.id || ['cancelled', 'superseded'].includes(state.tasks[id].status))) throw new Error('任务依赖无效');
-                        const localSignature = JSON.stringify({ to: recipient, region, dependsOn: [...localDependsOn].sort(), description: localDescription, success: localSuccess });
+                        let handoffPlan;
+                        if (serialHandoff && !parent) {
+                            const stages = args.handoffPlan?.stages;
+                            if (!Array.isArray(stages) || !stages.length || stages.length > 20) {
+                                throw new Error('第一棒需要 handoffPlan，包含工程范围与按顺序的交付目标');
+                            }
+                            handoffPlan = { projectRegion: bounds(args.handoffPlan.projectRegion, '接力工程范围'),
+                                stages: stages.map(stage => text(stage, '工序目标')) };
+                            const area = run.spec.benchmarkSites;
+                            if (area && !area.some(site => containsRegion(site.region, handoffPlan.projectRegion))) {
+                                throw new Error('接力工程范围必须落在题卡工位内');
+                            }
+                        }
+                        if (serialHandoff && parent && args.handoffPlan) throw new Error('整场范围与工序由入口在第一棒登记');
+                        const handoffStage = serialHandoff ? (parent?.handoffStage ?? 0) + 1 : undefined;
+                        const localSignature = JSON.stringify({ to: recipient, region: requestedRegion, dependsOn: [...localDependsOn].sort(), description: localDescription, success: localSuccess,
+                            ...(handoffPlan ? { handoffPlan } : {}) });
                         const localExisting = Object.values(state.tasks).find(t => t.runId === run.id && t.key === localKey && t.from === name && t.parentId === parent?.id);
                         if (localExisting) {
                             if (localExisting.signature !== localSignature) throw new Error('同一个 key 对应不同委托；' + conflictHint(localExisting));
                             return { taskId: localExisting.id, status: localExisting.status, scope: scopeSummary(localExisting.scope), recipient: peerState(recipient),
                                 ...(parent ? { currentTask: taskForWorker(parent) } : {}) };
                         }
+                        let localOrigin;
+                        if (serialHandoff) {
+                            const plan = handoffPlan ?? run.handoffPlan;
+                            if (!plan || !containsRegion(plan.projectRegion, requestedRegion)) throw new Error('接力施工范围超出整场工程边界');
+                            if ((!parent && run.handoffPlan) || (parent && handoffStage > plan.stages.length)) {
+                                throw new Error('第一棒已经登记，或当前工序已经是末棒');
+                            }
+                            if (runTasks(state, run).some(task => task.handoffStage === handoffStage)) throw new Error('下一棒已登记，请检查现有任务');
+                            localOrigin = handoffOrigin(region);
+                        }
+                        if (serialRouter) {
+                            const earlier = runTasks(state, run);
+                            const pending = nextRouterTask(state, run);
+                            if (pending) throw new Error('Router 上一段尚未验收完成：' + pending.to + ' / ' + pending.status + '；请处理原任务再分派下一段');
+                            if (earlier.some(task => {
+                                const previous = task.scope?.region;
+                                return previous && region.min.every((min, axis) =>
+                                    min <= previous.max[axis] && region.max[axis] >= previous.min[axis]);
+                            })) throw new Error('Router 新委托范围与已交付的施工段重叠');
+                            if (run.spec.benchmarkSites && !run.spec.benchmarkSites.some(site =>
+                                containsPosition(site.region, region.min) && containsPosition(site.region, region.max))) {
+                                throw new Error('Router 委托范围必须落在题卡列出的单个园内工位内');
+                            }
+                            if (Math.hypot(...run.origin.map((n, i) => Math.max(Math.abs(n - region.min[i]), Math.abs(n - region.max[i])))) > 256) {
+                                throw new Error('委托超出工程原点周围 256 格的范围');
+                            }
+                            localOrigin = region.min.map((min, axis) => axis === 1 ?
+                                Math.min(region.max[axis], Math.max(min, run.origin[axis])) : Math.floor((min + region.max[axis]) / 2));
+                        }
                         if (Object.values(state.tasks).some(t => t.to === recipient && t.status === 'running')) throw new Error('接收者仍在执行任务，请等待其空闲或选择其他成员，避免相互等待');
                         // 接力任务标记 handoff：交棒人交付自己的部分时不必等下一棒完成。
                         const localTask = { id: randomUUID(), key: localKey, signature: localSignature, runId: run.id, blueprintVersion: 0,
                             ...(parent ? { parentId: parent.id, handoff: true } : {}),
+                            ...(localOrigin ? { localOrigin } : {}),
+                            ...(serialHandoff ? { handoffStage } : {}),
                             from: name, to: recipient, partIds: [], scope: { region }, dependsOn: localDependsOn, localBlueprint: true,
                             description: localDescription, success: localSuccess, status: 'queued', attempt: 0, createdAt: now() };
                         state.tasks[localTask.id] = localTask;
+                        if (handoffPlan) run.handoffPlan = handoffPlan;
                         return { taskId: localTask.id, status: localTask.status, scope: scopeSummary(localTask.scope), recipient: peerState(recipient),
                             ...(parent ? { currentTask: taskForWorker(parent) } : {}) };
                     }
@@ -885,6 +1017,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     const task = Object.values(state.tasks).find(t => t.to === name && t.status === 'queued' && state.runs[t.runId].status === 'active' && !state.runs[t.runId].paused &&
                         !state.runs[t.runId].finishVotes?.[name] &&
                         !ancestorOwns(state, t, name) &&
+                        canStartTask(state, state.runs[t.runId], t) &&
                         dependencies(t).every(id => state.tasks[id]?.status === 'completed'));
                     if (!task) return null;
                     const assignedRun = state.runs[task.runId];
@@ -929,6 +1062,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 if (method === 'assert_write') {
                     if (run?.designRevisionRequest) throw new Error('等待设计返修，施工已暂停');
                     requireRun();
+                    if (serialHandoff && args.positions?.some(pos => pos[1] < run.origin[1])) {
+                        throw new Error('地表受保护，接力只允许在 Y=' + run.origin[1] + ' 或以上放置和拆除');
+                    }
                     if (!capabilities(run.spec, name).canBuild) throw new Error('缺少施工权限');
                     if (run.paused) throw new Error('团队工程已暂停');
                     if (run.finishVotes?.[name]) throw new Error('你已提交验收，不能继续施工；如需返修请等待验收结论');
@@ -988,6 +1124,16 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (args.status === 'completed' && !task.assignment && !run.assignment) {
                         throw new Error('需先发布蓝图才能提交验收');
                     }
+                    if (serialHandoff && args.status === 'completed') {
+                        if (!task.assignment || !task.partIds.length) throw new Error('接力须先提交本棒局部蓝图与现场验收证据');
+                        if (task.handoffStage < run.handoffPlan.stages.length &&
+                            !runTasks(state, run).some(child => child.parentId === task.id && !['cancelled', 'superseded'].includes(child.status))) {
+                            throw new Error('请先登记下一棒；完成本棒后系统会开放下一棒领单');
+                        }
+                    }
+                    if (serialRouter && args.status === 'completed' && !task.assignment) {
+                        throw new Error('本段需要独立蓝图和现场验收证据');
+                    }
                     if (args.status === 'completed' && Object.values(state.tasks).some(t => t.parentId === task.id && !t.handoff && t.status !== 'completed')) throw new Error('协作子任务尚未完成，请等待或联系 lead 处理');
                     if (args.status === 'completed') {
                         if (!Array.isArray(args.evidence) || args.evidence.length !== task.partIds.length || task.partIds.some(id => {
@@ -997,6 +1143,10 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         })) throw new Error('缺少任务范围现场验收证据');
                     }
                     task.status = args.status; task.summary = text(args.summary, '任务结果'); task.evidence = args.evidence ?? [];
+                    if (serialRouter && args.status === 'blocked' && Number.isSafeInteger(args.confirmedPlacements) && args.confirmedPlacements >= 0) {
+                        task.routerNoProgress = args.confirmedPlacements > 0 || args.removalCount > 0 ? 0 : (task.routerNoProgress ?? 0) + 1;
+                        task.routerRetryExhausted = task.routerNoProgress >= ROUTER_NO_PROGRESS_LIMIT;
+                    }
                     task.finishedToken = task.token;
                     task.finishedStatus = args.status;
                     const supports = task.status === 'blocked' ? queuedSupportTasks(state, run, task, args.supportPositions) : [];
@@ -1022,9 +1172,20 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                 }
                 if (method === 'reassign') {
                     requireRun(); const task = state.tasks[args.taskId];
-                    if (!task || task.runId !== run.id || (dispatcher(state, task) !== name && run.root !== name) || !['blocked', 'queued'].includes(task.status)) throw new Error('只能重派阻塞或排队中的自己的委托');
+                    const correctScope = args.scope !== undefined;
+                    if (correctScope && !serialHandoff) throw new Error('修改委托范围仅用于 Handoff');
+                    const amendFinal = serialHandoff && correctScope && task?.handoffStage === run.handoffPlan?.stages.length && task?.status === 'completed';
+                    if (!task || task.runId !== run.id || (dispatcher(state, task) !== name && run.root !== name) ||
+                        (!amendFinal && !['blocked', 'queued'].includes(task.status))) throw new Error('只能重派阻塞或排队中的自己的委托；已交付的末棒可纠正范围');
+                    if (!canStartTask(state, run, task)) throw new Error('Router 只能重派当前等待交付的施工段');
                     if (!edgeAllows(run.spec, name, args.recipient) || !canWork(run.spec, args.recipient)) throw new Error('目标没有可用的协作连线或施工能力');
                     if (args.recipient === run.root) throw new Error('不能重派给正在等待它的工程入口');
+                    if (serialRouter && task.routerRetryExhausted) {
+                        throw new Error('Router 本段已连续两次没有施工进展，请报告现场障碍并等待用户介入');
+                    }
+                    if ((serialRouter || serialHandoff) && !actionAllowed(run.spec, args.recipient, 'design_blueprint').allowed) {
+                        throw new Error('接单者需要独立设计及施工权限');
+                    }
                     if (task.site && args.recipient !== task.to) throw new Error('独立工地只能由原执行者续建');
                     if (descendantOwns(state, task, args.recipient)) throw new Error('不能把上级任务重派给尚未完成下级任务的成员');
                     let parent = task.parentId && state.tasks[task.parentId];
@@ -1033,7 +1194,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         parent = parent.parentId && state.tasks[parent.parentId];
                     }
                     if (args.dependsOn !== undefined) {
-                        if (task.site || task.kind === 'acceptance' || task.blueprintVersion !== run.blueprintVersion ||
+                        if (serialHandoff || task.site || task.kind === 'acceptance' || task.blueprintVersion !== run.blueprintVersion ||
                             run.spec.agents[task.to].taskAfter || run.spec.agents[args.recipient].taskAfter)
                             throw new Error('不能改变独立工地、验收、旧版本或固定流程任务的依赖');
                         if (!Array.isArray(args.dependsOn) || args.dependsOn.length > 200 || args.dependsOn.some(id => {
@@ -1044,6 +1205,22 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         })) throw new Error('任务依赖无效或形成循环等待');
                         task.dependsOn = [...new Set(args.dependsOn)];
                     }
+                    if (correctScope) {
+                        const requestedRegion = bounds(args.scope?.region, '纠正后的接力范围');
+                        if (!containsRegion(run.handoffPlan.projectRegion, requestedRegion)) throw new Error('纠正后的范围超出整场工程边界');
+                        const region = handoffWriteRegion(run, requestedRegion);
+                        if (!region) throw new Error('纠正后的范围必须覆盖可施工高度 Y=' + run.origin[1] + ' 或以上');
+                        if (amendFinal || !isDeepStrictEqual(task.scope.region, region)) {
+                            task.scope = { region };
+                            task.localOrigin = handoffOrigin(region);
+                            clearHandoffDesign(task);
+                            if (amendFinal) {
+                                delete run.assignment;
+                                delete run.design;
+                                delete run.blueprintSource;
+                            }
+                        }
+                    }
                     if (task.kind === 'acceptance') {
                         if (!isReadOnlyFinisher(run.spec, args.recipient)) throw new Error('验收任务只能重派给只读验收成员');
                         task.dependsOn = Object.values(state.tasks).filter(candidate => candidate.runId === run.id &&
@@ -1053,7 +1230,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     task.to = args.recipient; task.status = 'queued'; task.reason = null;
                     resetClaimWait(task);
                     report(state, task, 'task_reassigned', args.dependsOn !== undefined ? { dependsOn: task.dependsOn } : {});
-                    return { taskId: task.id, status: task.status, recipient: peerState(task.to), dependsOn: task.dependsOn };
+                    return { taskId: task.id, status: task.status, recipient: peerState(task.to), dependsOn: task.dependsOn,
+                        ...(correctScope ? { scope: scopeSummary(task.scope) } : {}) };
                 }
                 if (method === 'message') {
                     requireRun();
@@ -1077,6 +1255,34 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (method === 'finish_run') {
                         if (run.designRevisionRequest) throw new Error('等待设计返修，不能结束工程');
                         if (!capabilities(run.spec, name).finishGate) throw new Error('缺少全局验收权限，请由持有 finishGate 的验收成员执行 finish');
+                        if (serialHandoff) {
+                            if (name !== run.root) throw new Error('接力成员用 complete_task 交付，由入口执行整体验收');
+                            const dispatched = runTasks(state, run);
+                            const conversation = args.outcome === 'conversation' && !dispatched.length && !run.assignment;
+                            if (!conversation && (!run.handoffPlan || dispatched.length !== run.handoffPlan.stages.length ||
+                                dispatched.some(task => task.status !== 'completed' || !task.assignment))) {
+                                throw new Error('接力工序尚未全部完成现场验收并交付');
+                            }
+                            if (!conversation && (run.blueprintSource !== 'aggregate' || args.verifiedVersion !== run.blueprintVersion)) {
+                                throw new Error('接力整体验收必须核对所有局部成果汇总后的现场版本');
+                            }
+                            run.finishVotes = { [name]: { at: now(), summary: args.summary ?? '' } };
+                            return endRun(state, run, 'completed', args.summary ?? '', name);
+                        }
+                        if (serialRouter) {
+                            const dispatched = runTasks(state, run);
+                            const conversation = args.outcome === 'conversation' && !dispatched.length && !run.assignment;
+                            if (!conversation && (!dispatched.length || dispatched.some(task => task.status !== 'completed'))) {
+                                throw new Error('Router 必须等待已派发的所有施工段完成验收');
+                            }
+                        }
+                        if (run.swarmWorkflow) {
+                            const dispatched = runTasks(state, run);
+                            const conversation = args.outcome === 'conversation' && !dispatched.length && !run.assignment;
+                            if (!conversation && !swarmContributionsReady(run, dispatched)) {
+                                throw new Error('Swarm 须等待所有施工成员交付各自的局部贡献，再验收同一件作品');
+                            }
+                        }
                         // 设计竞争：没有选定草案就结束等于没有产出，先要求选案。
                         if (run.spec.draftCompetition === true && !run.parallelSelection) throw new Error('先选定一份草案再验收');
                     } else if (run.root !== name) throw new Error('只有协调者可以取消或失败整个工程');

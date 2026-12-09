@@ -375,58 +375,99 @@ function callEvents(h) {
     return h.call('lead', 'overwrites', { runId: h.run().id }).events.map(event => [event.pos[0], event.previousBy, event.by, event.before, event.after]);
 }
 
-// B. 接力（handoff）范式：交接不传蓝图。第一棒铺完自己的一段后，只把总目标、当前进度、
-//    下一步告诉下一棒并登记其范围；下一棒自己设计并发布自己的局部蓝图。全员 finish 后工程结束。
+// B. 接力：三段分别设计各自高度，后续范围可以超出前一棒，但须在整场边界内。
 {
-    const spec = TEAM_PRESETS.handoff(['entry', 'relay_1', 'relay_2']);
-    assert(Object.keys(spec.agents).every(name => capabilities(spec, name).finishGate), '接力：全员持有验收权');
+    const spec = TEAM_PRESETS.handoff();
+    const floor = y => ({ min: [-1, y, 0], max: [1, y, 0] });
+    const opening = { key: 'leg-1', recipient: 'relay_1', description: '建底层', success: '底层 y=0 通过验收',
+        scope: { region: { min: floor(-1).min, max: floor(0).max } },
+        handoffPlan: { projectRegion: { min: floor(-1).min, max: floor(2).max }, stages: ['底层', '中层', '顶层'] } };
+    const next = (key, recipient, height, evidence) => ({
+        action: 'tool', name: 'delegate_task', args: { key, recipient, scope: { region: floor(height) },
+            description: '总目标：建三层台面。已验收：' + evidence + '。下一步建 y=' + height, success: '该层通过验收' }
+    });
+    let release;
+    const waitForDelivery = new Promise(resolve => { release = resolve; });
     const h = harness(spec, {
-        entry: { design: () => { throw new Error('入口不设计'); }, decide: entry([
-            { key: 'leg-1', recipient: 'relay_1', description: '总目标：x=0..5 铺一条台面。第一棒从 x=0 开始铺。', success: 'x=0..5 全部有台面', scope: { region: region(0, 5) } }
-        ]) },
-        relay_1: builder(() => row('stone', 0, 1, '第一棒只设计自己要铺的一段'), { step: async (context, state) => {
+        entry: { decide: entry([opening], '三层台面现场核验通过') },
+        relay_1: builder(() => row('stone', -1, 1), { step: async (context, state) => {
             if (!builtUp(context)) return null;
-            state.done ??= true;
-            return state.passed ? null : (state.passed = true, pass('leg-2', 'relay_2', 2, 5, '我已把 x=0..1 铺成石头。'));
+            if (!state.passed) {
+                state.passed = true;
+                const planned = next('leg-2', 'relay_2', 1, '底层世界 y=0 已铺石头');
+                planned.args.scope = { region: floor(0) }; // Reproduce a formal scope copied from the prior layer.
+                return planned;
+            }
+            await waitForDelivery;
+            return null;
         } }),
-        relay_2: builder(() => row('oak_planks', 2, 5, '接棒的一段由接棒者自己设计'))
+        relay_2: builder(() => row('oak_planks', -1, 1), { step: (context, state) => {
+            if (!builtUp(context) || state.passed) return null;
+            state.passed = true;
+            return next('leg-3', 'relay_3', 2, '中层世界 y=1 已铺木板');
+        } }),
+        relay_3: builder(() => row('stone_bricks', -1, 1))
     });
     try {
-        h.start();
-        await h.until(() => h.run().status === 'completed', '接力链全部交付并全员 finish');
-        const [leg1, leg2] = [h.taskTo('relay_1'), h.taskTo('relay_2')];
+        h.start('建三层台面');
+        await h.until(() => h.taskTo('relay_2')?.status === 'queued', '第二棒已登记，第一棒仍在现场');
+        const runId = h.run().id;
+        assert.equal(h.taskTo('relay_1').status, 'running');
+        assert.deepEqual(h.taskTo('relay_1').scope.bounds, floor(0), '施工范围自动排除地表');
+        assert.deepEqual(h.seen.relay_1[0].origin, [0, 0, 0], '局部 y=0 使用地表上方的首个可施工高度');
+        const task1 = h.taken.relay_1;
+        const version = h.taskTo('relay_1').blueprintVersion;
+        const active = { runId, taskId: task1.id, token: task1.token, blueprintVersion: version };
+        assert.throws(() => h.call('relay_1', 'assert_write', { ...active, partId: 'part-1', positions: [[0, -1, 0]] }), /地表受保护/);
+        assert.throws(() => h.call('relay_1', 'publish', { ...active, previousVersion: version, design: { origin: [0, 0, 0] },
+            assignment: { version: 1, dimension: 'overworld', blueprint: compileBlueprint(row('oak_planks', -1, 1), [0, -1, 0]) } }),
+        /不得占用现有地表/, '拒绝覆盖现有地表的蓝图');
+        assert.equal(h.call('relay_2', 'take_task'), null, '只能在第一棒交付后领取');
+        assert.throws(() => h.call('entry', 'finish_run', { runId }), /工序尚未全部完成/);
+        assert.throws(() => h.call('entry', 'reassign', { runId, taskId: h.taskTo('relay_2').id,
+            recipient: 'relay_2', scope: { region: floor(3) } }), /超出整场工程边界/);
+        const corrected = h.call('entry', 'reassign', { runId, taskId: h.taskTo('relay_2').id,
+            recipient: 'relay_2', scope: { region: floor(1) } });
+        assert.deepEqual(corrected.scope.bounds, floor(1));
+        assert.equal(h.call('relay_2', 'take_task'), null, '修正范围仍保留第一棒的交付依赖');
+        release();
+        await h.until(() => h.run().status === 'completed', '三棒交付后由入口验收');
+        const [leg1, leg2, leg3] = [h.taskTo('relay_1'), h.taskTo('relay_2'), h.taskTo('relay_3')];
         assert.equal(leg2.parentId, leg1.id);
-        assert.equal(leg2.handoff, true, '接力任务：交棒人不必等下一棒');
-        assert.equal(leg1.handoff, undefined, '第一棒是入口委托的普通任务');
-        assert.deepEqual(leg1.workScope, leg1.scope, '交棒不改变交棒人自己的施工范围（仍是他被委托的整段）');
-        assert.deepEqual(leg2.scope.bounds, { min: [2, 0, 0], max: [5, 0, 0] }, '下一棒负责的范围已登记');
+        assert.equal(leg3.parentId, leg2.id);
+        assert.deepEqual(leg2.dependsOn, [leg1.id]);
+        assert.deepEqual(leg3.dependsOn, [leg2.id]);
+        assert.deepEqual(leg1.workScope, leg1.scope, '交棒不改变本棒施工范围');
+        assert.deepEqual(leg3.scope.bounds, floor(2), '最高层落在自己的施工高度');
         const first = h.seen.relay_2[0];
-        assert.match(first.ORIGINAL_GOAL, /总目标.*我已把 x=0..1 铺成石头.*下一步/s, '下一棒读到的是总目标、当前进度、下一步');
+        assert.match(first.ORIGINAL_GOAL, /总目标.*底层世界 y=0.*下一步/s);
         assert.equal(first.blueprint, null, '没有蓝图被交到下一棒手上');
         assert.equal(first.teamBlueprint, undefined, '此时也没有团队共享蓝图可参照');
-        assert.equal(first.TEAM_GOAL, '铺一条台面');
-        assert.match(h.seen.relay_2.find(context => context.plan.steps.length && !context.blueprint).nextStep, /design_blueprint/,
-            '下一棒建好计划后被引导去发布自己的局部蓝图');
-        assert.equal(h.taken.relay_2.blueprintVersion, 0);
-        assert.deepEqual([0, 1, 2, 3, 4, 5].map(x => material(h, x)), ['stone', 'stone', 'oak_planks', 'oak_planks', 'oak_planks', 'oak_planks']);
-        const h1 = h.seen.relay_1.find(context => context.blueprint);
-        assert.equal(h1.blueprint.bounds.max[0], 1, '第一棒的蓝图只有自己那一段');
-        assert.deepEqual(h.results.find(result => result.name === 'relay_1').teamEvidence.map(item => item.total), [2], '第一棒只交付自己蓝图的格子');
-        assert.deepEqual(Object.keys(h.run().finishVotes).sort(), ['entry', 'relay_1', 'relay_2'], '全员提交 finish');
-        for (const name of ['relay_1', 'relay_2']) {
-            assert(h.seen[name].some(context => context.coordinationOnly && context.lastInspection?.project), name + ' 被队友的 finish 通知唤醒取证');
-        }
-        assert.doesNotMatch(h.run().reason ?? '', /超时/, '不是靠超时兜底结束的');
+        assert.deepEqual(first.origin, [0, 1, 0]);
+        assert.deepEqual(h.seen.relay_3[0].origin, [0, 2, 0]);
+        assert.deepEqual([0, 1, 2].map(y => h.world.read([0, y, 0])), ['stone', 'oak_planks', 'stone_bricks']);
+        assert.deepEqual(Object.keys(h.run().finishVotes), ['entry']);
         assert.equal(h.run().blueprintVersion, 1, '全部完工后汇总出参考蓝图');
-        assert.deepEqual(h.tasks().flatMap(task => task.handoff ? [task.to] : []), ['relay_2']);
+        assert.equal(h.seen.entry.find(context => context.lastInspection?.project).lastInspection.blueprint.total, 9);
+        assert.deepEqual(h.results.find(result => result.name === 'entry' && result.status === 'completed').site.solidLayers,
+            [-1, 0, 1, 2].map(y => ({ y, blocks: 3 })), '验收包含了保持完整的原地表和三层建筑');
+        assert([-1, 0, 1].every(x => h.world.read([x, -1, 0]) === 'stone' && !h.world.authors.has(key([x, -1, 0]))));
         assert.deepEqual(h.errors, []);
-    } finally { h.close(); }
+    } finally { release(); h.close(); }
+}
+
+// Legacy shared acceptance is still available to custom multi-finisher teams.
+function multiFinisherTeam() {
+    const spec = TEAM_PRESETS.handoff(['entry', 'relay_1', 'relay_2']);
+    spec.agents.entry.role = 'custom';
+    for (const agent of Object.values(spec.agents)) agent.permissions = { allow: ['*'], deny: [], finishGate: true };
+    return spec;
 }
 
 // D. 末棒直接 finish，且此时还有成员没交付：finish 自动结算末棒自己的任务并先投一票；
 //    之后才交付的成员不必等新的通知，交付当场转入验收表态，入口最后收票。
 {
-    const spec = TEAM_PRESETS.handoff(['entry', 'relay_1', 'relay_2']);
+    const spec = multiFinisherTeam();
     let release;
     const gate = new Promise(resolve => { release = resolve; });
     const h = harness(spec, {
@@ -501,10 +542,54 @@ function callEvents(h) {
     } finally { h.close(); }
 }
 
+{
+    const spec = TEAM_PRESETS.router();
+    spec.benchmarkSites = [{ origin: [0, 0, 0], region: { min: [0, 0, 0], max: [50, 5, 2] } }];
+    const gate = { key: 'gate', recipient: 'builder_1', description: '只建石砖门楼', success: '检查石砖门楼',
+        scope: { region: { min: [0, 0, 0], max: [2, 3, 0] } } };
+    const path = { key: 'path', recipient: 'builder_2', description: '只铺东侧步道', success: '检查步道路面',
+        scope: { region: region(40, 42) } };
+    const overall = '建造包含门楼和东侧步道的庭院';
+    let designCalls = 0;
+    const h = harness(spec, {
+        router: { decide: entry([gate, path], '庭院验收通过', { staggered: true }) },
+        builder_1: builder(() => ++designCalls === 1 ? {
+            ...row('stone_bricks', -1, 1),
+            shapes: [{ kind: 'point', part: 'unsupported', at: [0, 2, 0], block: 'stone_bricks' }]
+        } : row('stone_bricks', -1, 1)),
+        builder_2: builder(() => row('oak_planks', -1, 1)),
+        builder_3: builder(() => { throw new Error('unused Builder must not design'); }),
+        builder_4: builder(() => { throw new Error('unused Builder must not design'); })
+    }, { onResult: (result, h) => {
+        if (result.name === 'builder_1' && result.status === 'completed') {
+            assert.equal(h.tasks().length, 1, 'first Builder completes before the second task is registered');
+            const at = [43, 0, 0];
+            const outside = { ...path, key: 'outside', runId: h.run().id, scope: { region: { min: at, max: [51, 0, 0] } } };
+            assert.throws(() => h.call('router', 'delegate', outside), /园内工位/);
+            const overlap = { ...path, key: 'overlap', runId: h.run().id, scope: gate.scope };
+            assert.throws(() => h.call('router', 'delegate', overlap), /施工段重叠/);
+        }
+    } });
+    try {
+        h.start(overall);
+        await h.until(() => h.run()?.status === 'completed', 'Router serial dispatch and project acceptance');
+        assert.equal(designCalls, 2, 'floating design is repaired before any construction');
+        assert.equal(h.world.read([1, 2, 0]), 'air');
+        assert(h.seen.builder_1.every(context => context.ORIGINAL_GOAL === gate.description && context.TEAM_GOAL === overall));
+        assert(h.seen.builder_2.every(context => context.ORIGINAL_GOAL === path.description && context.TEAM_GOAL === overall));
+        assert.deepEqual(h.seen.builder_2[0].origin, [41, 0, 0], 'remote segments start at their own local origin');
+        assert.deepEqual(h.tasks().map(task => task.status), ['completed', 'completed']);
+        assert.deepEqual([0, 1, 2].map(x => material(h, x)), Array(3).fill('stone_bricks'));
+        assert.deepEqual([40, 41, 42].map(x => material(h, x)), Array(3).fill('oak_planks'));
+        assert.equal(h.run().blueprintVersion, 2, 'both components are available for project acceptance');
+        assert.deepEqual(h.errors, []);
+    } finally { h.close(); }
+}
+
 // C. 超时兜底：有人被通知后不表态。其余 finishGate 成员都提交后工程仍在等待，
 //    超过期限后未表态者视为弃权，工程以兜底结论结束。
 {
-    const spec = TEAM_PRESETS.handoff(['entry', 'relay_1', 'relay_2']);
+    const spec = multiFinisherTeam();
     const h = harness(spec, {
         entry: { design: () => { throw new Error('入口不设计'); }, decide: entry([
             { key: 'solo', recipient: 'relay_1', description: '铺 x=0..3', success: 'x=0..3 全部为石头', scope: { region: region(0, 3) } }
