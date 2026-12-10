@@ -256,10 +256,12 @@ export function validateBenchmarkBlueprint(blueprint, world, site, blueprintOrig
                 let requirement;
                 const [beastLong,beastShort]=task.minimumFootprint??[40,20];
                 const minimumBase=task.minimumBase??29;
+                const minimumBaseWidth=task.minimumBaseWidth??15;
                 if(task.id==='T02' && (Math.max(size[0],size[2])<beastLong || Math.min(size[0],size[2])<beastShort ||
                     Math.max(size[0],size[2])<1.5*Math.min(size[0],size[2])))
-                    requirement='卧姿巨兽长边至少'+beastLong+'、短边至少'+beastShort+'，长短边比至少1.5';
-                if(task.id==='T03' && (top<20||base[0]<15)) requirement='守卫最高点至少20格，贴地基座东西宽至少15格';
+                    requirement=(task.title?.replace(/^可进入的/,'')??'卧姿巨兽')+'长边至少'+beastLong+'、短边至少'+beastShort+'，长短边比至少1.5';
+                if(task.id==='T03' && (top<20||base[0]<minimumBaseWidth))
+                    requirement='守卫最高点至少20格，贴地基座东西宽至少'+minimumBaseWidth+'格';
                 if(task.id==='T04' && Math.max(...size)<28) requirement='雕塑至少一个轴跨度28格';
                 if(task.id==='T05') for(const district of group.districts) {
                     if(assignedRegion&&!contains(assignedRegion,toWorld(district.min,origin))) continue;

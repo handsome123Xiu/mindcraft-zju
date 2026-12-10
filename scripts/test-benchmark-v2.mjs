@@ -321,6 +321,12 @@ assert.deepEqual(trialBounds({...getTask('T03'),layout:PARK_LAYOUT_VERSION},'pip
 assert.match(taskPrompt(compactT06,base,'pipeline'),/27×27格.*9×9露天内庭.*至少10格.*5×5/);
 assert.match(taskPrompt(legacyT06,base,'pipeline'),/29×29格.*9×9露天内庭/);
 assert.match(taskPrompt(compactT02,base,'pipeline'),/至少36格.*至少18格/);
+const originalT02=getTask('T02','parks-v6');
+assert.deepEqual(getTask('T02'),{...originalT02,
+    title:originalT02.title.replace('卧姿巨兽','狮身人面像'),
+    brief:originalT02.brief.replace('卧姿巨兽','狮身人面像'),
+});
+assert.match(judgeCompletionItems(compactT02,{},{},{dimensionsXYZ:[36,11,18]})[0].text,/只判断截图中的主体是否可辨认为狮身人面像。$/);
 for(const preset of PRESETS) {
     assert.equal(benchmarkSpec(preset,compactT02,base).blockLimit,2500);
     assert.equal(benchmarkSpec(preset,compactT06,base).blockLimit,2500);
@@ -451,6 +457,44 @@ assert.equal(design.benchmarkSites.length,2);
 assert.equal(benchmarkSpec('parallel',compactT05,base).blueprintMode,undefined);
 
 const testTask={...getTask('T03'),layout:PARK_LAYOUT_VERSION};
+assert.match(taskPrompt(testTask,base,'router'),/贴地基座居中，宽至少10格/);
+assert.match(testTask.criteria.find(({id})=>id==='S1').text,/宽至少10格/);
+assert.doesNotMatch(taskPrompt(testTask,base,'router'),/玻璃|石英/);
+assert.match(taskPrompt(testTask,base,'router'),/退台.*双腿.*肩部.*盔冠/);
+const guardianShapes = [
+    {kind:'box',min:[-5,0,-4],max:[4,0,4]},
+    {kind:'box',min:[-4,1,-3],max:[3,1,3]},
+    {kind:'box',min:[-4,2,-1],max:[-2,8,1]},
+    {kind:'box',min:[2,2,-1],max:[4,8,1]},
+    {kind:'box',min:[-5,9,-1],max:[5,15,1]},
+    {kind:'box',min:[-1,16,-1],max:[1,16,1]},
+    {kind:'box',min:[-2,17,-1],max:[2,19,1]},
+];
+const guardianBlueprint = (shapes,block) => compileBlueprint({
+    shapes:shapes.map(shape=>({...shape,block})),
+},firstLayer);
+const guardianWorld = (shapes,block) => siteWorld(guardianBlueprint(shapes,block));
+const guardSite={task:testTask,taskId:'T03',preset:'router',origin:base};
+const narrowGuardian = guardianShapes.map((shape,i)=>i===0 ? {...shape,min:[-4,0,-4]} : shape);
+assert.doesNotThrow(()=>validateBenchmarkBlueprint(guardianBlueprint(guardianShapes,'sandstone'),floorBlock,guardSite,firstLayer));
+assert.throws(()=>validateBenchmarkBlueprint(guardianBlueprint(narrowGuardian,'sandstone'),floorBlock,guardSite,firstLayer),
+    error=>error.code==='BENCHMARK_TASK_GEOMETRY' && /东西宽至少10格/.test(error.message));
+assert.equal(evaluateWorld(testTask,'router',baseline,guardianWorld(narrowGuardian,'sandstone'),0).checks.S1,0);
+for(const block of ['sandstone','quartz_block']) {
+    const world = guardianWorld(guardianShapes,block);
+    const rules = evaluateWorld(testTask,'router',baseline,world,0);
+    assert.equal(rules.checks.S1,1);
+    assert.equal(rules.checks.S2,null,'a plausible connected silhouette goes to the visual judge with either material');
+    assert.equal(rules.checks.S3,1);
+    assert.deepEqual(completionMeasurements({world,rules}).guardianGeometry,
+        {terracedBase:true,legGap:true,joinedLegs:true,shouldersAndNeck:true});
+}
+const solidGuardian = guardianWorld([{kind:'box',min:[-7,0,-4],max:[7,19,4]}],'quartz_block');
+const solidRules = evaluateWorld(testTask,'router',baseline,solidGuardian,0);
+assert.equal(solidRules.checks.S1,0,'a plain full-height prism has no stepped base');
+assert.equal(solidRules.checks.S2,0,'quartz cannot substitute for a guardian silhouette');
+const disconnectedGuardian = guardianWorld(guardianShapes.map((shape,i)=>i===4 ? {...shape,min:[-5,10,-1]} : shape),'sandstone');
+assert.equal(evaluateWorld(testTask,'router',baseline,disconnectedGuardian,0).guardianGeometry.joinedLegs,false);
 const testOrigin=sharedBlueprintOrigin(testTask,base);
 const testSite={task:testTask,taskId:'T03',preset:'swarm',origin:base};
 const localPiece=compileBlueprint({shapes:[{kind:'point',at:[-8,0,4],block:'stone'}]},testOrigin);

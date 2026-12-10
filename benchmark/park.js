@@ -1,7 +1,7 @@
 import { PARK, compactParkBounds, compactPlot, matrixPlot, parkBounds } from './plots.js';
 import { EXHIBIT_ORDER, PLOT, PRESETS, TASKS, siteCenter, siteLayout } from './tasks.js';
 
-const names = ['阶梯金字塔','卧姿巨兽','光影守卫','抽象雕塑','三座小雕像','内庭金字塔'];
+const names = ['阶梯金字塔','狮身人面像','光影守卫','抽象雕塑','三座小雕像','内庭金字塔'];
 const rows = ['流水线','中心化','路由','竞争','投票','对等协作','接力','共享黑板','群体独立协作','并行'];
 const publicCells = ['公园总图','任务导览墙','西入口广场','东入口广场','批次成绩墙','休息观景区'];
 const style = 'minecraft:';

@@ -72,6 +72,48 @@ function grounded(cells, at) {
     }
     return remaining.size === 0;
 }
+function measureGuardian(cells) {
+    const blocks = cells.filter(solid);
+    const occupied = new Set(blocks.map(({pos})=>key(pos)));
+    const levels = new Map();
+    for (const {pos:[x,y,z]} of blocks) {
+        const row = levels.get(y) ?? { y, xs: new Set(), minZ: z, maxZ: z };
+        row.xs.add(x);
+        row.minZ = Math.min(row.minZ,z);
+        row.maxZ = Math.max(row.maxZ,z);
+        levels.set(y,row);
+    }
+    const rows = [...levels.values()].sort((a,b)=>a.y-b.y).map(row=>{
+        const xs = [...row.xs].sort((a,b)=>a-b);
+        const gaps = xs.slice(1).flatMap((x,i)=>x>xs[i]+1?[[xs[i],x]]:[]);
+        return {...row, minX:xs[0], maxX:xs.at(-1), width:xs.at(-1)-xs[0]+1, gaps};
+    });
+    const base = rows[0];
+    const split = rows.findIndex((row,i)=>i>0 && row.gaps.length);
+    // A terrace is an inset solid span below the leg gap. Compare only consecutive lower layers.
+    const terracedBase = base?.y===1 && rows.slice(1,split<0 ? rows.length : split).some((row,i)=>{
+        const below = rows[i];
+        return row.y===below.y+1 && !row.gaps.length && !below.gaps.length &&
+            row.minX>=below.minX && row.maxX<=below.maxX && row.minZ>=below.minZ && row.maxZ<=below.maxZ &&
+            (row.width<below.width || row.maxZ-row.minZ<below.maxZ-below.minZ);
+    });
+    let joinedLegs = false, shouldersAndNeck = false;
+    for (const row of rows.slice(1)) for (const [left,right] of row.gaps) {
+        const higher = rows.filter(upper=>upper.y>row.y);
+        const shoulderProfile = higher.some(shoulder=>shoulder.minX<=left && shoulder.maxX>=right && !shoulder.gaps.length &&
+            higher.some(neck=>neck.y>shoulder.y && neck.minX>shoulder.minX && neck.maxX<shoulder.maxX && !neck.gaps.length &&
+                higher.some(head=>head.y>neck.y && head.width>neck.width)));
+        if (joinedLegs && !shoulderProfile) continue;
+        // A 3-D path joins the two visible legs above the gap, excluding shortcuts through the pedestal.
+        const joined = blocks.some(({pos})=>pos[0]===left && pos[1]===row.y &&
+            pathBetween(pos, p=>p[0]===right && p[1]===row.y, p=>neighbors.map(step=>add(p,step)),
+                p=>p[1]>=row.y && occupied.has(key(p))));
+        joinedLegs ||= joined;
+        shouldersAndNeck ||= joined && shoulderProfile;
+        if (shouldersAndNeck) return {terracedBase:Boolean(terracedBase),legGap:true,joinedLegs,shouldersAndNeck};
+    }
+    return {terracedBase:Boolean(terracedBase),legGap:split>=0,joinedLegs,shouldersAndNeck};
+}
 const quartzOrGlass = (name) => /glass|quartz/.test(name);
 const emitsLight = (name) => /^(?:sea_lantern|glowstone|shroomlight|ochre_froglight|verdant_froglight|pearlescent_froglight|lantern|soul_lantern|end_rod|redstone_lamp)$/.test(name);
 const rectDistance = (pos, min, max) =>
@@ -180,6 +222,7 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
     const siteIntact = surfaceUnchanged && changed.every((c) => layout.some((site) =>
         site.districts.some((district) => contains(district,c.pos))));
     const routes = [];
+    let guardianGeometry;
     const checks = Object.fromEntries(task.criteria.map(({id}) => [id,null]));
     const plan = (id, path, exact = true) => {
         if (!path?.length) return false;
@@ -197,6 +240,7 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
         checks, routes, group: group?.bounds ?? null,
         builtBlocks: selected.length,
         worldSignature: worldSignature(world),
+        ...(guardianGeometry ? {guardianGeometry} : {}),
         ...extra,
     });
     if (!group || !selected.length) return finish({ artifact: !group ? changed.length > 0 : false });
@@ -236,12 +280,15 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
             const span = base.map(({pos}) => pos[axis]-offset);
             return span.length && Math.abs(Math.min(...span)+Math.max(...span)) <= 1;
         };
-        const primaryCount = selected.filter((c) => quartzOrGlass(c.block)).length;
         const light = new Set(selected.filter((c) => emitsLight(c.block) && c.properties?.lit !== false).map((c) => key(c.pos)));
+        if(task.subject==='standing_guardian') guardianGeometry=measureGuardian(selected);
         checks.S1 = Number(Boolean(isCentered(0,cx) && isCentered(2,cz)
-            && (!large || new Set(base.map(c=>c.pos[0])).size >= 15)
-            && base.every((c) => contains(region(cx,cz,large?10:6),c.pos))));
-        checks.S2 = primaryCount > selected.length/2 ? null : 0;
+            && (!large || new Set(base.map(c=>c.pos[0])).size >= (task.minimumBaseWidth??15))
+            && base.every((c) => contains(region(cx,cz,large?10:6),c.pos))
+            && (!guardianGeometry || guardianGeometry.terracedBase)));
+        checks.S2 = guardianGeometry
+            ? (guardianGeometry.shouldersAndNeck && grounded(selected.filter(solid),at) ? null : 0)
+            : (selected.filter(c=>quartzOrGlass(c.block)).length>selected.length/2 ? null : 0);
         checks.S3 = Number(blockHeight(selected) >= (large?20:8));
         checks.S4 = [...light].some((s) => neighbors.some((step) =>
             light.has(key(add(s.split(',').map(Number),step))))) ? null : 0;

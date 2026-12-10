@@ -111,7 +111,7 @@ const previousTasks = [
     },
 ];
 
-export const TASKS=previousTasks.map(task=>{
+const scaledTasks=previousTasks.map(task=>{
     if(task.id==='T02') {
         const [long,short]=beastFootprint;
         const dimensions=text=>text.replace('40格',long+'格').replace('20格',short+'格');
@@ -129,10 +129,30 @@ export const TASKS=previousTasks.map(task=>{
     return task;
 });
 
+export const TASKS=scaledTasks.map(task=>{
+    if(task.id==='T02') return {...task,
+        title:task.title.replace('卧姿巨兽','狮身人面像'),
+        brief:task.brief.replace('卧姿巨兽','狮身人面像'),
+    };
+    if(task.id==='T03') {
+        const minimumBaseWidth=10;
+        return {...task,subject:'standing_guardian',minimumBaseWidth,
+            brief:'建一座朝南、可辨认的立姿守卫雕塑。贴地基座居中，宽至少'+minimumBaseWidth+'格，完整落在工位中心东西与南北各10格内。基座需要有清晰的退台或收分。'
+                +'守卫由两条分开的腿支撑，双腿之间留有从正面可见的空隙。上方通过横向构件连接到躯干，肩部向左右展开。头部与肩部之间有可辨认的收窄，头顶设有清晰的盔冠轮廓。雕塑最高点距地表至少20格，沿雕塑外轮廓布置连续可见的发光带。'
+                +'材料、姿态细节和发光带走向自选。距工位中心14格的方形地面环线保持两格净空，访客可以步行到达四个方向的观赏点。',
+            criteria:structural([
+                '基座贴地、居中、宽至少'+minimumBaseWidth+'格且在规定范围，有可辨认的退台或收分',
+                '从南面可辨认为立姿守卫，能看到双腿留空、横向连接到躯干、向两侧展开的肩部、收窄的颈部和头顶盔冠',
+                ...task.criteria.slice(2,6).map(({text})=>text),
+            ])};
+    }
+    return task;
+});
+
 export function getTask(id,layout=PARK_LAYOUT_VERSION) {
     const shared = hasSharedSeparators(layout);
     const packed = [PACKED_PARK_LAYOUT,WIDE_PARK_LAYOUT,PARK_LAYOUT_VERSION].includes(layout);
-    const task = (shared && (packed || id !== 'T05') ? TASKS : previousTasks)
+    const task = (layout===PARK_LAYOUT_VERSION ? TASKS : shared && (packed || id !== 'T05') ? scaledTasks : previousTasks)
         .find(item => item.id === id);
     if (!task) throw new Error('未知题目 ' + id);
     const copy = structuredClone(task);
