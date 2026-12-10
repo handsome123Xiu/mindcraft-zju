@@ -34,7 +34,33 @@ export function nativeFunctions(actionNames, toolNames, toolSchemas = TOOL_SCHEM
     return functions;
 }
 
-export function extractNativeActions(response, functions) {
+// 原生函数调用的 arguments 也是模型生成的，同样会多写或少写一个闭合符：
+// run 50d8f16e 里 update_plan 出现过"步骤对象提前闭合把 status 挤到数组层"和
+// "末尾多一个 }"两种形态，9 条决策里 2 条因此整轮作废。文本协议有括号容错，
+// 原生路径此前没有。这里只在能确定修复时修：
+//   • 候选 = 删掉任意一个 }，或末尾补一个 }（都是单字符改动）；
+//   • 候选必须同时通过 JSON.parse 和该函数的 schema；
+//   • 只有唯一一个候选成立才采用——多种修法都能通过时无法判断模型本意，保持拒绝。
+export function repairNativeArguments(raw, schema, validate = validateSchema) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const candidates = [];
+    for (let index = 0; index < raw.length; index++) {
+        if (raw[index] === '}') candidates.push(raw.slice(0, index) + raw.slice(index + 1));
+    }
+    candidates.push(raw + '}');
+    const accepted = [];
+    for (const candidate of candidates) {
+        if (accepted.includes(candidate)) continue;
+        let value;
+        try { value = JSON.parse(candidate); } catch { continue; }
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+        try { validate(value, schema, 'args', 'INVALID_ARGUMENT'); } catch { continue; }
+        accepted.push(candidate);
+    }
+    return accepted.length === 1 ? accepted[0] : null;
+}
+
+export function extractNativeActions(response, functions, notes = null) {
     const calls = (response.output ?? []).filter(item => item.type === 'function_call');
     const rawResponse = JSON.stringify(calls.map(({ name, arguments: args }) => ({ name, arguments: args })));
     try {
@@ -42,18 +68,29 @@ export function extractNativeActions(response, functions) {
         if (!calls.length || calls.length > 32 || (response.output ?? []).some(item => item.type === 'custom_tool_call')) {
             throw protocolError('$', '需要 1–32 个已提供的原生函数调用；文本不是函数调用', functions.map(fn => fn.name));
         }
+        const repaired = [];
         const actions = calls.map((call, index) => {
             const fn = functions.find(fn => fn.name === call.name);
             if (!fn) throw protocolError(`calls[${index}].name`, '当前角色或阶段没有此函数', functions.map(fn => fn.name));
             if (call.status && call.status !== 'completed') throw protocolError(`calls[${index}]`, '函数调用尚未完成', 'completed');
             let args;
             try { args = JSON.parse(call.arguments); }
-            catch { throw protocolError(`calls[${index}].arguments`, '函数参数必须是一个完整 JSON 对象', fn.parameters); }
+            catch {
+                const fixed = repairNativeArguments(call.arguments, fn.parameters);
+                if (fixed == null) throw protocolError(`calls[${index}].arguments`, '函数参数必须是一个完整 JSON 对象', fn.parameters);
+                args = JSON.parse(fixed);
+                repaired.push(call.name);
+            }
             validateSchema(args, fn.parameters, `calls[${index}].arguments`, 'INVALID_ARGUMENT');
             if (Object.hasOwn(TOOL_SCHEMAS, call.name)) return { action: 'tool', name: call.name, args };
             if (call.name === 'design_blueprint') return { action: 'skill', name: call.name, args };
             return { ...args, action: call.name };
         });
+        if (repaired.length && notes) {
+            notes.warnings ??= [];
+            notes.warnings.push('原生函数调用参数多/少一个闭合符，已修正后执行：' + repaired.join('、') +
+                '。下一次请提交完整的 JSON 参数（每个对象只闭合自己）。');
+        }
         let decision = actions[0];
         if (actions.length > 1) {
             if (actions.some(action => !['tool', 'update_plan'].includes(action.action))) {

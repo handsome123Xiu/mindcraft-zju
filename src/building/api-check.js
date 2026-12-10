@@ -53,6 +53,9 @@ export async function checkApiConnection({ model, report, signal, timeoutMs = 60
             Promise.resolve().then(async () => {
                 // Only retry explicit transient gateway failures. Configuration,
                 // authentication and malformed replies need a different remedy.
+                // This loop owns the retries: the adapter must not add its own
+                // (it would also retry 429, which here means quota, and the
+                // overall deadline covers the waits).
                 for (let attempt = 1; attempt <= 3; attempt++) {
                     checkSignal.throwIfAborted();
                     let attemptUsageReceived = false;
@@ -60,13 +63,13 @@ export async function checkApiConnection({ model, report, signal, timeoutMs = 60
                     try {
                         return await model.sendRequest([{ role: 'user', content: 'Test the API connection. Reply exactly with {"status":"ok"}.' }],
                             'This is a connection test, not a Minecraft task. Output only the JSON object {"status":"ok"}. Do not use tools or add explanations.',
-                            null, { signal: checkSignal, runId, purpose: 'startup', onUsage(usage) {
-                                if (finished || attemptUsageReceived) return;
-                                attemptUsageReceived = true;
-                                usageReceived = true;
-                                usageCount++;
-                                addTokenUsage(tokenUsage, usage);
-                            } });
+                            null, { signal: checkSignal, runId, purpose: 'startup', retry: false, onUsage(usage) {
+                            if (finished || attemptUsageReceived) return;
+                            attemptUsageReceived = true;
+                            usageReceived = true;
+                            usageCount++;
+                            addTokenUsage(tokenUsage, usage);
+                        } });
                     } catch (error) {
                         checkSignal.throwIfAborted();
                         if (error?.code !== 'API_HTTP_ERROR' || ![502, 503, 504].includes(error.httpStatus) || attempt === 3) throw error;

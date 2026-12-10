@@ -74,10 +74,10 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn, wor
                 }
                 const previous = runtime.snapshot().runs.filter(run => run.status === 'active').at(-1);
                 if (previous) {
-                    const topology = value => JSON.stringify({ entry: entryAgent(value), coordination: value.coordination, blueprintMode: value.blueprintMode, modules: value.modules,
+                    const topology = value => JSON.stringify({ entry: entryAgent(value), coordination: value.coordination, blueprintMode: value.blueprintMode, consensus: value.consensus, modules: value.modules,
                         agents: Object.entries(value.agents).map(([name, node]) => [name, node.role, JSON.stringify(node.permissions ?? null), node.instructions ?? '', node.taskReportTo ?? null, node.taskAfter ?? null, node.taskAcceptanceTo ?? null]).sort(),
                         edges: (value.edges ?? []).map(edge => JSON.stringify([[edge.from, edge.to].sort(), edge.description ?? '', edge.label ?? '', edge.note ?? ''])).sort() });
-                    if (topology(refreshSwarmInstructions(previous.spec)) !== topology(spec)) throw new Error('恢复旧工程需要原成员和连线；如需使用新结构，请选择“保存并开始新测试”');
+                    if (topology(refreshSwarmInstructions(previous.spec)) !== topology(spec)) throw new Error('恢复旧工程需要原成员、连线和协作规则；如需使用新结构，请选择“保存并开始新测试”');
                 }
                 const transcript = createTeamTranscript({ snapshot: () => runtime.snapshot(), log,
                     notify: settings.chat_ingame ? (actor, text) => {

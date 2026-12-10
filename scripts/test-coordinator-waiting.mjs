@@ -23,6 +23,11 @@ for (const preset of ['centralized','peers']) for (const mode of ['polling', 'qu
     ] }, [0,0,0]) };
     call('lead', 'open_run', { id: 'wait-run', request: 'two cakes', owner: 'tester', origin: [0,0,0], dimension: 'overworld' });
     call('lead', 'publish', { runId: 'wait-run', previousVersion: 0, assignment, design: { origin: [0,0,0] } });
+    // 平等协商：派工前全组必须同意（提案发全组 → 每位成员【同意】）。
+    if (preset === 'peers') {
+        call('lead', 'message', { runId: 'wait-run', text: '提案：a 建 part-1，b 建 part-2' });
+        for (const name of ['a', 'b']) call(name, 'message', { runId: 'wait-run', recipient: 'lead', text: '【同意】' });
+    }
     let first;
     for (const [i, name] of ['a', 'b'].entries()) {
         const delegated = call('lead', 'delegate', { runId: 'wait-run', blueprintVersion: 1, key: name, recipient: name,

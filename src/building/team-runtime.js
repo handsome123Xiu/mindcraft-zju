@@ -3,7 +3,8 @@ import { blackboardEnabled, blackboardPermission, boardFor, boardDigest } from '
 import { handleBlackboardRequest } from './blackboard-runtime.js';
 import { isDeepStrictEqual } from 'node:util';
 import { openTeamStore } from './team-store.js';
-import { validateTeamSpec, capabilities, actionAllowed, edgeAllows, isReadOnlyFinisher } from './team-state.js';
+import { validateTeamSpec, capabilities, actionAllowed, edgeAllows, isReadOnlyFinisher,
+    requiresUnanimousConsensus, consentOf, consentProgress } from './team-state.js';
 export { edgeAllows } from './team-state.js';
 import { checklistParts } from './checklist.js';
 import { bounds, coordinates } from './blueprint.js';
@@ -151,6 +152,18 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
     const taskRun = (run, task) => task?.site || task?.assignment || task?.localBlueprint ? { ...run, origin: task.site?.origin ?? task.localOrigin ?? run.origin, assignment: task.assignment ?? null,
         design: task.design ?? null, blueprintVersion: task.blueprintVersion ?? 0 } : run;
     const runTasks = (state, run) => Object.values(state.tasks).filter(task => task.runId === run.id);
+    // 平等协商的征询对象：入口能直接联系到的成员。够不到的成员既收不到提案也无法回复，
+    // 把它们算进"全员"会让闸门永远无法通过（自定义画布删掉连线时尤其明显）。
+    const consensusMembers = run => Object.keys(run.spec.agents)
+        .filter(member => member !== run.root && edgeAllows(run.spec, run.root, member));
+    // 委托给自己没有执行者：任务语义要求 from 与 to 是两个主体（等待/汇报/依赖环都基于此）。
+    // 入口要自己施工走 claim_part，持任务的成员直接按 workScope 施工；这里给出可执行指路，
+    // 而不是笼统的"画布没有允许此委托的连线"（run 73e75f7a 入口为此试了两次）。
+    const rejectSelfDelegation = (name, recipient) => {
+        if (recipient !== name) return;
+        throw new Error('不能委托给自己：执行者就是你自己。要自己施工：入口（未持任务）先 claim_part 认领共享部件，' +
+            '再用 partId+assignmentVersion 放置；持任务的成员直接按 workScope 施工，不需要再委托。');
+    };
     const swarmMembers = run => Object.keys(run.spec.agents).filter(member => member !== run.root);
     const swarmContributionsReady = (run, tasks) => swarmMembers(run).every(member =>
         tasks.some(task => task.to === member && task.site && task.assignment && task.status === 'completed'));
@@ -255,6 +268,57 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
         run.blueprintVersion++; run.blueprintAt = now();
         return true;
     }
+    // 平等协商的协商记录。只在该范式下生效：
+    //   • 入口向全组发消息（收件人覆盖全体其他成员）= 开启新一轮提案，之前的表态作废；
+    //   • 成员回给入口的消息以【同意】/【反对】开头 = 表态，每轮只认第一次。
+    // 记在工程上而不是消息库里：消息被 ack 后就删除，事后无法据此判断协商是否完成。
+    // 入口点名发给某一位的消息不算新一轮提案（那是讨论，不是重新征求全组）。
+    function recordConsensus(state, run, from, recipients, messageText) {
+        if (!requiresUnanimousConsensus(run.spec)) return;
+        run.consensus ??= { round: 0, entry: run.root, responses: {} };
+        const everyoneElse = consensusMembers(run);
+        if (from === run.root) {
+            // 覆盖到每一位能联系的成员才算"发给全组"：只发给一两个人是讨论，不是征询。
+            const reached = recipients.filter(to => everyoneElse.includes(to));
+            if (everyoneElse.length && everyoneElse.every(member => reached.includes(member))) {
+                run.consensus.round++; run.consensus.at = now(); run.consensus.responses = {};
+            }
+        } else if (run.consensus.round > 0 && recipients.includes(run.root)) {
+            const stance = consentOf(messageText);
+            // 反对也算表态：闸门要能如实报告"谁反对"，而不是把反对者当成没回复。
+            if (stance) run.consensus.responses[from] ??= { stance, at: now() };
+        }
+    }
+    // 协商闸门：平等协商的讨论阶段（工程里还没有任何任务）里，入口第一次派工前，
+    // 全组必须已对最新一轮提案表态同意。run 9aafab0d 里入口只收到一位成员的同意就
+    // 给两位成员派了工，第三位成员从未收到提案、却被派了第二棒。
+    // 只拦入口：成员把自己范围内的活转交下一棒属于执行阶段，不受此限。
+    // 超时放行：入口等待队友的时限到了之后记录 timedOut，避免一位掉线的成员让工程永久卡死；
+    // 是否继续仍由入口向用户说明后决定。
+    // 运行时错误到工具层只剩 message 文本（console/team-supervisor.js 只传 error.message），
+    // 所以恢复指引必须写进文本本身，不能依赖 code/recovery 字段。
+    function assertConsensus(state, run, name) {
+        if (!requiresUnanimousConsensus(run.spec) || name !== run.root) return;
+        // 已经派过工 = 已离开讨论阶段。
+        if (runTasks(state, run).length) return;
+        run.consensus ??= { round: 0, entry: run.root, responses: {} };
+        const progress = consentProgress(run.consensus, consensusMembers(run), run.root);
+        if (progress.passed || run.consensus.timedOut) return;
+        const list = items => items.join('、');
+        if (!run.consensus.round) {
+            throw new Error('还不能派工：平等协商要求先把方案发给全组并取得全体成员同意，而本工程还没有向全组发过提案。' +
+                '下一步：用 send_message 不带 recipient 把方案（选址、规模、分工、先后关系）发给全组，' +
+                '等每位成员回复【同意】后再 delegate_task。');
+        }
+        const parts = [];
+        if (progress.objected.length) parts.push('反对：' + list(progress.objected));
+        if (progress.pending.length) parts.push('尚未同意：' + list(progress.pending));
+        throw new Error('还不能派工：平等协商要求全组同意后才能进入派工，第 ' + run.consensus.round + ' 轮提案尚未取得全体同意（' +
+            parts.join('；') + '）。已同意：' + (progress.agreed.length ? list(progress.agreed) : '无') + '。' +
+            (progress.objected.length
+                ? '下一步：读反对意见，修改方案后重新向全组发提案（不带 recipient 的 send_message），等全员回复【同意】再派工。'
+                : '下一步：单独调用 wait_for_user，reason 以【等队友】开头，等待其余成员表态；全员同意会自动唤醒你。'));
+    }
     const publicProposal = ({ scope, sourceToken, signature, ...proposal }) => ({ ...proposal, scope: scopeSummary(scope) });    function allocation(state, run) {
         if (!run.assignment || run.spec.blueprintMode === 'independent') return [];
         const owned = new Set();
@@ -284,6 +348,19 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
             taskId: task.id, status: task.status,
             partIds: task.partIds, summary: task.summary ?? task.reason ?? '', ...detail
         });
+        // blocked 结果额外给原委托者发一条**消息**：已完工的成员只对 message 事件开协调
+        // 回合（task_result 只会记录进上下文，不会叫醒它），而 handoff 链上"上一棒交出的
+        // 活被阻塞"正需要上一棒自己决定重派（run 862c309a：relay_3 的任务 blocked 后
+        // relay_1 睡过去，入口又只收到普通等待，整条链就此停住）。
+        // 入口自己派的活不发：入口已经收到 task_result 且有恢复提示，额外消息只是噪音。
+        if (kind === 'task_result' && task.status === 'blocked' && task.from && task.from !== task.to && task.from !== run.root) {
+            notify(state, run, task.to, task.from, 'message', {
+                text: '你交出的任务「' + (task.key ?? task.id.slice(0, 8)) + '」被 ' + task.to + ' 报告阻塞：' +
+                    String(task.reason ?? task.summary ?? '未说明原因').slice(0, 240) +
+                    '。请用 reassign_task 换一个能施工的成员（保留原范围和依赖），或核对现场后说明处理方式。',
+                context: { owner: run.owner, origin: run.origin, dimension: run.dimension, request: run.request }
+            });
+        }
     };
     function releaseTask(state, task) {
         for (const [id, claim] of Object.entries(state.claims)) if (claim.taskId === task.id) delete state.claims[id];
@@ -594,6 +671,10 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                             finishWaiting: finishHolders(run).filter(agent => !run.finishVotes[agent]),
                             finishDeadline: run.finishDeadline ?? null } : {}),
                         proposals: Object.values(state.proposals).filter(p => p.runId === run.id).map(publicProposal),
+                        // 平等协商：让入口每轮都看到本轮谁已同意、谁还没表态，而不是靠回忆聊天记录。
+                        ...(requiresUnanimousConsensus(run.spec) && name === run.root ? { consensus: {
+                            ...consentProgress(run.consensus, consensusMembers(run), run.root), timedOut: run.consensus?.timedOut === true,
+                            required: !runTasks(state, run).length } } : {}),
                         currentTask: task && taskForWorker(task),
                         paused: run.paused ?? false, blueprintVersion: view.blueprintVersion ?? 0, peers: Object.keys(run.spec.agents).map(peerState) };
                 }
@@ -609,11 +690,23 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     }
                     return { status: paused ? 'paused' : 'active' };
                 }
+                // 平等协商：入口等待队友表态的时限到了（team-client 计时）。记下超时，
+                // 协商闸门此后放行；是否继续派工仍由入口向用户说明后决定。
+                if (method === 'consensus_timeout') {
+                    const active = requireRun();
+                    if (active.root !== name) throw new Error('只有工程入口可以标记协商等待超时');
+                    if (!requiresUnanimousConsensus(active.spec)) return { status: 'ignored' };
+                    active.consensus ??= { round: 0, entry: active.root, responses: {} };
+                    if (active.consensus.timedOut) return { status: 'already_timed_out' };
+                    active.consensus.timedOut = true; active.consensus.timedOutAt = now();
+                    return { status: 'timed_out', ...consentProgress(active.consensus, consensusMembers(active), active.root) };
+                }
                 if (method === 'delegate_site') {
                     requireRun();
                     if (!independent || name !== run.root) throw new Error('只有独立蓝图工程的入口可以分配工地');
                     if (run.paused) throw new Error('团队工程已暂停');
                     const to = args.recipient;
+                    if (to === name) throw new Error('不能把工地分配给自己：独立蓝图工程的入口不施工，请分配给候选成员');
                     if (!edgeAllows(run.spec, name, to)) throw new Error('执行者需要与入口直连');
                     const region = bounds(args.region, '工地边界');
                     const origin = coordinates(args.origin, '施工原点');
@@ -783,6 +876,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         (run.assignment && run.blueprintSource !== 'aggregate'))) {
                         throw new Error('Router 只能由入口使用 scope.region 派发独立施工段');
                     }
+                    assertConsensus(state, run, name);
                     // 工程里没有任何蓝图：只能按范围委托，接收者自行设计并发布自己的局部蓝图。
                     // 只有完工后的汇总参考蓝图、且没有指定 partIds：同样按范围委托。
                     // 入口可以直接划范围；持任务的成员也可以把自己范围内的一块交给下一棒（接力）。
@@ -792,6 +886,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         const parent = name === run.root ? null : requireTask();
                         if (!parent && name !== run.root) throw new Error('局部蓝图委托只能由工程入口发起');
                         const recipient = args.recipient;
+                        rejectSelfDelegation(name, recipient);
                         if (!edgeAllows(run.spec, name, recipient)) throw new Error('画布没有允许此委托的连线');
                         if (!canWork(run.spec, recipient)) throw new Error('任务接收者需要施工或范围内委托权限');
                         if (recipient === run.root || (parent && (recipient === parent.to || ancestorOwns(state, parent, recipient)))) throw new Error('不能委托给正在等待它的上级任务执行者或工程入口');
@@ -876,6 +971,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                             ...(parent ? { currentTask: taskForWorker(parent) } : {}) };
                     }
                     if (args.blueprintVersion !== run.blueprintVersion) throw new Error('请先发布当前蓝图');
+                    rejectSelfDelegation(name, args.recipient);
                     if (!edgeAllows(run.spec, name, args.recipient)) throw new Error('画布没有允许此委托的连线');
                     if (!canWork(run.spec, args.recipient)) throw new Error('任务接收者需要施工或范围内委托权限');
                     const parent = name === run.root ? null : requireTask();
@@ -1178,6 +1274,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                     if (!task || task.runId !== run.id || (dispatcher(state, task) !== name && run.root !== name) ||
                         (!amendFinal && !['blocked', 'queued'].includes(task.status))) throw new Error('只能重派阻塞或排队中的自己的委托；已交付的末棒可纠正范围');
                     if (!canStartTask(state, run, task)) throw new Error('Router 只能重派当前等待交付的施工段');
+                    if (args.recipient === name) throw new Error('不能把任务重派给自己：自己施工直接按当前任务范围进行；入口要自己补剩余部分请先 claim_part 认领部件');
                     if (!edgeAllows(run.spec, name, args.recipient) || !canWork(run.spec, args.recipient)) throw new Error('目标没有可用的协作连线或施工能力');
                     if (args.recipient === run.root) throw new Error('不能重派给正在等待它的工程入口');
                     if (serialRouter && task.routerRetryExhausted) {
@@ -1241,7 +1338,9 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         notify(state, run, name, to, 'message', { text: text(args.text, '消息'),
                             context: { owner: run.owner, origin: run.origin, dimension: run.dimension, request: run.request } });
                     }
-                    return { status: 'delivered', delivered: recipients.length, channel: 'team-inbox' };
+                    recordConsensus(state, run, name, recipients, args.text);
+                    return { status: 'delivered', delivered: recipients.length, channel: 'team-inbox',
+                        ...(requiresUnanimousConsensus(run.spec) && name === run.root && run.consensus?.round ? { consensus: consentProgress(run.consensus, consensusMembers(run), run.root) } : {}) };
                 }
                 if (method === 'inbox') return state.messages.filter(m => m.to === name).slice(0, 50);
                 if (method === 'ack') { state.messages = state.messages.filter(m => m.to !== name || !args.ids?.includes(m.id)); return { status: 'ok' }; }

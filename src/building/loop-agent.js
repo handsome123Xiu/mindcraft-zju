@@ -10,7 +10,7 @@ import { createProgressTracker, failureFingerprint } from './progress.js';
 
 import { checklistParts, inspectPart } from './checklist.js';
 import { decisionInstructions, recentModelEvents, compactDecisionContext, actionStats } from './decision-context.js';
-import { roleOf, actionAllowed } from './team-state.js';
+import { roleOf, actionAllowed, requiresUnanimousConsensus } from './team-state.js';
 import { scopeSummary, taskScope } from './task-scope.js';
 import { markObservationsStale } from './observation-memory.js';
 import { createBlackboardBlueprintDesigner, leavePublishedBuildArea } from './blueprint-blackboard.js';
@@ -104,6 +104,9 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
             ...(job.teamContext?.parallelReview ? {parallelReview:job.teamContext.parallelReview} : {}),
             ...(job.teamContext?.handoff ? { handoff: job.teamContext.handoff } : {}),
             ...(job.teamContext?.swarm ? { swarm: job.teamContext.swarm } : {}),
+            // 平等协商：本轮谁已同意、谁还没表态。入口据此决定是派工还是继续等，
+            // 不必先撞一次闸门才知道缺谁。
+            ...(job.teamContext?.consensus ? { consensus: job.teamContext.consensus } : {}),
             // 紧凑任务视图：完整记录（长描述/凭据/scope）由 list_tasks 按需读取。
             tasks: (job.teamContext?.tasks ?? []).map(task => {
                 const view = { id: task.id, key: task.key, to: task.to, partIds: task.partIds, status: task.status,
@@ -444,7 +447,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                         (benchmarkNativeRecovery && invalidDecisions > 0 ?
                             '\nRECOVER THIS CALL: Select one function from the current function catalog and call it once. Its arguments must be one complete JSON object matching that function schema. Do not call a function from another phase. Read the result before calling another function.' : '');
                     const text = await countedModel.sendRequest(request.turns, instructions,
-                        null, { signal, runId: job.id, purpose: 'decision', nativeFunctions: request.nativeFunctions,
+                        null, { signal, runId: job.id, purpose: 'decision', nativeFunctions: request.nativeFunctions, notes,
                             contextMetrics: { ...request.contextMetrics, instructionsChars: instructions.length } });
                     signal.throwIfAborted();
                     // notes 带出协议容错的结果（被忽略的追加段、从 batch 拆出的
@@ -663,6 +666,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                         const reason = error.code === 'API_TIMEOUT' ? '模型请求等待 ' + Math.round(error.timeoutMs / 1000) +
                             ' 秒后超时，已保存进度。请检查 API 服务或推理配置，然后发送“继续”重试' :
                             '模型服务请求失败' + (error.httpStatus ? '（HTTP ' + error.httpStatus + '）' : '') +
+                            (error.retries ? '，已自动重试 ' + error.retries + ' 次仍失败' : '') +
                             '，已保存进度。请检查网络、额度或 API 配置，然后发送“继续”重试';
                         result = { status: 'paused', reason };
                     }
@@ -1042,6 +1046,35 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
         },
         status() { return active?.stop ? 'stopping' : job?.status ?? 'idle'; },
         placementProgress() { return active && !active.stop && job?.status === 'building' ? job.placementProgress : undefined; },
+        // 协调等待超时（team-client 计时）：记一条反馈并交由入口成员收尾。
+        // 计票结果由系统按预设规则确定性统计，入口成员据此公布结果、留证据并落实，
+        // 不再等未回复的成员。没有征集投票时只说明超时，怎么推进仍由它按预设判断。
+        noteCoordinationTimeout(tally) {
+            if (!job || active || job.status !== 'waiting_user' || job.teamTask || job.teamCoordination) return { ok: false };
+            const names = list => list.join('、');
+            let message;
+            if (tally) {
+                const received = Object.keys(tally.votes);
+                message = '【等队友超时】等待成员回复的时间已到，未回复的成员视为弃权，不再等待。' +
+                    '第 ' + tally.round + ' 轮征集投票计票（每位成员只计第一张有效票）：A ' + tally.counts.A + ' 票，B ' + tally.counts.B + ' 票' +
+                    (received.length ? '；已投票：' + names(received.map(name => name + '（' + tally.votes[name] + '）')) : '') +
+                    (tally.abstained?.length ? '；弃权：' + names(tally.abstained) : '') +
+                    (tally.silent.length ? '；未回复：' + names(tally.silent) : '') + '。' +
+                    (tally.winner ? tally.counts[tally.winner] + ' 的票数多，' + tally.winner + ' 胜出。' : '两案票数持平或无人投票，没有胜出选项。');
+            } else if (requiresUnanimousConsensus(team?.spec?.())) {
+                // 平等协商：超时后协商闸门放行（team-client 已向运行时标记），但"全员同意"
+                // 没有达成是事实，必须说清楚，由入口向用户说明后再决定是否派工。
+                const pending = (job.teamContext?.consensus?.pending ?? []).filter(member => member !== team.self);
+                message = '【等队友超时】等待队友表态的时间已到，第 ' + (job.teamContext?.consensus?.round ?? 0) + ' 轮提案没有取得全体同意。' +
+                    (pending.length ? '尚未同意：' + names(pending) + '。' : '') +
+                    '系统已解除派工限制，可以继续；派工前先用 send_message 向玩家说明哪些成员没有表态，再按已同意的方案登记任务。';
+            } else {
+                message = '【等队友超时】等待队友回复的时间已到，不再等待。请根据已收到的回复推进；' +
+                    '仍需要未回复成员的答复时，说明原因并重新安排。';
+            }
+            record('feedback', 'coordination_wait_timeout', {}, { status: 'received', message, tally: tally ?? null });
+            return { ok: true };
+        },
         summary() {
             if (!job) return '等待用户消息';
             const step = job.plan.steps.find(item => item.status !== 'done');

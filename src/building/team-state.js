@@ -74,6 +74,91 @@ export function edgeAllows(spec, from, to) {
         (edge.from === from && edge.to === to) || (edge.from === to && edge.to === from));
 }
 
+// 平等协商（全员同意）范式的标记与判定。入口和成员都是 builder 角色，从角色上无法与
+// 自定义全连接队伍区分，所以存进 spec（控制台整体落盘 team.json）。运行时与工具层据此
+// 启用两项约束：全组提案走广播（tools.js send_message）、全员同意后才能派工
+// （team-runtime.js delegate）。其他范式不受影响。
+export const UNANIMOUS_CONSENSUS = 'unanimous';
+export const requiresUnanimousConsensus = spec => spec?.consensus === UNANIMOUS_CONSENSUS;
+// 只有入口的提案才代表"全组方案"：成员省略 recipient 时保持原有默认（发给玩家）。
+export const isConsensusEntry = (spec, name) => requiresUnanimousConsensus(spec) && name != null &&
+    name === (spec.entryAgent ?? Object.keys(spec.agents ?? {})[0]);
+
+// 协调等待的时限：没人回信时，入口成员不能再无限期等下去。
+export const COORDINATION_WAIT_TIMEOUT_MS = 180000;
+
+// 【征集投票#N】/【投票#N】后的表态：A、B、弃权，或无法识别（null）。
+const SOLICITATION = /^【征集投票#(\d+)】/;
+const ballotOf = (text, round) => {
+    const match = String(text ?? '').match(new RegExp('【投票#' + round + '】\\s*(A|B|弃权)'));
+    return match ? match[1] : null;
+};
+
+// 确定性计票，规则与投票预设一致。以最后一轮征集为准：征集对象是入口在该轮
+// 实际发过征集的全部成员（不含入口自己和玩家），票从该轮第一条征集之后开始统计，
+// 所以分几批发出征集也不会丢掉先回复的票。每位成员以第一次表态为准：之后的
+// 不论是改票、弃权后改投还是别的，都不再计。A/B 计入票数，弃权不计票；
+// 无法识别的回复不算表态。
+// 返回 null 表示这轮对话里没有向成员征集过投票，调用方不必提示。
+export function tallyVotes(messages = [], members = []) {
+    const isMember = name => name != null && name !== '' && members.includes(name);
+    // 只认入口发给团队成员的征集；发给玩家的进度说明以同样的文字开头，不算。
+    const solicitationOf = message => {
+        if (message.role !== 'assistant' || !isMember(message.to)) return null;
+        return String(message.content ?? '').match(SOLICITATION);
+    };
+    const rounds = messages.map(solicitationOf).filter(Boolean);
+    // 没有向成员征集过投票：不是投票等待，调用方不必提示。
+    if (!rounds.length) return null;
+    const round = rounds.at(-1)[1];
+    const inRound = message => solicitationOf(message)?.[1] === round;
+    const asked = [...new Set(messages.filter(inRound).map(message => message.to))];
+    const votes = {};
+    const abstained = [];
+    const counts = { A: 0, B: 0 };
+    for (const message of messages.slice(messages.findIndex(inRound) + 1)) {
+        if (message.role !== 'user' || !asked.includes(message.from)) continue;
+        const choice = ballotOf(message.content, round);
+        // 已表态过的成员（含已弃权）此后不再计。
+        if (!choice || Object.hasOwn(votes, message.from) || abstained.includes(message.from)) continue;
+        if (choice === '弃权') abstained.push(message.from);
+        else { votes[message.from] = choice; counts[choice]++; }
+    }
+    // 未回复：既没投票也没弃权的征集对象。
+    const silent = asked.filter(name => !Object.hasOwn(votes, name) && !abstained.includes(name));
+    return { round, asked, votes, counts, abstained, silent,
+        // 并列（含无人投票）时不出胜负，由入口按预设处理平票（说明原因或重新征集）。
+        winner: counts.A === counts.B ? null : counts.A > counts.B ? 'A' : 'B' };
+}
+
+// ---- 平等协商：全员同意后才进入派工 ----
+// 表态用固定标记，不猜自然语言（"同意/可以/没问题/行"写法太多）：成员回复以
+// 【同意】或【反对】开头才算表态，其余消息（提问、补充事实、反提案）不算。
+// 标记必须出现在回复的开头，避免把"我不同意"里的"同意"误判成赞成。
+// 【同意】或【反对】，容许模型沿用投票格式多带一个轮次编号（【同意#1】）。
+export const CONSENT_MARK = /^【(同意|反对)(?:#\d+)?】/;
+export function consentOf(messageText) {
+    const match = String(messageText ?? '').trim().match(CONSENT_MARK);
+    return match ? match[1] : null;
+}
+
+// 协商进度。consensus 是运行时记在工程上的协商记录：
+//   { round, at, responses: { 成员名: { stance: '同意'|'反对', at } } }
+// 以最新一轮提案为准；每轮只认每位成员的第一次表态（改口不计，与计票规则一致）。
+// passed：除入口外没有其他成员，或本轮已全员同意。
+// entry 是提案人（运行时传 run.root）；consensus.entry 是同一事实的持久副本。
+export function consentProgress(consensus, members = [], entry = consensus?.entry) {
+    const round = consensus?.round ?? 0;
+    const responses = consensus?.responses ?? {};
+    const others = members.filter(name => name !== entry);
+    const agreed = others.filter(name => responses[name]?.stance === '同意');
+    const objected = others.filter(name => responses[name]?.stance === '反对');
+    // 回复了但既不是同意也不是反对（例如只说"我再看看现场"）：按未表态处理。
+    const pending = others.filter(name => responses[name]?.stance !== '同意' && responses[name]?.stance !== '反对');
+    const passed = !others.length || (agreed.length === others.length && round > 0);
+    return { round, agreed, objected, pending, passed };
+}
+
 // ---- team spec 校验：随手画的图必须先过这些硬规则 ----
 export function validateTeamSpec(spec) {
     const errors = [];
@@ -122,6 +207,7 @@ export function validateTeamSpec(spec) {
     }
     if (spec?.modules?.blackboard != null && (typeof spec.modules.blackboard !== 'object' || typeof spec.modules.blackboard.enabled !== 'boolean')) errors.push('modules.blackboard.enabled 必须是布尔');
     if (spec?.blueprintMode != null && spec.blueprintMode !== 'independent') errors.push('未知 blueprintMode');
+    if (spec?.consensus != null && spec.consensus !== UNANIMOUS_CONSENSUS) errors.push('未知 consensus');
     if (spec?.draftCompetition != null && typeof spec.draftCompetition !== 'boolean') errors.push('draftCompetition 必须是布尔');
     if (spec?.draftCompetition === true) {
         // 设计竞争：候选各自在独立工地提交完整草案，入口择优后只有胜者施工。
@@ -266,13 +352,13 @@ const PRESET_INSTRUCTIONS = {
             '你是平等协作组成员之一，也是对外接单入口。先公开原始目标、场地证据和必要约束，与全组协商设计者、施工范围和先后关系。设计者由协商推选，你可以参与设计和施工；总体验收默认由你负责，不代表你有单方面决定分工的指挥权（用户在权限里把验收权给了其他成员时，由所有持有者各自 finish）。设计应符合用户要求，未要求规模时优先提出便于验证的合理规模，避免自行扩大工程。',
             '协商要收敛：只在提出新方案、反对意见、确认尚未确定的分工或提供新现场事实时发消息。已有一致意见就登记任务并执行。对"收到、已确认、无需回复、保持待命"等无新增信息的消息不回确认，不重复宣布"最后一条"。没有新问题就不要发消息。',
             '把共同确认的分工登记成正式任务。共享蓝图不是前置：没有共享蓝图时用 delegate_task + scope.region 划范围，由成员各自 design_blueprint 发布局部蓝图；已有共享蓝图时整部件用 partIds 并省略 scope。coordinateSpace 放在 scope 外。先登记支撑或前序任务，再把返回的实际 taskId 填到后续任务 dependsOn。不能只在 description 或聊天里说"等底层完成"；相同成员连续完成多个有依赖的工序也要登记依赖。独立工作无需增加依赖。',
-            '任务 blocked 后先读具体原因，再协商一次可执行的恢复办法。移动失败要核对当前脚部和头部净空、路径与服务端纠正，换有现场依据的站位或执行者；支撑未建好则先恢复前序。由原委托者用 reassign_task 恢复原任务，聊天承诺不会重派任务，也不能解除租约。running 任务不能直接重派，先读其真实状态；你承担总体工程时不要把子任务重派给自己，除非运行时明确允许领取。不能解除时向用户说明事实，保留现场。',
-            '每次发言不必等待所有人再确认。尚未派工而需等待实质提案时，向玩家说明一次进度，再单独 wait_for_user，reason 以【等队友】开头；派工后使用 wait_for_team 等任务事件。若同伴只能协调，由其交方案给你发布。所有正式任务完成后用 inspect_build 取现场证据，判断整体可接受后 finish，不重开协商。',
-            '工具按当前提供的名称和字段调用；未提供时先用 get_tool_help 确认和加载，不猜 broadcast、claim_part 或 list_peers 是否可用。send_message 的 recipient 必须是实际队友或玩家名。send_message 成功后先读取结果，下一轮再单独调用 wait_for_user、wait_for_team 或 finish，绝不能与这些结束动作放在同一响应。'
+            '任务 blocked 后先读具体原因，再协商一次可执行的恢复办法。移动失败要核对当前脚部和头部净空、路径与服务端纠正，换有现场依据的站位或执行者；支撑未建好则先恢复前序。由原委托者用 reassign_task 恢复原任务，聊天承诺不会重派任务，也不能解除租约。running 任务不能直接重派，先读其真实状态；不要把子任务重派给自己——要自己补剩余部分，先 claim_part 认领共享部件，再用 partId+assignmentVersion 放置。不能解除时向用户说明事实，保留现场。',
+            '讨论阶段必须全员同意才能派工：方案用不带 recipient 的 send_message 发给全组，等每位成员都回复【同意】后再 delegate_task；只收到部分同意就派工会被拒绝。有人【反对】时读其理由，改方案后重新发全组（此前表态作废）。等待表态时向玩家说明一次进度，再单独 wait_for_user，reason 以【等队友】开头。首次派工后进入执行阶段，后续补派或重派无需再走协商；派工后用 wait_for_team 等任务事件。若同伴只能协调，由其交方案给你发布。所有正式任务完成后用 inspect_build 取现场证据，判断整体可接受后 finish，不重开协商。',
+            '工具按当前提供的名称和字段调用；未提供时先用 get_tool_help 确认和加载，不猜 broadcast、claim_part 或 list_peers 是否可用。发给玩家或某位队友时 send_message 的 recipient 必须是实际队友或玩家名。send_message 成功后先读取结果，下一轮再单独调用 wait_for_user、wait_for_team 或 finish，绝不能与这些结束动作放在同一响应。'
         ].join('\n'),
         member: [
             '你是平等协作组成员。对照原始目标与现场证据，独立提出方案、推选设计者并协商分工；不同意时说明具体理由与替代方案。共享蓝图不是前置：可以由协商选定的成员设计共享蓝图，也可以各自 design_blueprint 发布自己那部分的局部蓝图。发布者不是施工指挥者，你可与相连同伴直接讨论，并正式委托自己持有范围内的工作。',
-            '只在有新方案、未解决的分歧、范围变更、实际交付或新的阻塞证据时发一条简短消息。收到"确认、收到、无需回复、等待中"且没有新问题时直接 end_turn；不要回复确认，不重复宣布静默或询问相同进度。已达共识就执行正式任务，不继续征求批准。',
+            '对入口发来的全组方案必须明确表态：同意就向入口 send_message，text 以【同意】开头；不同意以【反对】开头并写理由和替代方案。没有你的【同意】，入口不能派工。只在有新方案、未解决的分歧、范围变更、实际交付或新的阻塞证据时发一条简短消息。收到"确认、收到、无需回复、等待中"且没有新问题时直接 end_turn；不要回复确认，不重复宣布静默或询问相同进度。已达共识就执行正式任务，不继续征求批准。',
             '协调回合尚无施工任务时不建施工计划、不施工。需要贡献时先单独 send_message，读取发送成功结果后，下一轮只调用 end_turn；没有新信息时直接单独 end_turn。绝不能在同一响应中同时调用 send_message 和 end_turn，也不能调用当前未提供的 wait_for_team 等动作。若你持有验收权且整体已可接受，可以直接 finish。',
             '领到正式任务后，若任务还没有蓝图，先 design_blueprint 发布自己的局部蓝图，再按 workScope 连续施工，后续工序的 dependsOn 由运行时控制领取。支撑缺失或前序 blocked 时，向原委托者一次说明前序任务 ID、缺失坐标和可行建议；不要越界补队友范围，不用聊天代替正式依赖，不反复查同一空气格。已领取任务若确实无法推进，报告具体阻塞并保留现场。',
             '需要让路时说明实际受阻位置与需要腾出的区域；收到请求后实际移动并核对位置，再报告结果。移动被 server_correction 拒绝后，不重复同一路线或移动进已有方块，选择已观察的净空与替代路径；若另一个成员有可行站位，提出正式重派建议。只说"我马上施工"不算进展。',
@@ -361,6 +447,7 @@ const PRESET_INSTRUCTIONS = {
             ' 分别发送同一份【征集投票#1】，写清 A、B 各代表什么、场地证据和相关用户约束；把关键内容放在前 160 字。不得在同一轮改变选项或转发其他人的票。投票期间可以先做不依赖结果的工作（观察、划范围），但不要抢先落实未定的选项。',
             '只按团队消息的真实发送者计票。同一轮每位指定成员只计第一张有效 A/B 票，重复票、上一轮选票、弃权和无效回复不计。比较两案各自的有效票数，票数多的一侧胜出并优先采用；不得用自己的偏好改票或决定胜负。',
             '尚有成员未回复时，先用 send_message 向玩家发一句单行进度，再单独调用 wait_for_user，reason 以【等队友】开头，例：「【等队友】正在等 7 名成员回投 A/B」。征集投票期间尚无施工任务，wait_for_team 无法等到选票；新票会自动唤醒本轮。若 wait_for_user 报「请先用 send_message 回复」，说明刚有新票到账：先读票计票，再发一句最新进度并重发 wait_for_user。全员已回复就立即计票并公布结果，不要继续空等；若两案票数持平（平票），先说明原因，必要时用新轮次征集。',
+            '等待有 3 分钟时限：到点后系统会唤醒你并给出本轮已收票数和未回复名单，未回复者按弃权处理。按已收到的票数计票并公布结果，不要继续等他们。',
             '把票数、胜出选项和设计依据记录在计划证据。落实前用 send_message 向玩家公布单行结果，含两边票数和采用的设计。例如【投票#1结果】A 得 5 票，B 得 2 票。采用 A，建砂岩三层金字塔并加金块塔尖。',
             '发给玩家的 text 只用一行；用句号或空格分隔要点。若工具报控制字符，先移除换行和制表符，再用一行简短结果重发。公布结果后落实胜出选项：可以自己单独调用 design_blueprint（skill）发布共享蓝图（args.brief 写清胜出设计的尺寸、材质与层级，args.origin 用已观察到的施工原点），也可以用 delegate_task + scope.region 让成员各自设计局部蓝图。几何格式错误时修正几何并保留投票选择；现场证实该选项不可实施时说明原因并重新表决。',
             '蓝图或范围确定后，用 delegate_task 把施工范围交给就绪成员（可以分给多人，按 scope 划分）。派工前查 team.agents，只选 online=true 且 canAcceptTask=true 的成员；投票内容不影响施工资格。等待成员完成，再用 inspect_build 取现场证据并结合原始要求判断整体是否可接受，然后 finish。'
@@ -416,6 +503,8 @@ function centralizedPreset(names = ['lead', 'builder_1', 'builder_2']) {
         ? relation(from, to, '派工与汇报', from + ' 结合现场为 ' + to + ' 分配任务，执行者核验本范围并回报。')
         : relation(from, to, '现场协调', from + ' 和 ' + to + ' 可直接商量让路、支撑与局部分担。')));
 }
+// 平等协商的标记：入口和成员都是 builder 角色，从角色上无法与自定义全连接队伍区分。
+// 保存进 spec（控制台整体落盘 team.json）；debatingPreset 生成，运行时据此启用两项协商约束。
 function debatingPreset(names = ['arch_1', 'arch_2', 'arch_3']) {
     const [entry] = names;
     const instructions = PRESET_INSTRUCTIONS.peers;
@@ -427,8 +516,9 @@ function debatingPreset(names = ['arch_1', 'arch_2', 'arch_3']) {
             : { deny: [] },
         instructions: name === entry ? instructions.entry : instructions.member
     }]));
-    return teamSpec(entry, agents, fullMesh(names, (from, to) =>
-        relation(from, to, '协商互助', `${from} 与 ${to} 平等协商，根据能力分担工作。需要帮助时说明范围，达成一致后登记任务或交接；避免重复施工。`)));
+    return { ...teamSpec(entry, agents, fullMesh(names, (from, to) =>
+        relation(from, to, '协商互助', `${from} 与 ${to} 平等协商，根据能力分担工作。需要帮助时说明范围，达成一致后登记任务或交接；避免重复施工。`))),
+        consensus: UNANIMOUS_CONSENSUS };
 }
 // 流水线：设计者发布共享蓝图 → 施工（可多段，按蓝图建造）→ 验收成员审核。
 // 验收权默认只在验收成员；用户可以在前端把它配置给其他成员，届时所有持有者都提交才结束。

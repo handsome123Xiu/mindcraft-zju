@@ -180,6 +180,22 @@ const track = createProgressTracker(job, { snapshot: () => world });
 assert(track({ action: 'tool', name: 'delegate_task' }, { taskId: 'new-task', status: 'queued' }).progressed);
 assert(!track({ action: 'tool', name: 'delegate_task' }, { taskId: 'new-task', status: 'queued' }).progressed, 'same retry is not progress');
 
+// 协商进展也算进展（run 50d8f16e：入口等成员【同意】期间被判空转并熔断，
+// 而两位成员同意已经到达）。自己的消息不算，别人表态/新团队事件才算。
+{
+    const consensusJob = { plan: { steps: [] }, events: [], placed: {}, removed: {}, teamEventRevision: 0,
+        teamContext: { tasks: [], proposals: [],
+            consensus: { round: 1, agreed: [], objected: [], pending: ['arch_2', 'arch_3'], passed: false } } };
+    const trackConsensus = createProgressTracker(consensusJob, { snapshot: () => ({}) });
+    const send = { action: 'tool', name: 'send_message' };
+    assert.equal(trackConsensus(send, { status: 'delivered' }).progressed, false, '自己发消息不是进展');
+    consensusJob.teamContext.consensus = { ...consensusJob.teamContext.consensus, agreed: ['arch_2'], pending: ['arch_3'] };
+    assert.equal(trackConsensus(send, { status: 'delivered' }).progressed, true, '成员同意到达算进展');
+    consensusJob.teamEventRevision = 1;
+    assert.equal(trackConsensus({ action: 'wait_for_team' }, { status: 'received' }).progressed, true, '收到新的团队事件算进展');
+    assert.equal(trackConsensus({ action: 'wait_for_team' }, { status: 'waiting_team' }).progressed, false, '没有任何新事实时仍然算空转');
+}
+
 // 上下文瘦身：团队生命周期只进短 feed；任务视图紧凑；重复大块（checklist/
 // inspect_build）在 recentEvents 只留元数据；JSON 指令仅给 focus 工具完整 schema。
 {

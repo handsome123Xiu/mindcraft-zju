@@ -1,6 +1,14 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { getKey } from '../utils/keys.js';
 import { extractNativeActions } from '../building/native-actions.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+// Transient gateway failures worth more attempts. Configuration, auth and
+// quota rejections (other 4xx) need a different remedy and are never retried
+// here. These are client-side delays; the startup check owns its own loop.
+const RETRYABLE_STATUS = Object.freeze(new Set([429, 500, 502, 503, 504]));
+const RETRY_DELAYS_MS = Object.freeze([2000, 4000, 8000]);
+const MAX_RETRY_AFTER_MS = 30000;
 
 export function extractFinalText(response, stop = '***') {
     if (response.status && response.status !== 'completed') throw new Error('Incomplete model response');
@@ -47,15 +55,44 @@ export class CourseResponses {
         this.provider = provider;
         this.decisionProtocol = provider === 'DeepSeek' ? 'native_functions' : 'json_action';
     }
-    async sendRequest(turns, systemMessage, stop = '***', { signal, runId, onUsage, purpose, nativeFunctions, contextMetrics, blueprintRepair = false, blueprintRecovery = false } = {}) {
-        const started = Date.now();
+    async sendRequest(turns, systemMessage, stop = '***', options = {}) {
+        const { signal, retry = true } = options;
         const provider = this.provider ?? 'Course';
+        let attempt = 0;
+        for (;;) {
+            try {
+                return await this.requestOnce(turns, systemMessage, stop, options, attempt);
+            } catch (error) {
+                // Only an explicit transient status from the gateway qualifies.
+                // Timeouts, disconnects and malformed replies keep their meaning.
+                const status = error?.httpStatus;
+                if (retry === false || signal?.aborted || error?.code !== 'API_HTTP_ERROR' || !RETRYABLE_STATUS.has(status)) throw error;
+                if (attempt >= RETRY_DELAYS_MS.length) throw Object.assign(error, { retries: attempt });
+                const waitMs = retryDelay(status, error.retryAfterMs, attempt);
+                attempt++;
+                console.warn(`[${provider} API] ${this.modelName}: HTTP ${status}，${waitMs / 1000} 秒后自动重试（${attempt}/${RETRY_DELAYS_MS.length}）`);
+                await this.pauseBeforeRetry(waitMs, signal);
+            }
+        }
+    }
+
+    // One gateway round trip. Each attempt is logged on its own line so
+    // api-usage.jsonl keeps showing how many requests were really sent.
+    async requestOnce(turns, systemMessage, stop, options, attempt) {
+        const { signal, runId, onUsage, purpose, nativeFunctions, contextMetrics, blueprintRepair = false, blueprintRecovery = false, notes = null } = options;
+        const provider = this.provider ?? 'Course';
+        const started = Date.now();
         const fail = (reason, code) => new CourseApiError(reason, code, {}, provider);
-        const record = { timestamp: new Date().toISOString(), model: this.modelName, run_id: runId };
+        const record = { timestamp: new Date().toISOString(), model: this.modelName, run_id: runId,
+            ...(attempt ? { attempt } : {}) };
         // This is a local transport option, never a parameter sent to the gateway.
         const { request_timeout_ms: timeoutMs = 120000, ...params } = this.params;
         const nativeAction = provider === 'DeepSeek' && purpose === 'decision' && nativeFunctions?.length;
-        if (provider === 'DeepSeek' && purpose === 'blueprint') {
+        // 共享黑板的草稿生成同样是一轮"设计"：它走 blueprint_blackboard 这个独立工具，
+        // 但输出预算与 JSON 模式的处理必须和 design_blueprint 一致。否则 reasoning 会把
+        // 4096 的输出预算吃光（run 75840a17：out=4096/reasoning=4096 → API_INCOMPLETE，
+        // 黑板 revision 永远是 0，全体设计者只能等）。
+        if (provider === 'DeepSeek' && (purpose === 'blueprint' || purpose === 'blueprint_blackboard')) {
             // The official Responses API supports JSON mode for blueprint text.
             if (this.url === 'https://api.deepseek.com/responses') {
                 params.text ??= { format: { type: 'json_object' } };
@@ -78,7 +115,7 @@ export class CourseResponses {
         let timeout;
         record.timeout_ms = timeoutMs;
         record.phase = 'preparing_request';
-        if (['decision', 'blueprint', 'startup', 'diagnostic'].includes(purpose)) record.purpose = purpose;
+        if (['decision', 'blueprint', 'blueprint_blackboard', 'startup', 'diagnostic'].includes(purpose)) record.purpose = purpose;
         if (contextMetrics) record.context = contextMetrics;
         if (nativeAction) record.response_protocol = 'native_functions';
         try {
@@ -107,7 +144,8 @@ export class CourseResponses {
             });
             record.http_status = response.status;
             record.response_headers_ms = Date.now() - started;
-            if (!response.ok) throw fail('HTTP ' + response.status, 'API_HTTP_ERROR');
+            if (!response.ok) throw Object.assign(fail('HTTP ' + response.status, 'API_HTTP_ERROR'),
+                { retryAfterMs: retryAfterMs(response.headers?.get?.('retry-after')) });
             record.phase = 'reading_body';
             let data;
             try { data = await response.json(); }
@@ -130,7 +168,7 @@ export class CourseResponses {
                 }, provider);
             }
             let answer;
-            try { answer = nativeAction ? extractNativeActions(data, nativeFunctions) : extractFinalText(data, stop); }
+            try { answer = nativeAction ? extractNativeActions(data, nativeFunctions, notes) : extractFinalText(data, stop); }
             catch (error) {
                 if (nativeAction && ['INVALID_DECISION', 'INVALID_ARGUMENT'].includes(error.code)) {
                     throw new CourseApiError(error.message, error.code,
@@ -165,6 +203,32 @@ export class CourseResponses {
             } catch { console.warn(`[${provider} API] Could not write usage log.`); }
         }
     }
+    // The backoff wait. Cancelling the agent (stop request, disconnect) ends it
+    // at once and surfaces that reason, the same as a request cancelled in flight.
+    async pauseBeforeRetry(ms, signal) {
+        try {
+            await sleep(ms, undefined, { signal });
+        } catch (error) {
+            signal?.throwIfAborted();
+            throw error;
+        }
+    }
     async sendVisionRequest() { throw new Error('Vision is disabled for this profile.'); }
     async embed() { throw new Error('Use embedding: false for the course profile.'); }
+}
+
+// Retry-After may be seconds or an HTTP date. Absent or malformed means backoff.
+function retryAfterMs(value) {
+    if (value == null) return null;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    const date = Date.parse(value);
+    return Number.isNaN(date) ? null : Math.max(0, date - Date.now());
+}
+
+// Backoff with jitter: teammates rejected together must not knock on the
+// gateway in lockstep again. Each wait is base scaled by a random 0.5..1.5.
+function retryDelay(status, retryAfterMs, attempt) {
+    const base = status === 429 ? Math.max(RETRY_DELAYS_MS[attempt], retryAfterMs ?? 0) : RETRY_DELAYS_MS[attempt];
+    return Math.min(MAX_RETRY_AFTER_MS, Math.round(base * (0.5 + Math.random())));
 }

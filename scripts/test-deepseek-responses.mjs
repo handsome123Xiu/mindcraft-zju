@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,6 +53,21 @@ try {
         { purpose: 'decision', nativeFunctions: functions })), action);
     assert.equal(model.params.reasoning.effort, 'high', 'blueprint/startup parameters remain independent');
     assert.equal(model.params.text.format.type, 'json_object');
+    // 共享黑板草稿与 design_blueprint 同样处理：预留推理+几何的输出预算、走 JSON 模式；
+    // 截断恢复请求把 reasoning 关掉（run 75840a17 的根因就是这里只有 4096）。
+    {
+        let body;
+        globalThis.fetch = async (url, options) => { body = JSON.parse(options.body);
+            return { ok: true, status: 200, json: async () => ({ status: 'completed', output: [
+                { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '{"ok":true}' }] }], usage }) }; };
+        await model.sendRequest([{ role: 'user', content: 'x' }], 'JSON only', null, { purpose: 'blueprint_blackboard', retry: false });
+        assert(body.max_output_tokens >= 8192, '黑板草稿预留输出预算，实际 ' + body.max_output_tokens);
+        assert.equal(body.text.format.type, 'json_object', '黑板草稿走 JSON 模式');
+        await model.sendRequest([{ role: 'user', content: 'x' }], 'JSON only', null,
+            { purpose: 'blueprint_blackboard', blueprintRecovery: true, retry: false });
+        assert.equal(body.reasoning.effort, 'none', '截断恢复关闭 reasoning');
+        assert(body.max_output_tokens >= 8192);
+    }
     assert.equal(JSON.parse(extractNativeActions({ output: [call, call] }, functions)).steps.length, 2);
     assert.throws(() => extractNativeActions({ status: 'incomplete', output: [call] }, functions));
     assert.throws(() => extractNativeActions({ output: [{ ...call, name: 'invented_tool' }] }, functions));
@@ -64,6 +80,52 @@ try {
     assert.throws(() => extractNativeActions({ output: [dispatch, { type: 'function_call', name: 'wait_for_team', arguments: '{"reason":"wait"}' }] }, functions), /单独调用/);
     assert.throws(() => extractNativeActions({ output: [{ ...call, arguments: '{"text":"hello","invented":true}' }] }, functions), error => error.code === 'INVALID_ARGUMENT');
     assert.throws(() => extractNativeActions({ output: [{ ...call, name: 'submit_action' }] }, functions));
+    // 原生调用参数的括号容错：run 50d8f16e 的 update_plan 出现过"步骤对象提前闭合"
+    // 和"末尾多一个 }"两种形态，9 条决策里 2 条整轮作废。单字符修复后必须通过 schema。
+    const nativeSamples = JSON.parse(readFileSync(new URL('./fixtures/native-arguments.json', import.meta.url), 'utf8'));
+    for (const sample of nativeSamples) {
+        const notes = {};
+        const repaired = JSON.parse(extractNativeActions({ status: 'completed', output: [
+            { type: 'function_call', name: sample.name, arguments: sample.arguments }] }, functions, notes));
+        assert.equal(repaired.action, 'update_plan', sample.source);
+        assert.ok(Array.isArray(repaired.steps) && repaired.steps.length, sample.source + '：修复后是完整计划');
+        assert.equal(notes.warnings.length, 1, sample.source + '：告诉模型参数被修正');
+        assert.match(notes.warnings[0], /多\/少一个闭合符/);
+    }
+    {
+        // 末尾多一个 }：补丁与 patch 标记原样保留。
+        const plan = JSON.parse(extractNativeActions({ output: [{ type: 'function_call', name: 'update_plan',
+            arguments: nativeSamples[1].arguments }] }, functions));
+        assert.equal(plan.patch, true);
+        assert.equal(plan.steps[0].status, 'done');
+        // 步骤对象提前闭合：status/depends_on 归回该步骤，而不是漂在数组层。
+        const early = JSON.parse(extractNativeActions({ output: [{ type: 'function_call', name: 'update_plan',
+            arguments: nativeSamples[0].arguments }] }, functions));
+        assert.deepEqual(early.steps.map(step => step.id + ':' + step.status),
+            ['s1:running', 's2:pending', 's3:pending', 's4:pending', 's5:pending']);
+    }
+    // 修不好就不修：单个 } 的删补都通不过 schema 时仍然拒绝。
+    assert.throws(() => extractNativeActions({ output: [{ type: 'function_call', name: 'update_plan',
+        arguments: '{"steps":[{"id":"s1","title":"t","success":"s"}],"patch":"yes"}}' }] }, functions),
+        error => error.code === 'INVALID_DECISION' && error.field === 'calls[0].arguments', '修完 schema 不合法仍然拒绝');
+    // 多个修法都能成立时无法判断本意：保持拒绝（此处两个 } 都能删出一个合法对象）。
+    assert.throws(() => extractNativeActions({ output: [{ type: 'function_call', name: 'wait_for_team',
+        arguments: '{"reason":"a"}}{"reason":"b"}' }] }, functions), error => error.code === 'INVALID_DECISION');
+    // 经真实适配器再走一遍：修复后的动作能解析，警告随 notes 返回（loop 会把它放进
+    // 下一轮上下文）；日志里不出现密钥。
+    {
+        const fixedNotes = {};
+        globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ status: 'completed',
+            output: [{ type: 'function_call', name: 'update_plan', arguments: nativeSamples[1].arguments }], usage }) });
+        const text = await model.sendRequest([{ role: 'user', content: 'test' }], 'JSON action', null,
+            { purpose: 'decision', nativeFunctions: functions, notes: fixedNotes });
+        const plan = parseAction(text);
+        assert.equal(plan.action, 'update_plan');
+        assert.equal(plan.patch, true);
+        assert.equal(fixedNotes.warnings.length, 1);
+        assert.match(fixedNotes.warnings[0], /多\/少一个闭合符/);
+        assert(!JSON.stringify(fixedNotes).includes(model.key));
+    }
     // Real failure pattern: native-looking DSML in the text channel is not an
     // actual function call, and argument-only text never grants an operation.
     const dsml = '[{"name":"delegate_task","args":{}}]</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>';

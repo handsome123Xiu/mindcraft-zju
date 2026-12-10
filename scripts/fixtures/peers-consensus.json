@@ -1,0 +1,47 @@
+[
+ {
+  "source": "arch_1/9aafab0d r2",
+  "note": "arch_1/9aafab0d r2: batch 内 update_plan 不带 patch、每步只有 status（应为补丁）",
+  "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"p1\",\"title\":\"勘察空地并确定金字塔选址\",\"status\":\"running\"},{\"id\":\"p2\",\"title\":\"与队友协商分工并登记任务\",\"status\":\"pending\",\"depends_on\":[\"p1\"]},{\"id\":\"p3\",\"title\":\"设计并发布4层金字塔蓝图\",\"status\":\"pending\",\"depends_on\":[\"p2\"]},{\"id\":\"p4\",\"title\":\"按分工施工\",\"status\":\"pending\",\"depends_on\":[\"p3\"]},{\"id\":\"p5\",\"title\":\"验收并完成\",\"status\":\"pending\",\"depends_on\":[\"p4\"]}]}},{\"name\":\"observe_environment\",\"args\":{\"region\":{\"min\":[-15,-60,-35],\"max\":[10,-60,-10]}}}]}"
+ },
+ {
+  "source": "arch_1/9aafab0d r18",
+  "note": "arch_1/9aafab0d r18: {action:tool,name:design_blueprint}",
+  "text": "{\"action\":\"tool\",\"name\":\"design_blueprint\",\"args\":{\"brief\":\"4层沙岩阶梯金字塔中段+顶层（arch_1施工范围）：以世界坐标(12,-60,-28)为蓝图原点。中段x15~17：y-60层3x9（x15~17,z-28~-20）实心填充；y-59层3x7（x15~17,z-27~-21）；y-58层3x5（x15~17,z-26~-22）；y-57层顶层3x3（x15~17,z-25~-23）。材料sandstone，每层实心填充。\",\"origin\":[12,-60,-28]}}"
+ },
+ {
+  "source": "arch_2/98c68dd2 r2",
+  "note": "arch_2/98c68dd2 r2: design_blueprint 带自己的 origin",
+  "text": "{\"action\":\"skill\",\"name\":\"design_blueprint\",\"args\":{\"brief\":\"西段沙岩金字塔：y-60层 x12~14,z-28~-20 全铺(9x3)；y-59层 x13~14,z-27~-21(2x7)；y-58层 x14,z-26~-22(1x5)。材料沙岩。不含y-57顶层。\",\"origin\":[12,-60,-28]}}"
+ },
+ {
+  "source": "arch_3/0b28fc72 r2",
+  "note": "arch_3/0b28fc72 r2: design_blueprint 带自己的 origin",
+  "text": "{\"action\":\"skill\",\"name\":\"design_blueprint\",\"args\":{\"brief\":\"4层沙岩金字塔中段及顶层：x15~17,z-28~-20。y-60层 x15~17×z-28~-20 27块；y-59层 x15~17×z-27~-21 21块；y-58层 x15~17×z-26~-22 15块；y-57层中心(16,-57,-24) 1块。材料：sandstone。西段东段已完工。\",\"origin\":[15,-60,-28]}}"
+ },
+ {
+  "source": "arch_3/c3934159 r2",
+  "note": "arch_3/c3934159 r2: batch 内 {skill:design_blueprint}",
+  "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"east-scan\",\"status\":\"done\",\"evidence\":\"扫描 x18~20,y-61~-57,z-29~-20：y-61为草方块地面，以上全为空气，无障碍\"},{\"id\":\"east-design\",\"title\":\"发布东段局部蓝图\",\"success\":\"蓝图中含 y-60 全段3x9基座、y-59 两排、y-58 一排沙岩\",\"depends_on\":[\"east-scan\"],\"status\":\"running\"},{\"id\":\"east-build\",\"title\":\"放置东段沙岩\",\"success\":\"各层方块放置完成且相邻面有支撑\",\"depends_on\":[\"east-design\"]},{\"id\":\"east-verify\",\"title\":\"检查并交付\",\"success\":\"inspect 结果与分层结构一致，complete_task\",\"depends_on\":[\"east-build\"]}]}},{\"skill\":\"design_blueprint\",\"args\":{}}]}"
+ },
+ {
+  "source": "arch_3/c3934159 r3",
+  "note": "arch_3/c3934159 r3: batch 内 {name:design_blueprint}",
+  "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"east-scan\",\"status\":\"done\",\"evidence\":\"观察区域 x18~20,y-61~-57,z-29~-20：y-61为草方块地面，其上为空气，无已有建筑\"},{\"id\":\"east-design\",\"status\":\"running\"}]}},{\"name\":\"design_blueprint\",\"args\":{\"brief\":\"东段沙岩金字塔局部蓝图：y-60层x18~20,z-28~-20共3x9基座；y-59层x18~19,z-27~-21共2x7；y-58层x18,z-26~-22共1x5；y-57层顶3x3不属于东段不放置。材料沙岩。\",\"origin\":[0,0,0]}}]}"
+ },
+ {
+  "source": "arch_1/9aafab0d r5",
+  "note": "arch_1/9aafab0d r5: send_message 不带 recipient（提案被发给了玩家）",
+  "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"p1\",\"status\":\"done\",\"evidence\":\"观察区域[11,-60,-36]至[30,-56,-12]共2500格全部为空气，确认为空地，可作基座\"}]}},{\"name\":\"send_message\",\"args\":{\"text\":\"原始目标：找一块空地，搭建一个4层金字塔。我已勘察到空地区域：x 11~30, y -60, z -36~-12，全为空气（2500格）。提议：4层阶梯金字塔底边9格（每层收2格，高4层，材料沙岩），选址基座中心约 (16,-60,-24)，即基座占 x 12~20, z -28~-20。分工建议：由我发布共享蓝图，然后三人分区施工（例如按x方向分三段或按层分）。请大家对选址、尺寸和分工表态，有异议请提出。\"}}]}"
+ },
+ {
+  "source": "arch_1/9aafab0d r13",
+  "note": "arch_1/9aafab0d r13: {skill:{name:design_blueprint}}（已被现有协议接受）",
+  "text": "{\"skill\":{\"action\":\"skill\",\"name\":\"design_blueprint\",\"args\":{\"brief\":\"4层沙岩阶梯金字塔中段+顶段（arch_1施工范围）：以世界坐标(12,-60,-28)为蓝图原点。中段x15~17：y-60层3x9（x15~17,z-28~-20）全填；y-59层3x7（x15~17,z-27~-21）；y-58层3x5（x15~17,z-26~-22）；y-57层3x3顶段（x15~17,z-25~-23）。材料sandstone，实心填充。\",\"origin\":[12,-60,-28]}}}"
+ },
+ {
+  "source": "arch_1/9aafab0d r9",
+  "note": "arch_1/9aafab0d r9: batch 内 wait_for_team（已由 followUp 容错处理）",
+  "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"p2\",\"status\":\"done\",\"evidence\":\"分工协商一致：arch_2西段、arch_3东段、arch_1中段+顶层，已通过delegate_task登记任务pyramid-west与pyramid-east\"},{\"id\":\"p3\",\"status\":\"running\"}]}},{\"name\":\"wait_for_team\",\"reason\":\"arch_3东段任务在途，我先设计中段+顶层局部蓝图并施工，随后等待任务事件\"}]}"
+ }
+]

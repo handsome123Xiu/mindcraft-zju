@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { createTeamRuntime, edgeAllows } from '../src/building/team-runtime.js';
-import { validateTeamSpec, actionAllowed, capabilities, TEAM_PRESETS } from '../src/building/team-state.js';
+import { validateTeamSpec, actionAllowed, capabilities, TEAM_PRESETS, tallyVotes, COORDINATION_WAIT_TIMEOUT_MS } from '../src/building/team-state.js';
 import { createBuildingLoop } from '../src/building/loop-agent.js';
 import { createTeamClient } from '../src/building/team-client.js';
 import { migrateTeamSpec } from '../src/building/team-migration.js';
@@ -1029,7 +1029,180 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     } finally { client.close(); }
 }
 
+// A coordination wait is bounded. voter_2 (kicked: server_full) and voter_5
+// (HTTP 429) never answered in run 64cd80a1, so the lead waited forever on
+// "尚待 voter_5 回票" with A already at 5 votes. The client now wakes the
+// entry agent once the wait times out and hands it a deterministic tally.
+{
+    const config = TEAM_PRESETS.voting();
+    const channel = new EventEmitter();
+    const inbox = [];
+    channel.connected = true;
+    let clock = 1_000_000;
+    let status = 'waiting_user';
+    let reason = '【等队友】正在等 7 名成员回投 A/B';
+    let paused = false, stopRequested = false, hasTask = null;
+    let resumed = 0;
+    const noted = [];
+    const received = [];
+    // The real conversation of run 64cd80a1: 7 solicitations, 5 A votes.
+    const solicit = name => ({ role: 'assistant', to: name, content: '【征集投票#1】A：砂岩金字塔；B：石砖金字塔' });
+    const vote = (from, choice) => ({ role: 'user', from, content: '[团队事件 message] {"text":"【投票#1】' + choice + '｜理由"}' });
+    const voters = ['voter_1', 'voter_2', 'voter_3', 'voter_4', 'voter_5', 'voter_6', 'voter_7'];
+    const messages = [...voters.map(solicit), vote('voter_1', 'A'), vote('voter_3', 'A'), vote('voter_4', 'A'), vote('voter_6', 'A'), vote('voter_7', 'A'),
+        { role: 'assistant', to: 'jiang', content: '【投票#1进度】已收到 A 票 5 张' }];
+    channel.send = (message, callback) => {
+        const { method, args, id } = message;
+        const result = method === 'inbox' ? [...inbox] : null;
+        if (method === 'ack') {
+            for (const ack of args.ids) inbox.splice(inbox.findIndex(event => event.id === ack), 1);
+        }
+        queueMicrotask(() => channel.emit('message', { type: 'team_response', id, result }));
+        callback?.();
+    };
+    const errors = [];
+    const client = createTeamClient({ name: 'lead', spec: config, channel, now: () => clock,
+        coordinationWaitTimeoutMs: COORDINATION_WAIT_TIMEOUT_MS, pollMs: 10, onError: error => errors.push(error.message) });
+    // The client checks the clock on every poll; poll fast so the test never waits a real second.
+    const settle = () => new Promise(resolve => setTimeout(resolve, 60));
+    async function until(condition) {
+        const deadline = Date.now() + 3500;
+        while (!condition()) {
+            assert(Date.now() < deadline, 'timed out waiting for the coordination timeout');
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+    }
+    assert.equal(COORDINATION_WAIT_TIMEOUT_MS, 180000, 'the shipped timeout is three minutes');
+    try {
+        client.attach({
+            status: () => status,
+            stop: async () => {},
+            canAcceptTask: () => false,
+            snapshot: () => ({ teamRunId: 'run', messages, teamTask: hasTask, teamPaused: paused,
+                result: { reason, stopRequested } }),
+            // As the real loop does: a teammate message joins the conversation.
+            receiveTeamEvent: async event => {
+                received.push(event.id);
+                messages.push({ role: 'user', from: event.from, content: '[团队事件 message] ' + JSON.stringify(event.payload) });
+                return true;
+            },
+            noteCoordinationTimeout: tally => { noted.push(tally); return { ok: true }; },
+            resume: async () => { resumed++; status = 'thinking'; }
+        });
+        await settle();
+        assert.equal(noted.length, 0, 'the clock starts when the wait is first seen');
+        clock += 179999;
+        await settle();
+        assert.equal(resumed, 0, 'one ms before the deadline the lead is still waiting');
+        clock += 1;
+        await until(() => resumed === 1);
+        assert.equal(noted.length, 1, 'the lead is woken exactly once per wait');
+        assert.deepEqual(noted[0].counts, { A: 5, B: 0 });
+        assert.deepEqual(noted[0].silent, ['voter_2', 'voter_5'], 'the two members who never answered');
+        assert.equal(noted[0].winner, 'A');
+        assert.deepEqual(noted[0].asked, voters, 'the player is not a voter');
+        await settle();
+        await settle();
+        assert.equal(resumed, 1, 'no repeated wakeups while the entry agent is still in the same wait');
 
+        // A real reply wakes the lead as before and restarts the clock for the next wait.
+        status = 'waiting_user';
+        clock += 10;
+        inbox.push({ id: 'late-vote', from: 'voter_5', kind: 'message', runId: 'run', payload: { text: '【投票#1】A｜补投' } });
+        await until(() => resumed === 2);
+        await settle();
+        status = 'waiting_user';
+        // Let a poll see the new wait first: the clock starts when the wait is first seen.
+        await settle();
+        clock += COORDINATION_WAIT_TIMEOUT_MS - 1;
+        await settle();
+        assert.equal(resumed, 2, 'after a reply the next wait gets its full time again');
+        clock += 1;
+        await until(() => resumed === 3);
+        // The lead did nothing new and waits again: the same wait was already
+        // announced, so it is not woken again (no request burned every 3 minutes).
+        status = 'waiting_user';
+        await settle();
+        clock += 10 * COORDINATION_WAIT_TIMEOUT_MS;
+        await settle();
+        await settle();
+        assert.equal(resumed, 3, 'an unchanged wait is announced only once');
+        // Anything new makes it a new wait. Here the lead reports progress to the
+        // player, as it did in run 64cd80a1 between votes.
+        messages.push({ role: 'assistant', to: 'jiang', content: '【投票#1进度】已收到 A 票 6 张' });
+        status = 'waiting_user';
+        clock += 10 * COORDINATION_WAIT_TIMEOUT_MS;
+        await until(() => resumed === 4);
+        assert.equal(noted.length, 3, 'each wait is announced once');
+        assert.equal(noted[2].counts.A, 6, 'the late vote from voter_5 is counted');
+
+        // It is not a coordination wait: no timeout wakeup at all.
+        for (const [change, label] of [
+            [() => { reason = '需要用户选择施工位置'; }, 'a genuine player question'],
+            [() => { reason = '【等队友】x'; paused = true; }, 'a team pause'],
+            [() => { paused = false; stopRequested = true; }, 'a user stop'],
+            [() => { stopRequested = false; hasTask = { id: 't' }; }, 'a held task (use wait_for_team)'],
+            [() => { hasTask = null; reason = '【等队友】等设计'; status = 'paused'; }, 'a paused agent']
+        ]) {
+            await settle();
+            // Back to the coordination wait, then apply the change under test.
+            status = 'waiting_user';
+            reason = '【等队友】等回复';
+            await settle();
+            assert.equal(resumed, 4, 'sanity: the wait above is still the announced one');
+            change();
+            clock += 10 * COORDINATION_WAIT_TIMEOUT_MS;
+            await settle();
+            await settle();
+            assert.equal(resumed, 4, label + ' is never woken by the coordination timeout');
+        }
+        await settle();
+        status = 'waiting_user';
+        reason = '【等队友】第二轮征集';
+        await settle();
+        clock += 10 * COORDINATION_WAIT_TIMEOUT_MS;
+        await settle();
+        await until(() => resumed === 5);
+        assert.equal(noted.length, 4, 'a later wait is timed and woken again');
+        await settle();
+        await settle();
+        assert.equal(resumed, 5);
+        assert.deepEqual(errors, []);
+        assert.equal(received.includes('late-vote'), true);
+    } finally { client.close(); }
+}
+
+// The tally follows the preset's counting rules and the real message shapes.
+{
+    const voters = ['voter_1', 'voter_2', 'voter_3'];
+    const solicit = (to, round = 1) => ({ role: 'assistant', to, content: '【征集投票#' + round + '】A：砂岩；B：石砖' });
+    const reply = (from, text) => ({ role: 'user', from, content: '[团队事件 message] {"text":"' + text + '"}' });
+    assert.equal(tallyVotes([], voters), null, 'nothing solicited');
+    assert.equal(tallyVotes([{ role: 'assistant', to: 'jiang', content: '【征集投票#1】已发出' }], voters), null,
+        'a progress note to the player is not a solicitation');
+    const tally = tallyVotes([solicit('voter_1'), solicit('voter_2'), solicit('voter_3'),
+        reply('voter_1', '【投票#1】A｜喜欢砂岩'), reply('voter_1', '【投票#1】B｜改主意'),
+        reply('voter_2', '【投票#1】弃权｜都不合规'), reply('voter_2', '【投票#1】A｜弃权后改投'),
+        reply('stranger', '【投票#1】B｜不是成员'), reply('jiang', '【投票#1】B｜玩家'),
+        { role: 'assistant', to: 'voter_3', content: '【投票#1】A｜入口自己不投票' }], voters);
+    assert.deepEqual(tally.votes, { voter_1: 'A' }, 'first reply per member decides; a changed vote, a vote after abstaining, non-members and the entry agent do not count');
+    assert.deepEqual(tally.abstained, ['voter_2'], 'an abstention is recorded but never counted as a vote');
+    assert.deepEqual(tally.silent, ['voter_3'], 'a member who answered only with junk is still silent');
+    assert.deepEqual(tally.counts, { A: 1, B: 0 });
+    assert.equal(tally.winner, 'A');
+    const junkFirst = tallyVotes([solicit('voter_1'), reply('voter_1', '两案都差不多'), reply('voter_1', '【投票#1】B｜想好了')], voters);
+    assert.deepEqual(junkFirst.votes, { voter_1: 'B' }, 'an unrecognisable reply is not a stance, so the next valid one counts');
+    assert.equal(tallyVotes([solicit('voter_1'), solicit('voter_2'), reply('voter_1', '【投票#1】A｜x'), reply('voter_2', '【投票#1】B｜y')], voters).winner,
+        null, 'a tie has no winner');
+    assert.equal(tallyVotes([solicit('voter_1')], voters).winner, null, 'nobody voting is not a win for A');
+    const second = tallyVotes([solicit('voter_1'), solicit('voter_2'), reply('voter_1', '【投票#1】A｜x'), reply('voter_2', '【投票#1】A｜x'),
+        solicit('voter_1', 2), solicit('voter_2', 2), reply('voter_2', '【投票#1】B｜上一轮的票'), reply('voter_2', '【投票#2】B｜新票')], voters);
+    assert.equal(second.round, '2', 'the latest round counts');
+    assert.deepEqual(second.counts, { A: 0, B: 1 }, 'votes of an earlier round are not carried over');
+    assert.deepEqual(second.silent, ['voter_1']);
+    const resent = tallyVotes([solicit('voter_1'), reply('voter_1', '【投票#1】A｜x'), solicit('voter_2'), reply('voter_2', '【投票#1】B｜y')], voters);
+    assert.deepEqual(resent.votes, { voter_1: 'A', voter_2: 'B' }, 'a solicitation sent to more members keeps the earlier votes of the same round');
+}
 
 // Execute the actual canvas serialization/migration handlers with a small DOM shim.
 {
@@ -1055,6 +1228,15 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     assert.deepEqual(JSON.parse(JSON.stringify(context.result.edges)), spec.edges);
     assert.deepEqual(JSON.parse(JSON.stringify(context.result.agents.manager.permissions)), spec.agents.manager.permissions);
     assert(context.result.coordination === 'relationships');
+    // 平等协商的派工闸门由 spec.consensus 标记开启：画布来回一趟必须原样带回，
+    // 否则"应用预设→保存"就把闸门丢了（2026-12-10 实测：保存出的 team.json 没有标记）。
+    context.spec = TEAM_PRESETS.peers();
+    vm.runInContext('specToGraph(spec); result = graphToSpec()', context);
+    assert.equal(context.result.consensus, 'unanimous', '画布保存保留全员同意标记');
+    // 没有标记的团队保存后也不会凭空多出标记。
+    context.spec = { ...TEAM_PRESETS.peers(), consensus: undefined };
+    vm.runInContext('specToGraph(spec); result = graphToSpec()', context);
+    assert.equal(context.result.consensus, undefined, '未标记的团队不会凭空获得闸门');
     context.spec = { agents: { lead: { role: 'lead' }, worker: { role: 'builder' } }, edges: [
         { from: 'lead', to: 'worker', type: 'delegate' }, { from: 'worker', to: 'lead', type: 'message' }
     ] };
@@ -1086,6 +1268,10 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
     const states = [];
     try {
         f.call('arch_1', 'message', { runId: 'run', recipient: 'arch_2', text: '【协商定稿】接受你提出的分工。' });
+        // 平等协商：入口向全组提案并取得全员同意后才能派工（点名私聊不算新一轮提案）。
+        f.call('arch_1', 'message', { runId: 'run', text: '提案：arch_2 施工已议定的一段，arch_3 本轮待命' });
+        f.call('arch_2', 'message', { runId: 'run', recipient: 'arch_1', text: '【同意】按定稿执行' });
+        f.call('arch_3', 'message', { runId: 'run', recipient: 'arch_1', text: '【同意】本轮待命' });
         const { taskId } = f.call('arch_1', 'delegate', delegate('agreed-section', 'arch_2', [[0,0,0], [1,0,0]]));
         const controller = createBuildingLoop({
             team: client, peers: client.peers, agentName: 'arch_2',
@@ -1144,6 +1330,10 @@ assert(!actionAllowed(spec, 'leaf', 'delegate_task').allowed, 'relationship pros
         const entryContext = f.call('arch_1', 'context', { runId: 'run' });
         assert.equal(entryContext.blueprintVersion, 1);
         assert(entryContext.sharedAssignment, 'context materializes the peer-published blueprint');
+        // 平等协商：蓝图发布后仍要全组同意才能派工。
+        f.call('arch_1', 'message', { runId: 'run', text: '提案：arch_2 按刚发布的中段蓝图施工，arch_3 待命' });
+        f.call('arch_2', 'message', { runId: 'run', recipient: 'arch_1', text: '【同意】' });
+        f.call('arch_3', 'message', { runId: 'run', recipient: 'arch_1', text: '【同意】' });
         const dispatch = f.call('arch_1', 'delegate', delegate('north', 'arch_2', [[0,0,0], [1,0,0]]));
         assert(dispatch.taskId, 'entry dispatches against a blueprint another member published');
         const worker = f.call('arch_2', 'take_task').task;

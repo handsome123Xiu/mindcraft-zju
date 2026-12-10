@@ -1,0 +1,12 @@
+[
+ {
+  "source": "arch_1/50d8f16e r2",
+  "name": "update_plan",
+  "arguments": "{\"steps\": [{\"id\": \"s1\", \"title\": \"公布目标与场地证据，与 arch_2/arch_3 协商四层金字塔设计者与分工\", \"success\": \"全员回复【同意】同一个方案（尺寸、原点、材料、分工、验收）\", \"status\": \"running\"}, {\"id\": \"s2\", \"title\": \"登记正式任务并按依赖顺序派工\", \"success\": \"每个成员都有明确 taskId 与范围（region 或 partIds），依赖顺序正确\"}, \"status\": \"pending\", \"depends_on\": [\"s1\"]}, {\"id\": \"s3\", \"title\": \"设计并发布四层金字塔蓝图\", \"success\": \"design_blueprint 成功，constructionChecklist 反映金字塔各层部件\", \"status\": \"pending\", \"depends_on\": [\"s1\"]}, {\"id\": \"s4\", \"title\": \"施工四层金字塔并核对各层残差\", \"success\": \"各部件 differences 为空或仅剩可接受差异，无越界破坏\", \"status\": \"pending\", \"depends_on\": [\"s2\", \"s3\"]}, {\"id\": \"s5\", \"title\": \"inspect_build 取整体证据并 finish\", \"success\": \"inspect_build 显示四层金字塔结构完整，requirements 全部 satisfied\", \"status\": \"pending\", \"depends_on\": [\"s4\"]}]}"
+ },
+ {
+  "source": "arch_1/50d8f16e r8",
+  "name": "update_plan",
+  "arguments": "{\"steps\": [{\"id\": \"s1\", \"title\": \"公开原始目标与场地证据，与全组协商分工\", \"success\": \"arch_2、arch_3 均回复【同意】方案\", \"status\": \"done\", \"evidence\": \"consensus round2 passed: agreed=[arch_2, arch_3]\"}], \"patch\": true}}"
+ }
+]

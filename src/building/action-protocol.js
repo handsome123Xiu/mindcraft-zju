@@ -157,13 +157,24 @@ export function validateBatchStep(name, args) {
 // appended new IDs are checked against the stored plan inside updatePlan.
 export function validatePlanSubmission(args) {
     if (args?.patch === true) return;
+    // 只改已有步骤的状态/证据却没写 patch:true，是这条报错在日志里的全部成因
+    // （run 9aafab0d：入口第 2 轮每步写了 id/title/status，arch_3 写了 id/status/evidence）。
+    // 这种提交不需要"补全新步骤"，需要的是改成补丁写法——照通用示例去补 title/success
+    // 只会再错一次。判定：步骤带了 status 或 evidence（完整的新步骤不会只写状态）。
+    const progressOnly = (args?.steps ?? []).some(step => ['status', 'evidence'].some(name => step?.[name] !== undefined));
     (args?.steps ?? []).forEach((step, index) => {
         for (const field of ['title', 'success']) {
             const value = step?.[field];
-            if (typeof value !== 'string' || !value.trim() || value.length > (field === 'title' ? 200 : 500))
+            if (typeof value !== 'string' || !value.trim() || value.length > (field === 'title' ? 200 : 500)) {
                 throw protocolError(`steps[${index}].${field}`,
-                    '新步骤必须包含 ' + field + '；success 是可观察的完成标准，evidence 不能替代它',
-                    { id: step?.id, title: '拆除并验收目标区域', success: '登记目标全部为空气', status: 'running' }, 'INVALID_ARGUMENT');
+                    progressOnly
+                        ? '只更新已有步骤的 status/evidence 必须写 patch:true（不带 patch 的提交被视为完整的新计划，每个步骤都要有 id、title、success）。'
+                            + '正确写法：{"action":"update_plan","patch":true,"steps":[{"id":"步骤ID","status":"done","evidence":"现场证据"}]}'
+                        : '新步骤必须包含 ' + field + '；success 是可观察的完成标准，evidence 不能替代它',
+                    progressOnly ? { patch: true, steps: [{ id: step?.id, status: step?.status ?? 'running', evidence: step?.evidence ?? '' }] }
+                        : { id: step?.id, title: '拆除并验收目标区域', success: '登记目标全部为空气', status: 'running' },
+                    'INVALID_ARGUMENT');
+            }
         }
     });
 }
@@ -395,6 +406,9 @@ export function parseAction(text, notes = {}) {
         alias(action, 'name', [action.action]);
         if (action.args === undefined) action.args = {};
         action.args = stripMetadata(action.args);
+        // {"action":"tool","name":"design_blueprint"}：意图没有歧义（设计蓝图只有一个
+        // 调用方式），按 skill 处理，不再报"未知 tool"。run 9aafab0d 入口为此多花一次请求。
+        if (action.action === 'tool' && action.name === 'design_blueprint') action.action = 'skill';
         if (action.action === 'tool' && !Object.hasOwn(TOOL_SCHEMAS, action.name)) throw protocolError('name',
             '未知 tool：' + action.name + '。可用 tool 只有：' + Object.keys(TOOL_SCHEMAS).join(', '), Object.keys(TOOL_SCHEMAS));
     }
@@ -424,9 +438,26 @@ export function parseAction(text, notes = {}) {
     // 必须在整体 schema 校验之前拆出，否则 enum 校验会拒绝整个 batch。
     let followUp = null;
     if (action.action === 'batch' && Array.isArray(action.steps)) {
+        // design_blueprint 是必须单独调用的 skill，模型却把它写成了 batch 步骤
+        // （run 9aafab0d：arch_3 先后写成 {"skill":"design_blueprint"} 和
+        // {"name":"design_blueprint"}，两次被拒后才单独调用成功）。意图没有歧义：
+        // 先做完其余步骤，再设计。两种写法都归一成步骤形态，走同一条顺延路径。
+        const designStep = step => {
+            if (step?.name === 'design_blueprint') {
+                const { name, args, ...inline } = step;
+                // 参数同时写在 args 和步骤顶层：不在这里猜，留给既有的校验去拒绝。
+                if (args !== undefined && Object.keys(inline).length) return null;
+                return { name, args: args === undefined ? inline : args };
+            }
+            if (step?.skill === 'design_blueprint' && Object.keys(step).every(key => ['skill', 'args'].includes(key)))
+                return { name: 'design_blueprint', args: step.args ?? {} };
+            return null;
+        };
+        action.steps = action.steps.map(step => designStep(step) ?? step);
+        const isDesign = step => step?.name === 'design_blueprint';
         const deferred = [];
         action.steps = action.steps.filter(step => {
-            if (!DEFERRED_STEP_ACTIONS.includes(step?.name)) return true;
+            if (!DEFERRED_STEP_ACTIONS.includes(step?.name) && !isDesign(step)) return true;
             deferred.push(step);
             return false;
         });
@@ -442,7 +473,9 @@ export function parseAction(text, notes = {}) {
             if (skipped.length) warnings.push(skipped.join('、') + ' 不能与 ' + first.name +
                 ' 同轮执行，已忽略；下一轮单独提交');
             if (followUp) warnings.push(first.name + ' 已移出 batch.steps：仅当 batch 全部成功时才作为独立动作执行，' +
-                'batch 中途失败则不执行；wait/complete/finish/end_turn 请单独提交，不要写进 steps');
+                'batch 中途失败则不执行；' + (followUp.action === 'skill'
+                    ? 'design_blueprint 请单独提交，不要写进 steps'
+                    : 'wait/complete/finish/end_turn 请单独提交，不要写进 steps'));
         }
     }
     const schema = Object.hasOwn(ACTION_SCHEMAS, action.action) && ACTION_SCHEMAS[action.action];
@@ -464,11 +497,14 @@ export function parseAction(text, notes = {}) {
 // 拆出的顶层步骤按其顶层 schema 完整校验（含 summary 必填）。
 // 步骤参数写在 args 里或直接平铺在步骤上都接受。
 function validateTopLevelStep(step, path) {
-    const schema = Object.hasOwn(ACTION_SCHEMAS, step?.name) && ACTION_SCHEMAS[step.name];
+    // design_blueprint 的顶层形态是 skill：步骤名即 skill 名，参数就是 args。
+    const isDesign = step?.name === 'design_blueprint';
+    const schema = isDesign ? ACTION_SCHEMAS.skill : Object.hasOwn(ACTION_SCHEMAS, step?.name) && ACTION_SCHEMAS[step.name];
     if (!schema) throw protocolError(path + '.name', '未知顶层动作：' + String(step?.name), Object.keys(ACTION_SCHEMAS));
     const { name, args, ...inline } = step;
     if (args !== undefined && Object.keys(inline).length) throw protocolError(path, '动作参数不能同时出现在 args 和步骤顶层', 'args');
-    const built = { action: name, ...(args ?? inline) };
+    const built = isDesign ? { action: 'skill', name: 'design_blueprint', args: args ?? inline }
+        : { action: name, ...(args ?? inline) };
     validateSchema(built, schema, path);
     return built;
 }

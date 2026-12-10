@@ -1,7 +1,7 @@
 import { bounds, coordinates, prepareAssignment, MATERIALS } from './blueprint.js';
 import { BLACKBOARD_TOOLS } from './blackboard.js';
 import { executeBlackboardTool } from './blueprint-blackboard.js';
-import { actionAllowed, roleOf, capabilities, edgeAllows } from './team-state.js';
+import { actionAllowed, roleOf, capabilities, edgeAllows, isConsensusEntry } from './team-state.js';
 import { inspectCells } from './inspection.js';
 import { compilePlacement, executePlacement, PLACEMENT_ACTIONS } from './placement-actions.js';
 import { ACTION_SCHEMAS, TOOL_SCHEMAS, validateToolArgs } from './action-protocol.js';
@@ -170,7 +170,11 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         // 验收权包含取证：持有 finishGate 的成员总能 inspect_build（协调回合也一样），
         // 用户只在前端勾上验收权就足以让它表态；finish 本身就会跑同一次全场检查。
         const acceptanceEvidence=toolName==='inspect_build' && Boolean(team?.spec()) && roleOf(team.spec(),team.self).finishGate;
-        if (job.teamCoordination && !(toolName === 'reassign_task' && team?.spec()?.agents?.[team.self]?.taskAcceptanceTo) && !BLACKBOARD_TOOLS.has(toolName) && !boardMaterialRead && !acceptanceEvidence && !['get_tool_help', 'send_message', 'broadcast', 'list_peers', 'list_tasks', 'respond_task_share', 'observe_environment', 'observe_cells',
+        // 协调回合里也允许"原委托者重派自己派出、已被阻塞的任务"：blocked 结果现在会以
+        // 消息唤醒上一棒（team-runtime report），它醒来后的第一个动作就是 reassign_task。
+        const recoveryReassign = toolName === 'reassign_task' && (job.teamContext?.tasks ?? [])
+            .some(task => task.status === 'blocked' && task.from === team?.self);
+        if (job.teamCoordination && !(toolName === 'reassign_task' && (team?.spec()?.agents?.[team.self]?.taskAcceptanceTo || recoveryReassign)) && !BLACKBOARD_TOOLS.has(toolName) && !boardMaterialRead && !acceptanceEvidence && !['get_tool_help', 'send_message', 'broadcast', 'list_peers', 'list_tasks', 'respond_task_share', 'observe_environment', 'observe_cells',
             'inspect_block', 'look_at', 'move_to', 'fly_to', 'land_at'].includes(toolName)) throw new Error('队友协调回合只允许观察、移动和回复');
         if (!team) return;
         const spec = team.spec();
@@ -202,6 +206,34 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         }
         if (!held || held.expiresAt <= Date.now()) throw new Error('请先 claim_part 认领该部件');
     };
+    // 收尾检查：蓝图里还有多少格没有任何任务覆盖。数据来自运行时的 allocation——它按
+    // 任务的**实际 scope** 统计（不是整部件），所以"未分配"就是真没人负责的格。
+    // run 6a5facf7：入口把 276 格只派了 223 格、剩 L3 左半 28 格与 L4 25 格留给自己
+    // "补做"，却既没派工也没 claim_part，最后在重复 inspect 里被无进展守卫熔断。
+    // 这里在入口最常看的三个读取出口（施工清单、单部件检查、全场验收）都带出这段事实，
+    // 并给出两条可执行路径；是否 finish 仍由验收者判断（判断式验收不新增强制闸门）。
+    function coverageReport() {
+        const allocation = job.teamContext?.allocation;
+        if (!Array.isArray(allocation) || !allocation.length || !job.assignment) return null;
+        const remaining = new Set((job.checklist?.parts ?? []).filter(part => part.remaining > 0).map(part => part.id));
+        if (!remaining.size) return null;
+        const open = allocation.filter(entry => entry.unallocated > 0 && remaining.has(entry.partId));
+        if (!open.length) return null;
+        const total = allocation.reduce((sum, entry) => sum + entry.total, 0);
+        const unallocated = open.reduce((sum, entry) => sum + entry.unallocated, 0);
+        const parts = open.slice(0, 4).map(entry => ({ partId: entry.partId, total: entry.total,
+            unallocated: entry.unallocated, sampleWorld: entry.sampleWorld ?? [], truncated: entry.truncated === true }));
+        const inFlight = (job.teamContext?.tasks ?? []).filter(task => ['queued', 'running'].includes(task.status)).length;
+        const detail = parts.map(part => part.partId + ' ' + part.unallocated + ' 格').join('、') + (open.length > parts.length ? ' 等' : '');
+        return {
+            total, dispatched: total - unallocated, unallocated, inFlight, parts,
+            ...(open.length > parts.length ? { partsTruncated: true } : {}),
+            note: '收尾检查：还有 ' + open.length + ' 个部件共 ' + unallocated + ' 格没有任何任务覆盖（' + detail +
+                '），这些格不会被任何施工成员建到。收尾前二选一：① 用 delegate_task 把剩余范围派给成员；' +
+                '② 自己施工要先 claim_part 认领该部件，再用 partId+assignmentVersion 放置。' +
+                '若判断现状已符合用户要求，仍可 finish。'
+        };
+    }
     function snapshot() {
         const state = world.snapshot();
         if (state.dimension !== job.dimension) throw new Error('当前维度与任务维度不一致');
@@ -320,6 +352,9 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             report.blueprint = null;
         }
         report.site = scanSite(siteRegion());
+        // 收尾检查：未分配格随验收证据一起回传，并留到下一轮的 lastInspection。
+        const coverage = coverageReport();
+        if (coverage) report.coverage = coverage;
         const overwrites = job.teamContext?.overwrites ?? [];
         if (overwrites.length) report.overwrites = overwrites;
         report.status = (report.blueprint?.differenceCount || report.demolition?.differenceCount) ? 'differences' : 'observed';
@@ -329,7 +364,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
         // 模型每轮只能从上下文（lastInspection / recentEvents）看到之前的工具结果：
         // 现场证据必须随 lastInspection 留到下一轮，验收者提交 finish 时才看得到。
         job.lastInspection = { ...job.lastInspection, blueprint: report.blueprint, site: report.site,
-            ...(report.overwrites ? { overwrites: report.overwrites } : {}), note: report.note };
+            ...(coverage ? { coverage } : {}), ...(report.overwrites ? { overwrites: report.overwrites } : {}), note: report.note };
         return report;
     }
 
@@ -467,7 +502,12 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             if (job.demolition) throw new Error('本任务已有拆除目标，不能通过新建蓝图替代拆除验收');
             snapshot();
             if (!job.plan.requirements.length) throw new Error('先用 update_plan 记录原始需求和整体计划');
-            const origin = args.origin == null ? job.origin : coordinates(args.origin, '设计原点');
+            // 团队任务的成员传了 origin 就直接忽略：任务原点由运行时给定（job.origin，
+            // 即工位原点或工程原点），成员改不了它，传别的值只会被下面的锁拒绝。
+            // run 9aafab0d 里两位成员各自把自己范围的最小角当成设计原点传进来，各多花
+            // 一次请求才被"用户指定的施工原点不能移动"劝退——而用户并没有指定过原点。
+            // 入口没有 teamTask，不受影响：它仍可以按规则自己选设计原点。
+            const origin = job.teamTask || args.origin == null ? job.origin : coordinates(args.origin, '设计原点');
             nearSite(origin, 32);
             if (job.originLocked && origin.some((n, i) => n !== job.origin[i])) throw new Error('用户指定的施工原点不能移动');
             const preserve = completedCells();
@@ -634,6 +674,19 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 if (!team) return { claims: {}, note: '没有团队协作通道，部件无排他约束' };
                 return team.queryClaims(job);
             }
+            // 平等协商：入口在协商阶段不带 recipient 的消息是发给全组的提案，不是发给玩家的
+            // 私信。run 9aafab0d 里第一条提案因此只到了玩家、第二条只到一个队友，第三名成员
+            // 全程不知道有协商，入口却以为已经征询过全组。只在入口尚未持有施工任务、且没写
+            // recipient 时生效：改道到下面同一个 broadcast 分支（连线限制与返回值都沿用现有逻辑）。
+            // 改道发生在 teamGate 之后，所以这里补查 broadcast 的权限。
+            const proposalToTeam = name === 'send_message' && args.recipient == null && job.teamRunId && !job.teamTask &&
+                team?.runtime && isConsensusEntry(team.spec(), team.self);
+            if (proposalToTeam) {
+                const { allowed, role } = actionAllowed(team.spec(), team.self, 'broadcast');
+                if (!allowed) throw Object.assign(new Error('团队角色 ' + role + ' 不允许执行 broadcast（team.json 由组织者配置；需要该能力请向用户申请调整角色）'),
+                    { code: 'TEAM_ROLE_DENIED', field: 'name' });
+                name = 'broadcast';
+            }
             if (name === 'send_message') {
                 const text = requiredText(args.text, '消息内容');
                 const recipient = args.recipient ?? job.owner;
@@ -694,13 +747,26 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 return observation;
             }
             if (name === 'inspect_build') return inspect({project:Boolean(team?.spec() && roleOf(team.spec(),team.self).finishGate)});
-            if (name === 'get_build_checklist') return { status: 'observed', checklist: refreshChecklist(job, world) };
+            if (name === 'get_build_checklist') {
+                const checklist = refreshChecklist(job, world);
+                const coverage = coverageReport();
+                return { status: 'observed', checklist, ...(coverage ? { coverage } : {}) };
+            }
             if (name === 'inspect_part') {
                 if(args.assignmentVersion!=null&&args.assignmentVersion!==job.assignmentVersion)
                     throw new Error('蓝图版本已变化，请使用当前施工清单版本');
                 const result = inspectPart(job, world, args.partId, args);
                 refreshChecklist(job, world);
-                return { ...result, differenceReasons: result.reasons };
+                // 单部件收尾检查：该部件还有多少格没有任何任务覆盖（入口反复 inspect 同一部件时
+                // 直接看到"没人负责"，而不是只看到 missing）。
+                const allocation = job.teamContext?.allocation?.find(entry => entry.partId === args.partId);
+                const coverage = allocation && allocation.unallocated > 0 && result.remaining > 0 ? {
+                    partId: allocation.partId, total: allocation.total, unallocated: allocation.unallocated,
+                    sampleWorld: allocation.sampleWorld ?? [], truncated: allocation.truncated === true,
+                    note: '该部件还有 ' + allocation.unallocated + ' 格没有任何任务覆盖（样例 ' +
+                        JSON.stringify(allocation.sampleWorld?.[0] ?? []) + '）：派工，或自己 claim_part 认领后按 partId 放置。'
+                } : null;
+                return { ...result, differenceReasons: result.reasons, ...(coverage ? { coverage } : {}) };
             }
             if (name === 'inspect_blueprint') {
                 const origin = job.design?.origin ?? job.origin;

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { COORDINATION_WAIT_TIMEOUT_MS, tallyVotes, requiresUnanimousConsensus } from './team-state.js';
 
-export function createTeamClient({ name, spec, channel = process, onError = error => console.error('[Team]', error.message) }) {
+export function createTeamClient({ name, spec, channel = process, onError = error => console.error('[Team]', error.message),
+    coordinationWaitTimeoutMs = COORDINATION_WAIT_TIMEOUT_MS, now = Date.now, pollMs = 1000 }) {
     const members = Object.keys(spec.agents);
     const entry = spec.entryAgent ?? members.find(agent => spec.agents[agent].role === 'lead') ?? members[0];
     const pending = new Map();
@@ -63,6 +65,13 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
     }
     // Profiles can wait for coordination before dispatch. Only a real
     // inbox reply wakes this coordination wait; player questions stay pending.
+    // A reply may never come (a member kicked by the server, a lost request),
+    // so the wait is also bounded: after the timeout the entry agent is woken
+    // with the facts it needs to settle on the replies it already has.
+    // A wait is identified by its reason and the conversation it started from.
+    // The same wait is announced once; anything new (a reply, a new message, a
+    // different reason) is a new wait with its own full time.
+    let waitingSince, announcedWait;
     function resumeCoordination() {
         if (!latestReply || latestReply.id === resumedReply || controller.status() !== 'waiting_user') return;
         const job = controller.snapshot();
@@ -71,11 +80,43 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
         try {
             const resumed = controller.resume();
             resumedReply = latestReply.id;
+            waitingSince = undefined;
             resumed.catch(onError);
         } catch (error) {
             // A reply may arrive while the waiting checkpoint is finishing.
             if (error.message !== '当前任务仍在运行') throw error;
         }
+    }
+    function resumeOnTimeout() {
+        const job = inCoordinationWait();
+        if (!job || closed) { waitingSince = undefined; return; }
+        // 重新进入等待状态（上一轮 tick 不在等待中）：从这里开始计时。
+        waitingSince ??= now();
+        if (now() - waitingSince < coordinationWaitTimeoutMs) return;
+        const wait = JSON.stringify([job.result.reason, (job.messages ?? []).length]);
+        if (announcedWait === wait) return;
+        // 让入口自己计票并收尾，而不是替它宣布结果：它仍要按预设公布、留证据、落实。
+        const noted = controller.noteCoordinationTimeout?.(tallyVotes(job.messages ?? [], members.filter(member => member !== name)));
+        if (!noted?.ok) return;
+        announcedWait = wait;
+        // 平等协商：等待队友表态超时后，协商闸门放行（否则一位掉线的成员会让工程永久卡在
+        // 讨论阶段）。只做标记，不替入口决定是否派工；失败不阻塞唤醒。
+        if (requiresUnanimousConsensus(spec)) {
+            send('consensus_timeout', { runId: job.teamRunId }).catch(error => onError(new Error('标记协商超时失败：' + error.message)));
+        }
+        try {
+            const resumed = controller.resume();
+            resumed.catch(onError);
+        } catch (error) {
+            if (error.message !== '当前任务仍在运行') throw error;
+        }
+    }
+    function inCoordinationWait() {
+        if (name !== entry || !controller || controller.status() !== 'waiting_user') return null;
+        const job = controller.snapshot();
+        if (!job || job.teamTask || job.teamCoordination || job.teamPaused || job.result?.stopRequested ||
+            !job.result?.reason?.startsWith('【等队友】')) return null;
+        return job;
     }
     async function tick() {
         if (!controller || ticking || closed) return;
@@ -91,6 +132,7 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
             }
             if (ack.length) await send('ack', { ids: ack });
             resumeCoordination();
+            resumeOnTimeout();
             if (!busy && controller.canAcceptTask()) {
                 const assignment = await send('take_task');
                 if (assignment) {
@@ -104,7 +146,7 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
     const sendHeartbeat = () => send('heartbeat', { status: controller.status(), canAcceptTask: !busy && controller.canAcceptTask(),
         placementProgress: controller.placementProgress?.() });
     const heartbeat = setInterval(() => { if (controller && !closed) sendHeartbeat().catch(onError); }, 2000);
-    const poll = setInterval(tick, 1000);
+    const poll = setInterval(tick, pollMs);
     heartbeat.unref?.(); poll.unref?.();
     return {
         runtime: true, self: name, spec: () => spec, close,

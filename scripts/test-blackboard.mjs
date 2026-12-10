@@ -96,6 +96,52 @@ assert(decisionInstructions(jobView,{runtime:true,self:'designer1',spec:()=>spec
  assert.equal(attempts,2);assert.equal(generated.blueprint.blocks.length,2);
 }
 
+// 推理把输出预算吃光（DeepSeek 的实际形态）：识别为截断后关闭 reasoning 重试一次，
+// 而不是让整份草稿失败（run 75840a17：purpose=blueprint_blackboard 只有 4096，
+// out/reasoning 都顶满 → API_INCOMPLETE，黑板 revision 一直是 0）。
+{
+ let attempts=0; const recovery=[];
+ const design=createBlackboardBlueprintDesigner({async sendRequest(turns,prompt,_unused,options){
+  attempts++; recovery.push(options.blueprintRecovery===true);
+  if (attempts===1) throw Object.assign(new Error('DeepSeek API: incomplete model response'),
+      { code:'API_INCOMPLETE', incompleteReason:'max_output_tokens', outputTokens:4096, outputBudget:4096 });
+  return JSON.stringify(draft());
+ }});
+ const generated=await design({origin:[0,0,0],run:{origin:[0,0,0],spec:{}},ORIGINAL_GOAL:'两格平台',protectedCells:{}});
+ assert.equal(attempts,2); assert.deepEqual(recovery,[false,true],'第二次关闭 reasoning 重试');
+ assert.equal(generated.blueprint.blocks.length,2);
+ let twice=0;
+ const failing=createBlackboardBlueprintDesigner({async sendRequest(){ twice++;
+  throw Object.assign(new Error('DeepSeek API: incomplete model response'),
+      { code:'API_INCOMPLETE', incompleteReason:'max_output_tokens', outputTokens:4096, outputBudget:4096 }); }});
+ await assert.rejects(failing({origin:[0,0,0],run:{origin:[0,0,0],spec:{}},ORIGINAL_GOAL:'两格平台',protectedCells:{}}), /incomplete/i);
+ assert.equal(twice,2,'只做一次恢复重试');
+}
+
+// 重叠的不同材质会被编译器判为材料冲突：修复请求必须带 expected（含全部冲突清单），
+// 提示词也要教 replace 的写法（run 75840a17 后续：三次草稿都因重叠被拒）。
+{
+ let call=0; const repairs=[]; let promptSeen='';
+ const design=createBlackboardBlueprintDesigner({async sendRequest(turns,prompt,_unused,options){
+  call++; promptSeen=prompt;
+  if (call===1) return JSON.stringify({summary:'重叠草稿',coverage:[{requirementId:'goal',evidence:'x'}],shapes:[
+    {kind:'box',part:'base',min:[0,0,0],max:[1,0,0],block:'stone'},
+    {kind:'box',part:'base',min:[0,0,0],max:[0,0,0],block:'red_concrete'}]});
+  repairs.push(JSON.parse(turns.at(-1).content).repair);
+  return JSON.stringify({summary:'修正后',coverage:[{requirementId:'goal',evidence:'x'}],shapes:[
+    {kind:'box',part:'base',min:[0,0,0],max:[1,0,0],block:'stone'},
+    {kind:'replace',part:'accent',min:[0,0,0],max:[0,0,0],from:'stone',block:'red_concrete'}]});
+ }});
+ const generated=await design({origin:[0,0,0],run:{origin:[0,0,0],spec:{}},ORIGINAL_GOAL:'两格平台',protectedCells:{}});
+ assert.equal(call,2); assert.equal(generated.blueprint.blocks.length,2);
+ assert.match(promptSeen,/kind:"replace"/,'提示词教 replace');
+ assert.match(promptSeen,/must not overlap/,'提示词写明不能重叠');
+ assert.equal(repairs[0].field,'shapes[1].block');
+ assert.equal(repairs[0].expected?.issueCount,1,'修复带上冲突总数');
+ assert(Array.isArray(repairs[0].expected?.issues)&&repairs[0].expected.issues.length>=1,'修复带上每处冲突');
+ assert(repairs[0].rejectedDraft.includes('重叠草稿'),'修复附带被拒草稿');
+}
+
 // Atomic versions, non-message resource access, immutable artifacts and persistence.
 const dir=await mkdtemp(join(tmpdir(),'mindcraft-blackboard-'));
 try{

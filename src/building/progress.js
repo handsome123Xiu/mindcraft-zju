@@ -28,6 +28,16 @@ export function createProgressTracker(job, world) {
                 tasks: job.teamContext.tasks?.map(t => [t.id, t.status, t.to, t.attempt]),
                 proposals: job.teamContext.proposals?.map(p => [p.id, p.status])
             }),
+            // 协商进展也算进展：成员的同意/反对到达、轮次推进、收到新的团队事件，
+            // 都会重置"无进展"计数。run 50d8f16e 入口在等同意期间被判为空转熔断，
+            // 而那时 arch_2/arch_3 的【同意】已经到达。
+            observe('teamEvents', job.teamEventRevision == null ? null : job.teamEventRevision),
+            observe('consensus', job.teamContext?.consensus && {
+                round: job.teamContext.consensus.round,
+                agreed: job.teamContext.consensus.agreed,
+                objected: job.teamContext.consensus.objected,
+                timedOut: job.teamContext.consensus.timedOut === true
+            }),
             observe('observation', job.observation && { region: job.observation.region, counts: job.observation.counts,
                 occupied: job.observation.occupied, offset: job.observation.offset, unloaded: job.observation.unloaded }),
             observe('inspection', job.lastInspection && { verified: job.lastInspection.verified, differences: job.lastInspection.differences })

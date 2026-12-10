@@ -294,6 +294,10 @@ for (const [key, worker] of [['centralized', 'builder_1'], ['peers', 'arch_2'], 
     assert(actionAllowed(spec, worker, 'design_blueprint').allowed, key + ' / ' + worker + ' 可发布局部蓝图');
 }
 assert(!actionAllowed(TEAM_PRESETS.voting(), 'voter_1', 'delegate_task').allowed, '投票者不派工');
+// The vote wait is bounded by the client (COORDINATION_WAIT_TIMEOUT_MS = 3 min); the
+// lead's instructions must say so, or it keeps waiting for members who never answer.
+assert.match(TEAM_PRESETS.voting().agents.lead.instructions, /等待有 3 分钟时限.*按已收到的票数计票并公布结果，不要继续等他们/,
+    '投票入口文案写明等待时限与超时后的做法');
 assert(actionAllowed(TEAM_PRESETS.peers(), 'arch_2', 'delegate_task').allowed, '平权协商成员可以相互登记任务');
 // 接力成员提交现场证据，交付后下一棒才可领取。
 {
