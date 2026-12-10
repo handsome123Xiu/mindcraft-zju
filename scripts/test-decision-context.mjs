@@ -47,7 +47,45 @@ assert.equal(context.blueprint.design.shapes, undefined, 'geometry is retrieved 
 assert.deepEqual(context.recentEvents.at(-1).output.suggestions, suggestions, 'retain current executable repair advice');
 assert(context.recentEvents.slice(0,-1).every(event => !event.output.suggestions));
 assert.equal(JSON.stringify(job), before, 'compaction must never mutate saved facts/audit');
-assert(request.instructions.length < 12000, 'system prompt must not grow back to 26k chars');
+// 2026-12-10：12000 → 12500。加入"建议在首次放置前观察施工范围"这句（276 字符）前，
+// 这条提示词已经是 11990，只剩 10 字符余量，任何一句话都放不进去。用户选择提高上限
+// 而不是裁剪现有指令（与 2026-11-16 的 11000 → 12000 同一取舍）。
+const PROMPT_LIMIT = 12500;
+assert(request.instructions.length < PROMPT_LIMIT,
+    'system prompt must not grow back to 26k chars (now ' + request.instructions.length + ', limit ' + PROMPT_LIMIT + ')');
+// 搭建前先看一眼场地：弱约束。日志里 30 个有施工的 run 有 26 个从未观察就直接 place，
+// 放置只检查要写的格子，范围外的地形/建筑/队友工程要撞上 occupied 才发现。
+// 这句必须留在提示词里、只出现一次，并且保持"建议"——不能悄悄变成强制闸门。
+{
+    const observe = request.instructions.slice(request.instructions.indexOf('Observation:'));
+    const start = observe.indexOf('Recommended, not required: before the first placement');
+    assert(start >= 0, '提示词建议在首次放置前观察施工范围及周边');
+    assert.equal(request.instructions.split('Recommended, not required: before the first placement').length - 1, 1, '这句只说一次');
+    const sentence = observe.slice(start, observe.indexOf('observedAt,', start));
+    assert.match(sentence, /inspect_part, observe_cells or observe_environment/, '给出可用的观察工具');
+    assert.match(sentence, /placement only checks the cells it writes/, '说明原因：范围外的东西不会被发现');
+    assert.match(sentence, /teammates' work/, '点名队友的工程，防止建筑冲突');
+    assert.match(sentence, /Recommended, not required/, '是建议，不是强制');
+    assert.doesNotMatch(sentence, /\bmust\b|\brequired before\b|\bnever place\b/, '弱约束：不写成硬性拦截');
+}
+// 没有强制拦截：未观察就提交放置，执行层照常执行，不因缺少观察被拒。
+{
+    const { createBuildingTools } = await import('../src/building/tools.js');
+    // 目标格正下方垫一块支撑面：放置需要一个可以贴合的相邻面，这是放置本来的规则。
+    const blocks = new Map([['0,-1,0', 'stone']]);
+    const tools = createBuildingTools({ world: {
+        read: pos => blocks.get(pos.join(',')) ?? 'air',
+        snapshot: () => ({ dimension: 'overworld', position: [0, 0, 4], gameMode: 'creative' }), async prepare() {},
+        inspectBlock: () => ({ status: 'observed' }), async lookAt() { return {}; },
+        async place(cell) { blocks.set(cell.pos.join(','), cell.block); return 'placed'; }
+    }, job: { origin: [0, 0, 0], dimension: 'overworld', owner: 'user', placed: {}, removed: {}, placementAttempts: 0,
+        observation: undefined, blockObservations: [],
+        assignment: { version: 1, dimension: 'overworld', blueprint: compileBlueprint({ shapes: [{ kind: 'point', at: [0, 0, 0], block: 'stone' }] }, [0, 0, 0]) }, assignmentVersion: 1,
+        plan: { requirements: [{ id: 'goal', description: 'x' }], steps: [] }, events: [] } });
+    const placed = await tools.call('place_block', { position: [0, 0, 0], block: 'stone' });
+    assert.equal(placed.status, 'completed', '没有观察记录也能放置：弱约束只在提示词里。实际：' + JSON.stringify(placed.differences));
+    assert.equal(blocks.get('0,0,0'), 'stone');
+}
 assert(request.turns[0].content.length < 6500, 'large old tool results cannot dominate decisions');
 assert.equal(context.observation.nextOffset, 32, 'continue from visible page, not original longer page');
 assert.equal(context.observation.occupiedTruncated, true);
