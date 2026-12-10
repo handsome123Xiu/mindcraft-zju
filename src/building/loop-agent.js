@@ -413,6 +413,8 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                 job.decisions++;
                 let action;
                 let output;
+                // parseAction 的容错说明：每轮新建，循环尾部回传到反馈上。
+                const notes = {};
                 const decisionRevision = job.inputRevision;
                 const teamRevision = job.teamEventRevision ?? 0;
                 decisionTeamRevision = teamRevision;
@@ -445,175 +447,216 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                         null, { signal, runId: job.id, purpose: 'decision', nativeFunctions: request.nativeFunctions,
                             contextMetrics: { ...request.contextMetrics, instructionsChars: instructions.length } });
                     signal.throwIfAborted();
-                    action = parseAction(text);
+                    // notes 带出协议容错的结果（被忽略的追加段、从 batch 拆出的
+                    // 顶层动作）；action 本身始终是合法动作。
+                    action = parseAction(text, notes);
+                    // batch.steps 里混入的顶层动作：batch 全部成功后作为独立动作执行。
+                    const followUp = notes.followUp ?? null;
                     // 持有验收权的成员可以在协调回合提交 finish：全员 finish 的范式里，
                     // 空闲成员正是被队友的 finish 通知唤醒来表态的。
                     const coordinationFinish = action.action === 'finish' && Boolean(team?.spec()) && roleOf(team.spec(), team.self).finishGate;
                     if (job.teamCoordination && !['tool', 'batch', 'end_turn', 'blocked'].includes(action.action) && !coordinationFinish) throw new Error('当前仅为队友协调回合：观察、让路、回复后 end_turn，不能修改施工任务');
+                    // 同一道闸门对拆出的顶层动作生效，且必须在任何步骤执行之前：
+                    // 否则协调回合可以借 batch 先施工、再交付。
+                    if (followUp && job.teamCoordination && !['end_turn', 'blocked'].includes(followUp.action) &&
+                        !(followUp.action === 'finish' && roleOf(team.spec(), team.self).finishGate)) {
+                        throw new Error('当前仅为队友协调回合：' + followUp.action + ' 不能放在 batch 里，也不能在协调回合执行');
+                    }
                     if(action.action==='batch' && action.steps.some(step=>step.name==='wait_for_blackboard')) throw new Error('wait_for_blackboard 必须单独调用');
                     // Persist the proposed action before invoking anything with side effects.
                     record('decision', action.action, action, { status: 'selected' });
                     await checkpoint();
                     signal.throwIfAborted();
                     if (job.inputRevision !== decisionRevision) throw new InputChangedError('收到新的用户消息，重新决策');
-                    if (action.action === 'update_plan') output = updatePlan(job, action);
-                    if (action.action === 'tool') {
-                        job.status = PLACEMENT_ACTIONS.includes(action.name) ? 'building' : DEMOLITION_ACTIONS.includes(action.name) ? 'demolishing' :
-                            ({ observe_environment: 'observing', observe_cells: 'observing', inspect_block: 'observing', look_at: 'looking',
-                                inspect_build: 'verifying', move_to: 'moving', fly_to: 'flying', land_at: 'landing', dig_block: 'demolishing' })[action.name] ?? 'thinking';
-                        output = await tools.call(action.name, action.args, signal);
-                        if(action.name==='wait_for_blackboard' && output.status==='waiting_blackboard') {
-                            session.waitRevision=teamRevision;
-                            result={status:'waiting_team',reason:'等待共享黑板更新'};
+                    // 执行一个顶层动作。batch 之后顺延的 followUp 走同一个执行体，
+                    // 所以交付/等待/收尾的每一道闸门对它同样生效。形参是局部变量：
+                    // 外层 action 始终是模型提交的动作，供反馈归属与重复检测使用。
+                    const runAction = async current => {
+                        if (current.action === 'update_plan') output = updatePlan(job, current);
+                        if (current.action === 'tool') {
+                            job.status = PLACEMENT_ACTIONS.includes(current.name) ? 'building' : DEMOLITION_ACTIONS.includes(current.name) ? 'demolishing' :
+                                ({ observe_environment: 'observing', observe_cells: 'observing', inspect_block: 'observing', look_at: 'looking',
+                                    inspect_build: 'verifying', move_to: 'moving', fly_to: 'flying', land_at: 'landing', dig_block: 'demolishing' })[current.name] ?? 'thinking';
+                            output = await tools.call(current.name, current.args, signal);
+                            if(current.name==='wait_for_blackboard' && output.status==='waiting_blackboard') {
+                                session.waitRevision=teamRevision;
+                                result={status:'waiting_team',reason:'等待共享黑板更新'};
+                            }
                         }
-                    }
-                    if (action.action === 'batch') {
-                        // A batch is sequential tool steps under the same budget and
-                        // validation as single calls; the first failure stops it.
-                        const preview = { plan: structuredClone(job.plan) };
-                        for (const step of action.steps) if (step.name === 'update_plan') {
-                            if (job.teamCoordination) throw new Error('队友协调回合不能修改施工计划');
-                            updatePlan(preview, step.args);
-                        }
-                        const results = [];
-                        for (const [index, step] of action.steps.entries()) {
-                            signal?.throwIfAborted();
-                            const args = step.args ?? {};
-                            validateBatchStep(step.name, args);
-                            job.status = PLACEMENT_ACTIONS.includes(step.name) ? 'building' : DEMOLITION_ACTIONS.includes(step.name) ? 'demolishing' : 'thinking';
-                            try {
-                                const result = step.name === 'update_plan' ? updatePlan(job, args) : await tools.call(step.name, args, signal);
-                                results.push({ index, name: step.name, status: result?.status ?? 'ok', result: compactResult(result) });
-                                record('tool', step.name, step.args, compactResult(result));
-                                if (['error', 'blocked'].includes(results.at(-1).status)) break;
-                            } catch (error) {
+                        if (current.action === 'batch') {
+                            // A batch is sequential tool steps under the same budget and
+                            // validation as single calls; the first failure stops it.
+                            const preview = { plan: structuredClone(job.plan) };
+                            for (const step of current.steps) if (step.name === 'update_plan') {
+                                if (job.teamCoordination) throw new Error('队友协调回合不能修改施工计划');
+                                updatePlan(preview, step.args);
+                            }
+                            const results = [];
+                            for (const [index, step] of current.steps.entries()) {
                                 signal?.throwIfAborted();
-                                results.push({ index, name: step.name, status: 'error', message: error.message });
-                                break;
+                                const args = step.args ?? {};
+                                validateBatchStep(step.name, args);
+                                job.status = PLACEMENT_ACTIONS.includes(step.name) ? 'building' : DEMOLITION_ACTIONS.includes(step.name) ? 'demolishing' : 'thinking';
+                                try {
+                                    const result = step.name === 'update_plan' ? updatePlan(job, args) : await tools.call(step.name, args, signal);
+                                    results.push({ index, name: step.name, status: result?.status ?? 'ok', result: compactResult(result) });
+                                    record('tool', step.name, step.args, compactResult(result));
+                                    if (['error', 'blocked'].includes(results.at(-1).status)) break;
+                                } catch (error) {
+                                    signal?.throwIfAborted();
+                                    results.push({ index, name: step.name, status: 'error', message: error.message });
+                                    break;
+                                }
                             }
+                            const failed = results.find(item => item.status === 'error' || item.status === 'blocked');
+                            output = { status: failed ? 'blocked' : 'completed', action: 'batch',
+                                steps: results, executed: results.length, ...(failed ? { failedAt: failed.index, reason: failed.message ?? failed.result?.reason } : {}) };
                         }
-                        const failed = results.find(item => item.status === 'error' || item.status === 'blocked');
-                        output = { status: failed ? 'blocked' : 'completed', action: 'batch',
-                            steps: results, executed: results.length, ...(failed ? { failedAt: failed.index, reason: failed.message ?? failed.result?.reason } : {}) };
-                    }
-                    if (action.action === 'skill') {
-                        job.status = 'designing';
-                        if (!job.plan.steps.length) throw protocolError('steps',
-                            '请先制定整体计划：design_blueprint 在计划存在后才被接受',
-                            { steps: [{ id: 's1', title: '设计并验收', success: '现场与蓝图一致', status: 'running' }] },
-                            'INVALID_PLAN');
-                        output = await tools.useSkill(action.name, action.args, signal);
-                        if (output.status==='draft_submitted')
-                            result={status:'completed',submittedDraft:true,draftId:output.draftId,summary:output.summary};
-                    }
-                    if (action.action === 'blocked') {
-                        result = { status: 'blocked', reason: requiredText(action.reason, '阻塞原因') };
-                        output = result;
-                    }
-                    if (action.action === 'wait_for_team') {
-                        if (!team?.runtime) throw new Error('没有团队运行时');
-                        // 持有正在执行的委托且没有未完成协作者时，等待必须有
-                        // 唤醒源：task_result 事件只发给 lead 与发起者，等待队友
-                        // 任务结束的 builder 永远等不到。范围已全部验收就直接
-                        // 指路 complete_task；否则挂短超时自唤醒并注入事实反馈。
-                        if (job.teamTask && !pendingChildren(job).length) {
-                            const remaining = tools.remainingInTask();
-                            if (!remaining) throw new Error('本委托范围内的部件已全部现场验收通过，没有等待中的协作者；请直接 complete_task 结束本任务。任务描述中超出 workScope 的后续层属于其他排队任务，不是本任务的完成条件');
-                            if ((job.teamEventRevision ?? 0) === teamRevision) {
-                                if (job.teamWaitRetry?.revision === teamRevision && job.teamWaitRetry.remaining === remaining) {
-                                    result = { status: 'blocked', reason: '未收到可推进施工的团队事件，复查后仍有 ' + remaining + ' 格未验收；释放当前委托，由协调者检查支撑与派工顺序' };
-                                    output = result;
-                                } else session.waitRemaining = remaining;
-                            }
+                        if (current.action === 'skill') {
+                            job.status = 'designing';
+                            if (!job.plan.steps.length) throw protocolError('steps',
+                                '请先制定整体计划：design_blueprint 在计划存在后才被接受',
+                                { steps: [{ id: 's1', title: '设计并验收', success: '现场与蓝图一致', status: 'running' }] },
+                                'INVALID_PLAN');
+                            output = await tools.useSkill(current.name, current.args, signal);
+                            if (output.status==='draft_submitted')
+                                result={status:'completed',submittedDraft:true,draftId:output.draftId,summary:output.summary};
                         }
-                        const recovery = dispatchedBlockers(job,team);
-                        if (result?.status === 'blocked') {
-                            // After a retry with no progress, settle the task and notify its dispatcher.
-                        } else if (!job.teamTask && recovery.length) {
-                            output = {status:'recovery_required',taskIds:recovery.map(task=>task.id),
-                                message:'你派出的任务仍 blocked，其他 running 成员可能也在等它提供支撑。请核对当前事实和成员状态，用 reassign_task 恢复原任务；消息不能改变 scope。若条件确实无法解除，向用户说明，不要继续等待同一事件。'};
-                        } else if (!job.teamTask && !coordinatorHasWork()) {
-                            // "没有可执行任务"可能是运行时接管尚未完成（进程退出
-                            // 检测、重派与 sweep 都是秒级粒度）。转等待事件而非立刻
-                            // 报错：重派/结束事件会推进 revision 并唤醒。
-                            if (job.teamContext?.tasks?.some(task => !['completed', 'cancelled', 'failed'].includes(task.status))) {
-                                session.waitRevision = teamRevision;
-                                result = { status: 'waiting_team', reason: '暂无正在执行或可领取的子任务，等待运行时接管/结算事件', automatic: true };
-                                output = { ...result, note: 'runtime takeover may still be in progress; task events will wake this run' };
-                            } else if ((job.teamEventRevision ?? 0) !== teamRevision) {
-                                // 决定等待的瞬间任务刚好结算：让模型读取新事件后继续，而不是报错重试。
-                                output = { status: 'received', message: '有新的团队事件，请读取后继续决策' };
-                            } else throw new Error('没有正在执行或可领取的子任务。检查 team.agents 的 canAcceptTask 和任务 claimStalled；用 reassign_task(taskId, recipient) 重派阻塞或未领取的任务，用户主动暂停的成员需要用户恢复');
-                        }
-                        else if ((job.teamEventRevision ?? 0) !== teamRevision) output = { status: 'received', message: '有新的团队事件，请读取后继续决策' };
-                        else {
-                            session.waitRevision = teamRevision;
-                            result = { status: 'waiting_team', reason: action.reason?.trim() || '等待团队任务事件' };
+                        if (current.action === 'blocked') {
+                            result = { status: 'blocked', reason: requiredText(current.reason, '阻塞原因') };
                             output = result;
                         }
-                    }
-                    if (action.action === 'complete_task') {
-                        if (!job.teamTask) throw new Error('当前不是团队子任务，请使用 finish');
-                        if (job.teamTask.handoffStage < job.teamContext?.handoff?.stages.length &&
-                            !job.teamContext.tasks.some(task => task.parentId === job.teamTask.id && !['cancelled', 'superseded'].includes(task.status))) {
-                            throw new Error('请先用 delegate_task 登记下一棒，再提交本棒的现场验收');
-                        }
-                        if (pendingChildren(job).length) throw new Error('协作子任务尚未完成，请 wait_for_team 或联系 lead 处理阻塞');
-                        if (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done')) throw new Error('子任务计划仍有未完成步骤');
-                        result = { status: 'completed', summary: requiredText(action.summary, '完成说明'), teamEvidence: tools.inspectTask() };
-                        output = result;
-                        // 交付时已有队友提交 finish：先结算任务，本轮直接转入验收表态。
-                        // 否则最后交付的成员空闲后等不到新的 finish 通知，只能靠超时弃权兜底。
-                        if (await deliverForAcceptance(result)) result = null;
-                    }
-                    if (['end_turn', 'wait_for_user'].includes(action.action)) {
-                        if (!job.teamCoordination && job.messages.at(-1)?.role !== 'assistant') throw new Error('请先用 send_message 回复或向用户提问');
-                        if (action.action === 'end_turn') {
-                            if (job.assignment || job.demolition || job.plan.steps.length || job.placementAttempts || job.demolitionAttempts) {
-                                throw new Error('建筑任务不能用 end_turn 跳过验收，请使用 finish 或 wait_for_user');
+                        if (current.action === 'wait_for_team') {
+                            if (!team?.runtime) throw new Error('没有团队运行时');
+                            // 持有正在执行的委托且没有未完成协作者时，等待必须有
+                            // 唤醒源：task_result 事件只发给 lead 与发起者，等待队友
+                            // 任务结束的 builder 永远等不到。范围已全部验收就直接
+                            // 指路 complete_task；否则挂短超时自唤醒并注入事实反馈。
+                            if (job.teamTask && !pendingChildren(job).length) {
+                                const remaining = tools.remainingInTask();
+                                if (!remaining) throw new Error('本委托范围内的部件已全部现场验收通过，没有等待中的协作者；请直接 complete_task 结束本任务。任务描述中超出 workScope 的后续层属于其他排队任务，不是本任务的完成条件');
+                                if ((job.teamEventRevision ?? 0) === teamRevision) {
+                                    if (job.teamWaitRetry?.revision === teamRevision && job.teamWaitRetry.remaining === remaining) {
+                                        result = { status: 'blocked', reason: '未收到可推进施工的团队事件，复查后仍有 ' + remaining + ' 格未验收；释放当前委托，由协调者检查支撑与派工顺序' };
+                                        output = result;
+                                    } else session.waitRemaining = remaining;
+                                }
                             }
-                            result = { status: 'completed', outcome: 'conversation' };
-                            if (team?.runtime && !job.teamTask && !job.teamCoordination) await team.finish(job, { outcome: 'conversation' });
-                        } else result = { status: 'waiting_user', reason: requiredText(action.reason, '待澄清事项') };
-                        output = result;
-                    }
-                    if (action.action === 'finish') {
-                        // 判断式验收：机器差异只是证据，不再阻断提交；是否结束由验收者判断。
-                        // 单人任务（无团队）保持原有严格闸门，行为零变化。
-                        const gate = team?.spec() ? roleOf(team.spec(), team.self).finishGate : false;
-                        if (job.teamTask && !gate) throw new Error('请用 complete_task 完成自己的委托部件');
-                        if (team?.spec() && !gate) throw new Error('缺少全局验收权限，请向团队入口汇报完成情况');
-                        const judged = Boolean(team?.spec());
-                        const handoff = Boolean(job.teamContext?.handoff);
-                        if (handoff && job.teamTask) throw new Error('接力成员用 complete_task 交付本棒，入口负责整体验收');
-                        const inspection = tools.inspect({project:judged});
-                        if (!judged) {
-                            if (inspection.differences.length) throw Object.assign(
-                                new Error('现场验收尚未通过：' + JSON.stringify(compactResult(inspection))),
-                                { code: 'SITE_DIFFERENCES', recovery: 'Read differences: missing cells -> place via inspect_part suggestions; occupied/wrong-material cells -> dig_block(expectedBlock=observed) then place. Re-run inspect_build before finishing.' });
-                            if (job.assignment && job.checklist.parts.some(part => part.status !== 'verified')) throw Object.assign(
-                                new Error('部件验收尚未全部通过，请查看施工清单'),
-                                { code: 'PARTS_UNVERIFIED', recovery: 'get_build_checklist -> inspect_part(nextPartId) -> execute suggestions; every part reaches verified before finish.' });
+                            const recovery = dispatchedBlockers(job,team);
+                            if (result?.status === 'blocked') {
+                                // After a retry with no progress, settle the task and notify its dispatcher.
+                            } else if (!job.teamTask && recovery.length) {
+                                output = {status:'recovery_required',taskIds:recovery.map(task=>task.id),
+                                    message:'你派出的任务仍 blocked，其他 running 成员可能也在等它提供支撑。请核对当前事实和成员状态，用 reassign_task 恢复原任务；消息不能改变 scope。若条件确实无法解除，向用户说明，不要继续等待同一事件。'};
+                            } else if (!job.teamTask && !coordinatorHasWork()) {
+                                // "没有可执行任务"可能是运行时接管尚未完成（进程退出
+                                // 检测、重派与 sweep 都是秒级粒度）。转等待事件而非立刻
+                                // 报错：重派/结束事件会推进 revision 并唤醒。
+                                if (job.teamContext?.tasks?.some(task => !['completed', 'cancelled', 'failed'].includes(task.status))) {
+                                    session.waitRevision = teamRevision;
+                                    result = { status: 'waiting_team', reason: '暂无正在执行或可领取的子任务，等待运行时接管/结算事件', automatic: true };
+                                    output = { ...result, note: 'runtime takeover may still be in progress; task events will wake this run' };
+                                } else if ((job.teamEventRevision ?? 0) !== teamRevision) {
+                                    // 决定等待的瞬间任务刚好结算：让模型读取新事件后继续，而不是报错重试。
+                                    output = { status: 'received', message: '有新的团队事件，请读取后继续决策' };
+                                } else throw new Error('没有正在执行或可领取的子任务。检查 team.agents 的 canAcceptTask 和任务 claimStalled；用 reassign_task(taskId, recipient) 重派阻塞或未领取的任务，用户主动暂停的成员需要用户恢复');
+                            }
+                            else if ((job.teamEventRevision ?? 0) !== teamRevision) output = { status: 'received', message: '有新的团队事件，请读取后继续决策' };
+                            else {
+                                session.waitRevision = teamRevision;
+                                result = { status: 'waiting_team', reason: current.reason?.trim() || '等待团队任务事件' };
+                                output = result;
+                            }
                         }
-                        if ((!judged || handoff || roleOf(team.spec(), team.self).name === 'router') &&
-                            (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done'))) throw Object.assign(
-                                new Error('整体计划仍有未完成步骤：' + job.plan.steps.filter(step => step.status !== 'done').map(step => step.id).join(', ')),
-                                { code: 'PLAN_INCOMPLETE', recovery: 'Steps with observed evidence should be marked done via update_plan {patch:true, steps:[{id, status:"done", evidence:"observed fact"}]}; genuinely unfinished steps need construction or inspection first.' });
-                        const review = validateFinishReview(job.plan,world.benchmarkFinishRequirements,action.requirementReview);
-                        if (handoff && (!inspection.blueprint || inspection.blueprint.differenceCount || inspection.site?.unloaded ||
-                            review.some(item => !item.satisfied))) {
-                            throw new Error('接力整体验收尚有缺项：核查汇总蓝图差异和现场对原始要求的覆盖，再安排补建');
+                        if (current.action === 'complete_task') {
+                            if (!job.teamTask) throw new Error('当前不是团队子任务，请使用 finish');
+                            if (job.teamTask.handoffStage < job.teamContext?.handoff?.stages.length &&
+                                !job.teamContext.tasks.some(task => task.parentId === job.teamTask.id && !['cancelled', 'superseded'].includes(task.status))) {
+                                throw new Error('请先用 delegate_task 登记下一棒，再提交本棒的现场验收');
+                            }
+                            if (pendingChildren(job).length) throw new Error('协作子任务尚未完成，请 wait_for_team 或联系 lead 处理阻塞');
+                            if (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done')) throw new Error('子任务计划仍有未完成步骤');
+                            result = { status: 'completed', summary: requiredText(current.summary, '完成说明'), teamEvidence: tools.inspectTask() };
+                            output = result;
+                            // 交付时已有队友提交 finish：先结算任务，本轮直接转入验收表态。
+                            // 否则最后交付的成员空闲后等不到新的 finish 通知，只能靠超时弃权兜底。
+                            if (await deliverForAcceptance(result)) result = null;
                         }
-                        const summary = requiredText(action.summary, '完成说明');
-                        const finishResult = team?.runtime ? await team.finish(job, { summary,
-                            ...(handoff ? { verifiedVersion: inspection.blueprint.version } : {}) }) : null;
-                        result = { ...inspection, status: 'completed', summary,
-                            structuralVerification: judged ? 'machine_reported' : 'machine_verified',
-                            semanticVerification: 'model_reported', requirementReview: review,
-                            ...(finishResult?.status === 'finish_pending' ? { teamFinish: finishResult } : {}) };
-                        output = result;
-                    }
+                        if (['end_turn', 'wait_for_user'].includes(current.action)) {
+                            if (!job.teamCoordination && job.messages.at(-1)?.role !== 'assistant') throw new Error('请先用 send_message 回复或向用户提问');
+                            if (current.action === 'end_turn') {
+                                if (job.assignment || job.demolition || job.plan.steps.length || job.placementAttempts || job.demolitionAttempts) {
+                                    throw new Error('建筑任务不能用 end_turn 跳过验收，请使用 finish 或 wait_for_user');
+                                }
+                                result = { status: 'completed', outcome: 'conversation' };
+                                if (team?.runtime && !job.teamTask && !job.teamCoordination) await team.finish(job, { outcome: 'conversation' });
+                            } else result = { status: 'waiting_user', reason: requiredText(current.reason, '待澄清事项') };
+                            output = result;
+                        }
+                        if (current.action === 'finish') {
+                            // 判断式验收：机器差异只是证据，不再阻断提交；是否结束由验收者判断。
+                            // 单人任务（无团队）保持原有严格闸门，行为零变化。
+                            const gate = team?.spec() ? roleOf(team.spec(), team.self).finishGate : false;
+                            if (job.teamTask && !gate) throw new Error('请用 complete_task 完成自己的委托部件');
+                            if (team?.spec() && !gate) throw new Error('缺少全局验收权限，请向团队入口汇报完成情况');
+                            const judged = Boolean(team?.spec());
+                            const handoff = Boolean(job.teamContext?.handoff);
+                            if (handoff && job.teamTask) throw new Error('接力成员用 complete_task 交付本棒，入口负责整体验收');
+                            const inspection = tools.inspect({project:judged});
+                            if (!judged) {
+                                if (inspection.differences.length) throw Object.assign(
+                                    new Error('现场验收尚未通过：' + JSON.stringify(compactResult(inspection))),
+                                    { code: 'SITE_DIFFERENCES', recovery: 'Read differences: missing cells -> place via inspect_part suggestions; occupied/wrong-material cells -> dig_block(expectedBlock=observed) then place. Re-run inspect_build before finishing.' });
+                                if (job.assignment && job.checklist.parts.some(part => part.status !== 'verified')) throw Object.assign(
+                                    new Error('部件验收尚未全部通过，请查看施工清单'),
+                                    { code: 'PARTS_UNVERIFIED', recovery: 'get_build_checklist -> inspect_part(nextPartId) -> execute suggestions; every part reaches verified before finish.' });
+                            }
+                            if ((!judged || handoff || roleOf(team.spec(), team.self).name === 'router') &&
+                                (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done'))) throw Object.assign(
+                                    new Error('整体计划仍有未完成步骤：' + job.plan.steps.filter(step => step.status !== 'done').map(step => step.id).join(', ')),
+                                    { code: 'PLAN_INCOMPLETE', recovery: 'Steps with observed evidence should be marked done via update_plan {patch:true, steps:[{id, status:"done", evidence:"observed fact"}]}; genuinely unfinished steps need construction or inspection first.' });
+                            const review = validateFinishReview(job.plan,world.benchmarkFinishRequirements,current.requirementReview);
+                            if (handoff && (!inspection.blueprint || inspection.blueprint.differenceCount || inspection.site?.unloaded ||
+                                review.some(item => !item.satisfied))) {
+                                throw new Error('接力整体验收尚有缺项：核查汇总蓝图差异和现场对原始要求的覆盖，再安排补建');
+                            }
+                            const summary = requiredText(current.summary, '完成说明');
+                            const finishResult = team?.runtime ? await team.finish(job, { summary,
+                                ...(handoff ? { verifiedVersion: inspection.blueprint.version } : {}) }) : null;
+                            result = { ...inspection, status: 'completed', summary,
+                                structuralVerification: judged ? 'machine_reported' : 'machine_verified',
+                                semanticVerification: 'model_reported', requirementReview: review,
+                                ...(finishResult?.status === 'finish_pending' ? { teamFinish: finishResult } : {}) };
+                            output = result;
+                        }
+                    };
+                    await runAction(action);
                     signal.throwIfAborted();
+                    // batch 里混入的顶层动作：batch 全部成功后作为独立动作执行。
+                    // 事件序列与模型分两步提交时完全一致（decision + feedback 各一条），
+                    // 下文的进度统计、重复检测与上下文窗口因此无需区分两种来源。
+                    if (followUp) {
+                        if (output?.status !== 'completed') {
+                            // batch 中途失败：不执行，模型读到失败原因后重新决策。
+                            output = { ...output, deferred: { action: followUp.action, executed: false,
+                                reason: 'batch 未全部成功，未执行 ' + followUp.action } };
+                        } else {
+                            // 先落盘 batch 的结果：后续 followUp 即使被拒，模型也能看到
+                            // 哪些步骤已经生效。
+                            if (output && typeof output === 'object' && notes.warnings) output = { ...output, warnings: notes.warnings };
+                            record('feedback', 'batch', action, output);
+                            notes.warnings = null;
+                            await checkpoint();
+                            signal.throwIfAborted();
+                            if (job.inputRevision !== decisionRevision) throw new InputChangedError('收到新的用户消息，重新决策');
+                            record('decision', followUp.action, followUp, { status: 'selected' });
+                            await checkpoint();
+                            action = followUp;
+                            output = undefined;
+                            await runAction(followUp);
+                            signal.throwIfAborted();
+                        }
+                    }
                 } catch (error) {
                     if (signal.aborted || error instanceof LoopLimitError || error instanceof TeamRunEndedError) throw error;
                     if (['API_TIMEOUT', 'API_NETWORK_ERROR', 'API_HTTP_ERROR'].includes(error.code)) {
@@ -645,6 +688,10 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             action: action.action, ...(action.name ? { name: action.name } : {}), ...(action.args ? { args: action.args } : {})
                         }) } : {}) };
                 }
+                // 协议容错的说明随反馈回传一次：告知模型追加段/多余闭合符被忽略，或 batch 里的
+                // 顶层动作被挪到了后面。它是关于"这次响应是怎么写的"的事实，与动作执行成败
+                // 无关，所以成功与出错两条路径都带上。batch 提前落盘时已在上面带过。
+                if (notes.warnings?.length && output && typeof output === 'object') output = { ...output, warnings: notes.warnings };
                 record('feedback', action?.name ?? action?.action ?? 'decision_error', action ?? {}, output);
                 await checkpoint();
                 if (job.inputRevision !== decisionRevision) result = null;

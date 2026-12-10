@@ -39,7 +39,17 @@ for (const value of [
     { ...place, type: 'skill' },
     { ...place, actions: [place, place] }
 ]) assert.throws(() => parseAction(JSON.stringify(value)));
-assert.throws(() => parseAction(JSON.stringify(place) + '\n' + JSON.stringify(place)));
+// 追加第二个对象不再整条作废：只取第一个，丢弃说明放在 notes.warnings（见 test-action-tolerance.mjs）。
+{
+    const notes = {};
+    const first = parseAction(JSON.stringify(place) + '\n' + JSON.stringify(place), notes);
+    assert.deepEqual(first, place, '动作本身不被附加内部字段');
+    assert.equal(notes.warnings.length, 1);
+    assert.match(notes.warnings[0], /追加了 1 个 JSON 对象/);
+}
+// 首段本身非法时仍按原参数错误上报，不被容错掩盖。
+assert.throws(() => parseAction('{"action":"place_block","args":{"position":[1,2],"block":"stone"}}{"action":"end_turn"}'),
+    error => error.code === 'INVALID_ARGUMENT' && error.field === 'args.position');
 
 // Registry policy opens non-cubes; gravity and special blocks are allowed with notes.
 {

@@ -1,0 +1,147 @@
+[
+  {
+    "note": "legal action + stray \"}",
+    "source": "arch_1/0bdd4b93 r1",
+    "text": "{\"action\":\"tool\",\"name\":\"broadcast\",\"args\":{\"text\":\"收到用户目标：沟通合作，搭建一个6层金字塔。场地信息：origin约[-2,-60,-14]，我方三人(arch_1/2/3)都在附近平地。建议方案：6层实心阶梯金字塔（如底11x11，向上每层-2，材料可用砂岩）。请各位讨论分工与谁来做蓝图设计。我有blueprintAuthority，也可自荐设计，欢迎大家协商。\"}}\"}"
+  },
+  {
+    "note": "legal action + stray }",
+    "source": "arch_3/dd1e6a5f r2",
+    "text": "{\"action\":\"tool\",\"name\":\"send_message\",\"args\":{\"recipient\":\"arch_2\",\"text\":\"arch_2 你好！arch_1 准备扫描并自荐设计蓝图，我已表示支持。分工建议：你我分层施工（如我第1-3层、你第4-6层）或按东西半区分。材料用平滑砂岩。请说说你的偏好，等 arch_1 蓝图发布后确认各自 workScope。\"}}}"
+  },
+  {
+    "note": "batch[update_plan, complete_task] + stray }",
+    "source": "builder_2/77c219b8 r9",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"s3\",\"status\":\"done\",\"evidence\":\"place_rectangle/place_row 共放置169格，inspect_part part-2 verified 169/169，remaining=0，无差异\"},{\"id\":\"s4\",\"status\":\"done\",\"evidence\":\"inspect_part 确认 assignmentVersion=1 全部核验通过，12x12 木质实心层完成\"}]}},{\"name\":\"complete_task\",\"args\":{\"summary\":\"第2层完成：y=-59 处以世界 (4,14) 为中心砌筑 12x12 实心木质层（x=-2..10, z=8..20），内部为橡木木板、外圈边线为云杉原木，共169格，完全坐落在 y=-60 石砖底层之上并居中对齐。inspect_part part-2 verified 169/169，无缺失无差异，材料为木质且与第1层石砖不同。\"}}]}}"
+  },
+  {
+    "note": "batch[fly_to, update_plan] + stray }",
+    "source": "builder_2/9091fdaf r12",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"fly_to\",\"args\":{\"position\":[18,-54,6],\"coordinateSpace\":\"world\"}},{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"trunk\",\"status\":\"done\",\"evidence\":\"inspect_part(part-5) remaining=0, verified 5/5\"},{\"id\":\"leaves\",\"status\":\"done\",\"evidence\":\"inspect_part(part-6) remaining=0, verified 61/61\"}]}}]}}"
+  },
+  {
+    "note": "steps array closed early, 9 construction steps left outside (must stay rejected)",
+    "source": "builder_2/9091fdaf r1",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"trunk\",\"title\":\"放置 part-5 树干5格橡木原木\",\"success\":\"part-5 remaining=0\"},{\"id\":\"leaves\",\"title\":\"放置 part-6 树叶三层树冠\",\"success\":\"part-6 remaining=0\",\"depends_on\":[\"trunk\"]},{\"id\":\"verify\",\"title\":\"inspect_part 验收 remaining=0\",\"success\":\"part-5 与 part-6 remaining=0\",\"depends_on\":[\"leaves\"]}]}}]} ,{\"name\":\"place_row\",\"args\":{\"start\":[14,-60,1],\"end\":[14,-56,1],\"block\":\"oak_log\",\"coordinateSpace\":\"world\",\"partId\":\"part-5\",\"assignmentVersion\":1}},{\"name\":\"place_rectangle\",\"args\":{\"min\":[10,-58,-1],\"max\":[14,-58,3],\"block\":\"oak_leaves\",\"coordinateSpace\":\"world\",\"partId\":\"part-6\",\"assignmentVersion\":1}},{\"name\":\"place_rectangle\",\"args\":{\"min\":[10,-57,-1],\"max\":[14,-57,3],\"block\":\"oak_leaves\",\"coordinateSpace\":\"world\",\"partId\":\"part-6\",\"assignmentVersion\":1}},{\"name\":\"place_rectangle\",\"args\":{\"min\":[13,-56,0],\"max\":[15,-56,2],\"block\":\"oak_leaves\",\"coordinateSpace\":\"world\",\"partId\":\"part-6\",\"assignmentVersion\":1}},{\"name\":\"place_row\",\"args\":{\"start\":[14,-55,-1],\"end\":[14,-55,3],\"block\":\"oak_leaves\",\"coordinateSpace\":\"world\",\"partId\":\"part-6\",\"assignmentVersion\":1}},{\"name\":\"place_row\",\"args\":{\"start\":[12,-55,1],\"end\":[16,-55,1],\"block\":\"oak_leaves\",\"coordinateSpace\":\"world\",\"partId\":\"part-6\",\"assignmentVersion\":1}},{\"name\":\"place_row\",\"args\":{\"start\":[14,-58,1],\"end\":[14,-56,1],\"block\":\"oak_log\",\"coordinateSpace\":\"world\",\"partId\":\"part-5\",\"assignmentVersion\":1}},{\"name\":\"inspect_part\",\"args\":{\"partId\":\"part-5\"}},{\"name\":\"inspect_part\",\"args\":{\"partId\":\"part-6\"}}]}"
+  },
+  {
+    "note": "stray quote inside first object (malformed, must stay rejected)",
+    "source": "router/5b49707a r6",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"seg_layer1\",\"status\":\"done\",\"evidence\":\"builder_1 完成底层：y=-60 以 (4,14) 为中心 16x16 实心石砖方形（x=-4..12, z=6..22，289格），inspect_part part-1 无差异 289/289\"}]}\"}},{\"name\":\"delegate_task\",\"args\":{\"key\":\"seg_layer2\",\"recipient\":\"builder_2\",\"description\":\"在已完成的石砖底层（y=-60，x=-4..12, z=6..22，中心 (4,14)）之上砌筑金字塔第2层：y=-59，以 (4,14) 为中心的 12x12 实心方形（x=-2..10, z=8..20），与底层边缘各内缩2格，材料用木质类（如橡木原木/木板），整层材料单一且与底层石砖不同。\",\"success\":\"y=-59 处 12x12 木质方形完整无缺块，中心与底层对齐，四边均匀内缩2格，材料与底层石砖明显不同。\",\"dependsOn\":[\"b6a9e1ab-fee4-4e36-89e7-9cf38dccbe76\"],\"scope\":{\"region\":{\"min\":[-2,-59,8],\"max\":[10,-59,20]}}}}},{\"name\":\"wait_for_team\",\"args\":{\"reason\":\"seg_layer2 已派给 builder_2，等待其完成事件\"}}]}"
+  },
+  {
+    "note": "stray } inside steps (malformed, must stay rejected)",
+    "source": "router/5b49707a r15",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"seg_layer3\",\"status\":\"done\",\"evidence\":\"task_result: y=-58 10x10 白色混凝土外圈+石英块中心层 x=-1..9, z=9..19，verified 121/121，居中于木质层之上\"}]} }},{\"name\":\"delegate_task\",\"args\":{\"key\":\"seg_layer4\",\"recipient\":\"builder_4\",\"description\":\"搭建4层金字塔的第4层（顶层收尖）：在已完成的第3层（y=-58, 10x10, x=-1..9, z=9..19，外圈白色混凝土+中心石英）之上，以世界坐标 (4,14) 为中心，在 y=-57 砌筑 8x8 实心顶层（世界坐标 x=0..8, z=10..18），使用与下三层不同的混合材料（如陶瓦/砂岩/羊毛等），需完全居中落于第3层之上，无悬空。\",\"success\":\"y=-57 处 8x8 顶层建成并核验，材料与前三层均不同，居中坐落于第3层上，整体构成完整4层金字塔。\",\"scope\":{\"region\":{\"min\":[0,-57,10],\"max\":[8,-57,18]},\"coordinateSpace\":\"world\"}}}}]}"
+  },
+  {
+    "note": "batch[update_plan, wait_for_team]",
+    "source": "lead/ffb6ccd6 r11",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"p3\",\"status\":\"done\",\"evidence\":\"已登记任务：builder_1负责part-1~7（运行中），builder_2负责part-8~14（排队，依赖前者）；part-15~21由lead自行负责\"},{\"id\":\"p4\",\"status\":\"running\"}]}},{\"name\":\"wait_for_team\",\"args\":{\"reason\":\"builder_1 正在建造第1~7层，builder_2 的第8~14层任务已排队等待；lead 负责 part-15~21，需等第14层完成后开工，现等待任务事件\"}}]}"
+  },
+  {
+    "note": "batch[update_plan, claim x7, wait_for_team in the middle]",
+    "source": "lead/ffb6ccd6 r12",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"p3\",\"status\":\"done\",\"evidence\":\"已登记任务：builder_1 负责part-1~7（running），builder_2 负责part-8~14（queued，依赖下层）；lead 认领 part-15~21 自行施工\"}]}},{\"name\":\"claim_part\",\"args\":{\"partId\":\"part-15\"}},{\"name\":\"claim_part\",\"args\":{\"partId\":\"part-16\"}},{\"name\":\"claim_part\",\"args\":{\"partId\":\"part-17\"}},{\"name\":\"claim_part\",\"args\":{\"partId\":\"part-18\"}},{\"name\":\"claim_part\",\"args\":{\"partId\":\"part-19\"}},{\"name\":\"claim_part\",\"args\":{\"partId\":\"part-20\"}},{\"name\":\"claim_part\",\"args\":{\"partId\":\"part-21\"}},{\"name\":\"wait_for_team\",\"args\":{\"reason\":\"builder_1 正在施工第1~7层，builder_2 任务排队中；等待第14层完成后再由 lead 施工 part-15~21\"}}]}"
+  },
+  {
+    "note": "batch[update_plan, complete_task] (retried verbatim 3x, hit the circuit breaker)",
+    "source": "builder_2/682f99d8 r3",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"p9\",\"status\":\"done\",\"evidence\":\"place_block 相对(0,4,0) 完成，checklist part-9 1/1 verified\"},{\"id\":\"pv\",\"status\":\"done\",\"evidence\":\"ConstructionChecklist: 5/5 parts verified, remainingCells=0, 差异为0\"}]}},{\"name\":\"complete_task\",\"args\":{\"summary\":\"pyr-north 全部完成：part-2(36/36)、part-4(21/21)、part-6(10/10)、part-8(3/3)、part-9(1/1)均verified，ConstructionChecklist 5/5，剩余0格。金字塔北半及顶层施工完毕。\"}}]}"
+  },
+  {
+    "note": "batch[update_plan, move_to, complete_task]",
+    "source": "builder_1/314c1e71 r6",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"l1-build\",\"status\":\"done\",\"evidence\":\"place_rectangle 完成：81/81 格砂岩实测核验，差异 0\"},{\"id\":\"l1-verify\",\"status\":\"done\",\"evidence\":\"checklist part-1 verified 81/81，remaining=0\"}]}},{\"name\":\"move_to\",\"args\":{\"position\":[26,-59,10]}},{\"name\":\"complete_task\",\"args\":{\"summary\":\"已完成委托 d166a187（pyramid-layer1）：在 [16,-60,0]~[24,-60,8] 发布局部蓝图 v1 并施工 9x9 实心砂岩平台，world 坐标 y=-60，中心 x=20,z=4。现场核验 81/81 格全部为砂岩、无缺失（assignmentVersion 1，checklist part-1 verified）。无 superseded 格。已移出施工区待命。\"}}]}"
+  },
+  {
+    "note": "batch[send_message, end_turn]",
+    "source": "arch_3/38c4a6f3 r1",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"send_message\",\"args\":{\"recipient\":\"arch_1\",\"text\":\"同意你的提议：由你选址并发布阶梯石质金字塔蓝图，我支持你做设计。我（arch_3）在线且空闲，可接手中部或底层施工；等蓝图发布后按分工领取范围，避免重复施工。如需我先勘察某片地形或协助选址也可以说。\"}},{\"name\":\"end_turn\",\"args\":{}}]}"
+  },
+  {
+    "note": "batch[update_plan, finish]",
+    "source": "lead/65381792 r18",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"p1c\",\"title\":\"最终整体验收\",\"success\":\"全金字塔经新鲜世界验证符合蓝图\",\"depends_on\":[\"p1b\"],\"status\":\"done\",\"evidence\":\"ConstructionChecklist assignmentVersion=1: verifiedParts 9/9, remainingCells 0；inspect_build fresh 验证 165/165 格无差异 (differenceCount=0)，9x9→1x1 五层金字塔完整建成，两 agent 并行完成\"}]}},{\"name\":\"finish\",\"args\":{\"summary\":\"5层金字塔（9x9基座逐层收窄至1x1顶层，共165格石块）已建成。蓝图由 lead 设计发布后，并行委托 builder_1（南半，part-1/3/5/7）与 builder_2（北半+顶层，part-2/4/6/8/9）同时施工，无串行依赖。最终 fresh 世界验证 165/165 格全部符合蓝图，无差异。\",\"requirementReview\":[{\"requirementId\":\"goal\",\"satisfied\":true,\"evidence\":\"5层金字塔完整建成并经 fresh 验证（verifiedParts 9/9，165/165 格，differenceCount=0）；施工由 builder_1 与 builder_2 并行执行（两个委托任务同时登记，part 范围互斥，dependsOn 为空），非串行\"}]}}]}"
+  },
+  {
+    "note": "batch[claim_part, wait_for_team without reason]",
+    "source": "arch_1/774e2e3c r10",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"claim_part\",\"args\":{\"partId\":\"part-2\"}},{\"name\":\"wait_for_team\",\"args\":{}}]}"
+  },
+  {
+    "note": "leading prose (must stay rejected)",
+    "source": "lead/b5319517 r1",
+    "text": "收到目标：建造一个五层金字塔。我作为工程入口，先勘察建址（原点 [16,-60,12] 附近）的地形证据，再登记整体施工计划；随后再设计并发布共享蓝图、分工施工。\n\n金字塔规格预定为：底层 9×9，逐层收进一圈（9×9 → 7×7 → 5×5 → 3×3 → 1×1），共 5 层，约 165 个方块。\n\n现在执行：先观察建址区域，再登记完整计划。{\"action\":\"batch\",\"steps\":[{\"name\":\"observe_environment\",\"args\":{\"region\":{\"min\":[14,-64,10],\"max\":[26,-50,22]}}},{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"survey\",\"title\":\"勘察建址地形\",\"success\":\"获得金字塔足印（16..24 × 12..20）及周边的地表高度与方块观察证据，确认地面平整可建\",\"depends_on\":[],\"status\":\"running\"},{\"id\":\"blueprint\",\"title\":\"设计并发布五层金字塔共享蓝图\",\"success\":\"design_blueprint 成功发布五层金字塔蓝图（9x9→7x7→5x5→3x3→1x1，基座落在坚实地表）\",\"depends_on\":[\"survey\"]},{\"id\":\"build\",\"title\":\"分工并完成金字塔施工\",\"success\":\"蓝图全部部件放置完成（builder_1/builder_2 分担或 lead 兜底），施工清单全部通过，无缺块错块\",\"depends_on\":[\"blueprint\"]},{\"id\":\"verify\",\"title\":\"全量验收金字塔\",\"success\":\"对金字塔整体进行新鲜全量世界验证：五层逐层与蓝图一致、支撑可靠，满足『五层的金字塔』要求\",\"depends_on\":[\"build\"]}]}}]}"
+  },
+  {
+    "note": "steps closed early by an extra } after update_plan args; repaired",
+    "source": "router/5b49707a r16",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"seg_layer3\",\"status\":\"done\",\"evidence\":\"task_result: y=-58 10x10 现代材料层（白色混凝土外圈+石英块中心），x=-1..9, z=9..19，verified 121/121，居中于第2层之上\"}]} }},{\"name\":\"delegate_task\",\"args\":{\"key\":\"seg_layer4\",\"recipient\":\"builder_4\",\"description\":\"搭建4层金字塔的第4层（顶层收尖）：在已完成的第3层（y=-58, x=-1..9, z=9..19, 10x10 白色混凝土+石英块）之上，以世界坐标 (4,14) 为中心，在 y=-57 砌筑 6x6 实心顶层（x=1..7, z=11..17），必须完全居中坐落在第3层之上，无悬空。使用混合材料（区别于石砖、木质、混凝土/石英），建议砂岩+圆石等组合。\",\"success\":\"y=-57 处 6x6 顶层建成并居中于第3层之上，材料为混合且与前三层不同，inspect/build 核验无差异、无悬空\",\"scope\":{\"region\":{\"min\":[1,-57,11],\"max\":[7,-57,17]}},\"coordinateSpace\":\"world\"}}]}"
+  },
+  {
+    "note": "steps closed early; 5 construction steps left outside the array; repaired",
+    "source": "arch_1/774e2e3c r14",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"build_low\",\"status\":\"done\",\"evidence\":\"arch_2报告part-1完成，checklist显示part-1 verified 804/804\"}},{\"id\":\"build_high\",\"status\":\"running\"}]}},{\"name\":\"place_rectangle\",\"args\":{\"min\":[-4,4,-4],\"max\":[4,4,4],\"block\":\"sandstone\",\"coordinateSpace\":\"blueprint\",\"partId\":\"part-2\",\"assignmentVersion\":1}},{\"name\":\"place_rectangle\",\"args\":{\"min\":[-3,5,-3],\"max\":[3,5,3],\"block\":\"sandstone\",\"coordinateSpace\":\"blueprint\",\"partId\":\"part-2\",\"assignmentVersion\":1}},{\"name\":\"place_rectangle\",\"args\":{\"min\":[-2,6,-2],\"max\":[2,6,2],\"block\":\"sandstone\",\"coordinateSpace\":\"blueprint\",\"partId\":\"part-2\",\"assignmentVersion\":1}},{\"name\":\"place_rectangle\",\"args\":{\"min\":[-1,7,-1],\"max\":[1,7,1],\"block\":\"sandstone\",\"coordinateSpace\":\"blueprint\",\"partId\":\"part-2\",\"assignmentVersion\":1}},{\"name\":\"inspect_part\",\"args\":{\"partId\":\"part-2\"}}]}"
+  },
+  {
+    "note": "steps closed early; 3 delegate_site + wait_for_team left outside; repaired, wait_for_team deferred",
+    "source": "entry/46759228 r1",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"delegate\",\"title\":\"向三位builder并行委托种树任务\",\"success\":\"builder_1/2/3各获得一块互不重叠的独立工地并开始自行种树\",\"depends_on\":[]},{\"id\":\"wait\",\"title\":\"等待各工地完工\",\"success\":\"所有成员任务完成，收到汇总蓝图\",\"depends_on\":[\"delegate\"]},{\"id\":\"verify\",\"title\":\"核验各工地树木\",\"success\":\"inspect_build对照原始要求逐座核验零差异\",\"depends_on\":[\"wait\"]},{\"id\":\"finish\",\"title\":\"完成收尾\",\"success\":\"所有requirement均有satisfied评审与证据\",\"depends_on\":[\"verify\"]}]}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_1\",\"origin\":[-16,-60,-40],\"region\":{\"min\":[-32,-60,-56],\"max\":[0,-50,-24]}}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_2\",\"origin\":[16,-60,-16],\"region\":{\"min\":[0,-60,-32],\"max\":[32,-50,0]}}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_3\",\"origin\":[16,-60,16],\"region\":{\"min\":[0,-60,0],\"max\":[32,-50,32]}}}},{\"name\":\"wait_for_team\",\"args\":{\"reason\":\"三位成员已各自领地，等待其完成种树任务\"}}]}"
+  },
+  {
+    "note": "steps closed early; end_turn left outside; repaired, end_turn deferred",
+    "source": "arch_3/dd1e6a5f r4",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"send_message\",\"args\":{\"recipient\":\"arch_1\",\"text\":\"分工已达成一致：arch_2 负责层1-2，我负责层3-4，你负责层5-6并发布蓝图。请扫描后尽快用 design_blueprint 发布共享蓝图，我们会按各自 workScope 开工，避免重复施工。\"}}},{\"name\":\"end_turn\",\"args\":{}}]}"
+  },
+  {
+    "note": "steps closed early; move_to + complete_task left outside; repaired, complete_task deferred",
+    "source": "builder_2/9091fdaf r9",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"leaves\",\"status\":\"done\",\"evidence\":\"inspect_part(part-6) remaining=0, verified 61/61\"}]}}},{\"name\":\"move_to\",\"args\":{\"position\":[14,-54,4],\"coordinateSpace\":\"world\"}},{\"name\":\"wait_for_team\",\"args\":{\"reason\":\"part-5 与 part-6 均已验收 remaining=0，第三棵橡树完工；等待其他成员完成各自任务\"}}]}"
+  },
+  {
+    "note": "\"patch\":false} written at array level; deleting one bracket is not enough (must stay rejected)",
+    "source": "entry/74bc77d7 r3",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"delegate\",\"title\":\"向三位 builder 划分独立工地并委托种树\",\"success\":\"三位成员均收到独立非重叠工地的委托任务\"}]},\"patch\":false}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_1\",\"origin\":[-20,-60,0],\"region\":{\"min\":[-32,-60,-12],\"max\":[-9,40,12]}}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_2\",\"origin\":[4,-60,32],\"region\":{\"min\":[-8,-60,20],\"max\":[15,40,44]}}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_3\",\"origin\":[20,-60,0],\"region\":{\"min\":[8,-60,-12],\"max\":[31,40,12]}}}]}"
+  },
+  {
+    "note": "\"patch\":true} written at array level (must stay rejected)",
+    "source": "builder_2/edac6865 r8",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"p8\",\"status\":\"done\",\"evidence\":\"place_row 3/3 verified，checklist part-8 verified 3/3\"}]},{\"id\":\"p9\",\"title\":\"放置part-9顶层\",\"success\":\"part-9顶格为stone并验收\",\"depends_on\":[\"p8\"],\"status\":\"running\"}],\"patch\":true}},{\"name\":\"place_block\",\"args\":{\"position\":[13,-56,-16],\"block\":\"stone\",\"coordinateSpace\":\"blueprint\",\"partId\":\"part-9\",\"assignmentVersion\":1}}]}"
+  },
+  {
+    "note": "stray } inside a coordinate array (must stay rejected)",
+    "source": "designer/a29dd254 r2",
+    "text": "{\"action\":\"tool\",\"name\":\"observe_environment\",\"args\":{\"region\":{\"min\":[-4,-62,-14},\"max\":[12,-56,-1]},\"limit\":128}}"
+  },
+  {
+    "note": "design_blueprint call: ] where } belongs (must stay rejected)",
+    "source": "arch_1/8cb3e954 r4",
+    "text": "{\"skill\",\"name\":\"design_blueprint\",\"args\":{\"brief\":\"以(-13,-60,5)为中心的实心沙石金字塔：基座21x21位于y=-60（地表y=-61之上），向上逐层每边缩小2，共11层（y=-60..-50）收顶到1x1。材料sandstone。\",\"origin\":[-23,-60,-5]}]}"
+  },
+  {
+    "note": "single-key envelope {\"batch\":{\"steps\":...}} with a top-level action inside (must stay rejected)",
+    "source": "builder_1/08687baf r9",
+    "text": "{\"batch\":{\"steps\":[{\"name\":\"fly_to\",\"args\":{\"position\":[16,-56,6],\"coordinateSpace\":\"world\"}}},{\"name\":\"complete_task\",\"args\":{\"summary\":\"第二棵橡树（蓝图v1）完工：part-3 树干5格橡木原木 + part-4 树叶，constructionChecklist 显示 part-3 5/5 verified、part-4 61/61 verified，remaining=0，已完成现场验收并移出施工区。\"}}]}}"
+  },
+  {
+    "note": "steps closed early by an extra } after a tool step (not update_plan); repaired",
+    "source": "arch_1/7ce6f3a7 r1",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"observe_environment\",\"args\":{\"region\":{\"min\":[-14,-64,-2],\"max\":[18,-54,42]}}},{\"name\":\"broadcast\",\"args\":{\"text\":\"大家好，我是 arch_1（接单入口）。用户目标：沟通合作搭建一个六层金字塔。我扫描了 origin 附近 [(-14,-64,-2)~(18,-54,42)] 的地形（结果见我的观察记录）。建议：金字塔以 [2,-60,20] 为中心，六层实心方形台阶（如底边 21x21，每层缩小 2 格，共 6 层）。请大家讨论：1) 用什么材料（砂岩/平滑砂岩？）2) 谁来设计蓝图（我有蓝图权限，也可自荐）3) 分层分工。请回复意见。\"}}}]}"
+  },
+  {
+    "note": "steps closed early; full update_plan + inspect_build; repaired",
+    "source": "relay_1/6c2e2f2a r1",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"s1\",\"title\":\"现场勘查与领取任务\",\"success\":\"确认工地区域方块状态，准备施工\",\"depends_on\":[]},{\"id\":\"s2\",\"title\":\"施工 part-1（7x7 底层 y=-60）\",\"success\":\"inspect_part part-1 零差异\",\"depends_on\":[\"s1\"]},{\"id\":\"s3\",\"title\":\"派发剩余部分（part-2/3）给 relay_2 或 relay_3\",\"success\":\"delegate_task 成功登记\",\"depends_on\":[\"s2\"]},{\"id\":\"s4\",\"title\":\"等待并抽查子任务交付\",\"success\":\"inspect_part 显示 part-2/3 零差异\",\"depends_on\":[\"s3\"]},{\"id\":\"s5\",\"title\":\"全场验收并交付\",\"success\":\"inspect_build 零差异，三个 part verified，complete_task\",\"depends_on\":[\"s4\"]}]}}},{\"name\":\"inspect_build\",\"args\":{}}]}"
+  },
+  {
+    "note": "steps closed early; 3 delegate_site + update_plan + wait_for_team left outside; repaired",
+    "source": "entry/74bc77d7 r1",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"steps\":[{\"id\":\"plan-goal\",\"title\":\"登记原始要求：随便种几棵树\",\"success\":\"计划包含原始目标要求\",\"status\":\"done\",\"evidence\":\"update_plan 已登记 goal:随便种几棵树\"},{\"id\":\"delegate\",\"title\":\"为 builder_1/2/3 划分独立工地并委托\",\"success\":\"三位 builder 均通过 delegate_site 收到任务且工地互不重叠\",\"depends_on\":[\"plan-goal\"]},{\"id\":\"wait\",\"title\":\"等待各工地完工\",\"success\":\"团队任务全部完成或成员上报 blocked\",\"depends_on\":[\"delegate\"]},{\"id\":\"verify\",\"title\":\"汇总后对照原始要求逐座核验\",\"success\":\"inspect_build 核对每座结构符合种树要求，零差异\",\"depends_on\":[\"wait\"]},{\"id\":\"finish-step\",\"title\":\"finish 并逐条填写 requirementReview\",\"success\":\"所有 requirement 均有 satisfied 与 evidence 后 finish\",\"depends_on\":[\"verify\"]}]}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_1\",\"origin\":[-24,-60,-16],\"region\":{\"min\":[-44,-64,-36],\"max\":[-4,-32,4]}}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_2\",\"origin\":[24,-60,-16],\"region\":{\"min\":[4,-64,-36],\"max\":[44,-32,4]}}},{\"name\":\"delegate_site\",\"args\":{\"recipient\":\"builder_3\",\"origin\":[0,-60,24],\"region\":{\"min\":[-20,-64,4],\"max\":[20,-32,44]}}}},{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"delegate\",\"status\":\"done\",\"evidence\":\"已为 builder_1/2/3 各划一块约40x40工地，origin 位于工地内，水平投影互不重叠\"}]}},{\"name\":\"wait_for_team\",\"args\":{\"reason\":\"三位 builder 并行施工中，等待任务事件\"}}]}"
+  },
+  {
+    "note": "steps closed early after update_plan(patch); delegate_task left outside; repaired",
+    "source": "designer/ee81e2e9 r5",
+    "text": "{\"action\":\"batch\",\"steps\":[{\"name\":\"update_plan\",\"args\":{\"patch\":true,\"steps\":[{\"id\":\"design\",\"status\":\"done\",\"evidence\":\"蓝图 v1 已发布：7x7/5x5/3x3 石砖三层金字塔，83格，origin[-7,-60,-15]\"},{\"id\":\"dispatch\",\"status\":\"running\",\"evidence\":\"向 builder 登记全部三个部件 part-1/2/3 的施工任务\"}]}}},{\"name\":\"delegate_task\",\"args\":{\"key\":\"pyramid-all\",\"recipient\":\"builder\",\"partIds\":[\"part-1\",\"part-2\",\"part-3\"],\"description\":\"按共享蓝图 v1（origin[-7,-60,-15]，stone_bricks）自下而上施工三层金字塔：part-1 基座7x7（y=-60），part-2 中层5x5（y=-59），part-3 顶层3x3（y=-58）。每层由下层完全支撑。完成后 complete_task 交由 acceptor 验收。\",\"success\":\"constructionChecklist 中 part-1/2/3 全部 verified，remainingCells=0\"}}]}"
+  }
+]

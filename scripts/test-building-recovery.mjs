@@ -66,13 +66,25 @@ assert.deepEqual(parseAction('{"action":"tool_call","name":"inspect_build","argu
 assert.deepEqual(parseAction('{"action":"dig_block","position":[1,2,3],"expectedBlock":"stone"}'),
     tool('dig_block', { position: [1, 2, 3], expectedBlock: 'stone' }));
 for (const raw of [
-    '{"action":"end_turn"}{"action":"end_turn"}', '[{"action":"end_turn"}]',
+    '[{"action":"end_turn"}]',
     '{"action":"place_block","args":{"position":[1,2,3],"block":"stone"},"position":[4,5,6]}',
     '{"action":"tool","name":"place_block","args":{"position":[1,2],"block":"stone"}}',
     '{"action":"tool","name":"dig_block","args":{"position":[1,2,3]}}',
     '{"action":"tool","name":"place_cube","args":{"origin":[0,0,0],"size":2,"block":"stone","hollow":true}}',
     '{"action":"tool","name":"inspect_build","args":null}'
 ]) assert.throws(() => parseAction(raw));
+// 追加第二个完整 JSON 对象：取第一个动作并在 notes.warnings 里说明，不再整条作废。
+// 返回的动作本身仍是合法 action（不带内部字段），详细覆盖见 test-action-tolerance.mjs。
+{
+    const notes = {};
+    const tolerated = parseAction('{"action":"end_turn"}{"action":"end_turn"}', notes);
+    assert.deepEqual(tolerated, { action: 'end_turn' }, '容错不往动作上附加字段');
+    assert.equal(notes.warnings?.length, 1);
+    assert.match(notes.warnings[0], /追加了 1 个 JSON 对象/);
+    // 首个动作后面挂着没包进去的残缺内容：只取第一个会丢载荷，仍然拒绝。
+    assert.throws(() => parseAction('{"action":"end_turn"}{"action":"end_t'), error =>
+        error.code === 'INVALID_DECISION' && /括号不匹配/.test(error.message));
+}
 
 // Border, shell and explicit design replacement have distinct semantics.
 {
