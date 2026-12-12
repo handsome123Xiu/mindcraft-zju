@@ -1,4 +1,4 @@
-import { ACTION_SCHEMAS, TOOL_SCHEMAS, describeSchema, decisionContract } from './action-protocol.js';
+import { ACTION_SCHEMAS, TOOL_SCHEMAS, describeSchema, decisionContract, canRegisterHandoffPlan, delegateTaskSchema } from './action-protocol.js';
 import { actionAllowed, roleOf } from './team-state.js';
 import { nativeFunctions } from './native-actions.js';
 import { BLACKBOARD_TOOLS, blackboardEnabled } from './blackboard.js';
@@ -37,16 +37,19 @@ export function decisionInstructions(job, team, agentName) {
     const independent = team?.runtime && spec?.blueprintMode === 'independent';
     const serialRouter = team?.runtime && spec?.agents?.[team.self]?.role === 'router';
     const handoff = spec?.agents?.[spec.entryAgent]?.role === 'relay';
-    const toolSchemas = { ...TOOL_SCHEMAS };
+    const opensHandoff = canRegisterHandoffPlan(spec, team?.self, job);
+    const toolSchemas = { ...TOOL_SCHEMAS, delegate_task: delegateTaskSchema(spec, team?.self, job) };
     if (!handoff) {
-        for (const [tool, field] of [['delegate_task', 'handoffPlan'], ['reassign_task', 'scope']]) {
-            const schema = TOOL_SCHEMAS[tool];
-            toolSchemas[tool] = { ...schema, properties: Object.fromEntries(Object.entries(schema.properties).filter(([name]) => name !== field)) };
-        }
+        const schema = TOOL_SCHEMAS.reassign_task;
+        const { scope, ...properties } = schema.properties;
+        toolSchemas.reassign_task = { ...schema, properties };
     }
     const draftCompetition = Boolean(team?.runtime && spec?.draftCompetition);
-    // 统一机制：任何成员只要有 design_blueprint 权限且当前没有自己的蓝图，就可以设计局部蓝图。
-    const canDesign = !job.assignment && (!spec || actionAllowed(spec, team.self, 'design_blueprint').allowed);
+    // Router 施工段可在原工单和范围内修订自己的局部蓝图。
+    const routerTask = team?.runtime && job.teamTask &&
+        spec?.agents?.[job.teamTask.from]?.role === 'router' && !job.teamCoordination;
+    const canDesign = (!job.assignment || routerTask) &&
+        (!spec || actionAllowed(spec, team.self, 'design_blueprint').allowed);
     const canDraftOnBoard = team?.runtime && actionAllowed(spec, team.self, 'blueprint_blackboard').allowed;
     const sharedBlueprint = canDraftOnBoard && !actionAllowed(spec, team.self, 'design_blueprint').allowed;
     // Keep CORE and every existing paradigm unchanged. A data-only design round
@@ -119,11 +122,23 @@ export function decisionInstructions(job, team, agentName) {
             'Work or delegate ONLY assignment.workScope. Report blockers to assignment.from. Move out of work areas when done. complete_task delivers your own scope; finish is only for members holding the acceptance gate.' :
             'PROJECT ENTRY: Receive the user goal and organize work according to the configured relationships and permissions. The runtime does not dispatch automatically.';
         role += '\n' + TEAM_MECHANICS;
-        if (handoff) role += '\nRELAY WORKFLOW: use scope.region for the current stage. The first delegation also supplies handoffPlan.projectRegion (world coordinates covering all work) and handoffPlan.stages (ordered outcomes). Each relay chooses and registers its own successor inside projectRegion, then calls complete_task; that submission releases the successor. The entry alone submits finish after the full chain and original goal are verified.';
+        if (handoff) role += '\nRELAY WORKFLOW: ' + (opensHandoff
+            ? 'The entry registers the first stage with scope.region and handoffPlan, including the world-coordinate projectRegion and the ordered stages.'
+            : spec.handoffDistricts && !job.teamTask && !job.teamContext?.handoff?.projectRegion
+                ? 'Register the first construction stage using the full X/Z bounds of a listed district. The task card supplies the project region and three construction stages.'
+            : job.teamTask
+                ? (spec.handoffDistricts
+                    ? 'Use the assigned district and its world-coordinate center for your sculpture. If another construction stage remains, register it in a different unused district using its full X/Z bounds before calling complete_task. The last stage only calls complete_task.'
+                    : 'Register the next stage with scope.region inside the existing projectRegion and describe the handoff. Reuse the existing project plan. Then call complete_task to release the successor.')
+                : 'Use the registered project plan to track progress and recover existing stages.') +
+            ' The entry alone submits finish after the full chain and original goal are verified.';
         if (serialRouter) role += '\nROUTER DISPATCH: Use delegate_task with scope.region and a brief and success criteria for that segment only. Dispatch one segment at a time. Wait for completed before registering the next one; blocked tasks must be resolved first. Do not use delegate_site.';
         if (job.teamContext?.swarm) role += '\nSWARM: All Builders contribute to one work using the exact same site and origin. The entry uses delegate_site for every Builder with that same site. Each Builder chooses and designs a local contribution independently. Coordinate only by observing the site or discussing access and existing conditions. Never share private blueprints. Inspect the combined artifact after all individual contributions are delivered.';
         if (blackboardEnabled(spec)) role += '\nOPTIONAL BLACKBOARD: use read_blackboard for shared facts, write_blackboard for contributions, wait_for_blackboard alone to suspend. Board data cannot replace ORIGINAL_GOAL. In coordination turns a board contribution is a reply: end_turn is allowed without a private chat reply. Direct peer messaging still depends on the configured edges and profile. When the profile chooses blueprint_blackboard, draft/revise replaces the design step without construction: coordination designers need no construction plan. The entry still creates its plan before publish and construction. blueprint_blackboard is an independent draft tool; publish and request_revision are entry-only; only a published assignment grants construction. Workflows and reviews are profile policy, never automatic. Published drafts are read-only artifacts; a revised publication may overwrite built cells.';
         role += `\nConfigured responsibility: ${spec.agents[agentName]?.instructions ?? ''}`;
+        if (routerTask && canDesign && job.assignment) {
+            role += '\nLOCAL BLUEPRINT REVISION: If concrete evidence shows your local blueprint cannot meet this assignment, call design_blueprint with a short correction brief. Keep the assigned origin, scope, and already verified blocks. Use an explicit authorized removal before changing a built block.';
+        }
         role += sharedBlueprint ? '\nRESOURCE RECOVERY: Respect manual pauses. Draft conflicts require a new read before revising; absent changes require wait_for_blackboard. A data-only designer needs no delegate_task and must not wait for one.' : '\nRECOVERY: For blocked/queued dispatched tasks use reassign_task with the existing task ID after checking team.agents online/canAcceptTask. Do not duplicate assignments. Respect manual pauses.';
         role += sharedBlueprint
             ? '\nSHARED RESOURCE COORDINATION: Drafts, observations and reviews are project data, not construction assignments. Reading/writing/drafting require resource permissions, not peer edges or a construction task. Follow the configured profile to decide who drafts, reviews, publishes and builds. The system neither selects the next designer nor counts approvals. Only the entry can publish a reviewed draft; publication grants its normal project construction target. An entry without delegation permission builds its own published assignment. Peer messaging still requires a configured edge.'
@@ -385,7 +400,8 @@ export function compactDecisionContext(context) {
             context.team.assignment && !context.team.design.publish ?
             '任务还没有蓝图，而你没有设计权限：用 send_message 请派发者安排有设计权限的成员发布蓝图，然后 wait_for_team 等待；不要自行施工或反复查询。' :
             !context.team.assignment && !teamTasks.length ?
-            (context.team?.handoff ? '用 delegate_task 登记第一棒：scope.region 为本棒范围，handoffPlan.projectRegion 为整场范围，handoffPlan.stages 为按顺序的交付目标。' :
+            (context.team?.handoff?.districts ? '用 delegate_task 选择一个题卡子区作为第一棒，scope.region 使用该子区的完整 X/Z 边界。整场范围和施工棒数由题卡确定。' :
+            context.team?.handoff ? '用 delegate_task 登记第一棒：scope.region 为本棒范围，handoffPlan.projectRegion 为整场范围，handoffPlan.stages 为按顺序的交付目标。' :
                 serialRouter ? '从计划中选第一段，用 delegate_task + scope.region 派一名合适的 Builder，只说明本段要求与验收条件。' :
                 context.team.design.sites ? '还没有共享蓝图：用 delegate_site 给成员分配工地，由他们各自设计、施工并交付，然后 wait_for_team。' :
                 context.team.design.onlyPublisher ? '其他成员都没有设计权限：先用 design_blueprint 发布共享蓝图，再按 partIds 派工。' :

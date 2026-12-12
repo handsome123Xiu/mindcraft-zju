@@ -49,8 +49,18 @@ export function benchmarkSpec(preset, task, origin) {
             region: { min: toWorld(site.min, origin), max: toWorld(site.max, origin) },
             origin: toWorld(siteCenter(site), origin)
         }));
-        spec.agents[entryAgent(spec)].instructions += '\n题卡授权工位（世界坐标）：' + JSON.stringify(spec.benchmarkSites) +
-            '。handoffPlan.projectRegion 必须在其中一处完整工位内；根据题意自行决定实际工序与施工范围。';
+        if (task.id === 'T05') {
+            spec.handoffDistricts = siteLayout(task, preset).flatMap(({ districts }) => districts.map(district => ({
+                min: toWorld(district.min, origin), max: toWorld(district.max, origin)
+            })));
+            spec.agents[entryAgent(spec)].instructions =
+                '观察场地，用 update_plan 记录原始要求和整体验收标准。题卡自动确定工程范围和三棒施工。' +
+                '用 delegate_task 登记第一棒，scope.region 使用一个题卡子区的完整 X/Z 边界。后续接手人和施工方案由接力成员决定。' +
+                '三棒交付后由你检查整体并调用 finish。子区世界坐标：' + JSON.stringify(spec.handoffDistricts);
+        } else {
+            spec.agents[entryAgent(spec)].instructions += '\n题卡授权工位（世界坐标）：' + JSON.stringify(spec.benchmarkSites) +
+                '。handoffPlan.projectRegion 必须在其中一处完整工位内；根据题意自行决定实际工序与施工范围。';
+        }
     }
     if (spec.blueprintMode === 'independent' && origin) {
         const root = spec.agents[entryAgent(spec)];

@@ -152,6 +152,17 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
     const taskRun = (run, task) => task?.site || task?.assignment || task?.localBlueprint ? { ...run, origin: task.site?.origin ?? task.localOrigin ?? run.origin, assignment: task.assignment ?? null,
         design: task.design ?? null, blueprintVersion: task.blueprintVersion ?? 0 } : run;
     const runTasks = (state, run) => Object.values(state.tasks).filter(task => task.runId === run.id);
+    function validateHandoffDistrict(state, run, region, taskId) {
+        const districts = run.spec.handoffDistricts;
+        if (!districts) return;
+        const available = districts.filter(district => !runTasks(state, run).some(task =>
+            task.id !== taskId && task.handoffStage && !['cancelled', 'superseded'].includes(task.status) &&
+            task.scope?.region && containsRegion(district, task.scope.region)));
+        if (!available.some(district => containsRegion(district, region) && [0, 2].every(axis =>
+            region.min[axis] === district.min[axis] && region.max[axis] === district.max[axis]))) {
+            throw new Error('接力施工范围必须使用一个未被其他工序占用的题卡子区的完整 X/Z 边界。可用子区（世界坐标）：' + JSON.stringify(available));
+        }
+    }
     // 平等协商的征询对象：入口能直接联系到的成员。够不到的成员既收不到提案也无法回复，
     // 把它们算进"全员"会让闸门永远无法通过（自定义画布删掉连线时尤其明显）。
     const consensusMembers = run => Object.keys(run.spec.agents)
@@ -655,7 +666,8 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         tasks: tasks.map(task => publicTask(run.swarmWorkflow && task.to !== name ? { ...task, design: undefined } : task)),
                         ...(run.swarmWorkflow ? { swarm: { site: run.swarmSite ?? run.spec.benchmarkSites?.[0] ?? null,
                             unassigned: swarmMembers(run).filter(member => !tasks.some(task => task.to === member && task.site)) } } : {}),
-                        ...(serialHandoff ? { handoff: { stages: [], ...run.handoffPlan, firstBuildY: run.origin[1] } } : {}),
+                        ...(serialHandoff ? { handoff: { stages: [], ...run.handoffPlan, firstBuildY: run.origin[1],
+                            ...(run.spec.handoffDistricts ? { districts: run.spec.handoffDistricts } : {}) } } : {}),
                         ...(run.spec.draftCompetition === true && name===run.root ? {
                             parallelReview:{drafts:parallelDrafts(state,run).map(draftHeader),selection:run.parallelSelection??null}
                         } : {}),
@@ -907,12 +919,19 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         if (localDependsOn.some(id => !state.tasks[id] || state.tasks[id].runId !== run.id || ['cancelled', 'superseded'].includes(state.tasks[id].status))) throw new Error('任务依赖无效');
                         let handoffPlan;
                         if (serialHandoff && !parent) {
-                            const stages = args.handoffPlan?.stages;
-                            if (!Array.isArray(stages) || !stages.length || stages.length > 20) {
-                                throw new Error('第一棒需要 handoffPlan，包含工程范围与按顺序的交付目标');
+                            const districts = run.spec.handoffDistricts;
+                            if (districts) {
+                                // The benchmark task card owns the work boundaries and stage count.
+                                handoffPlan = { projectRegion: enclosingBounds(districts),
+                                    stages: districts.map(() => '在本棒工单指定的子区建造并核验一座雕像') };
+                            } else {
+                                const stages = args.handoffPlan?.stages;
+                                if (!Array.isArray(stages) || !stages.length || stages.length > 20) {
+                                    throw new Error('第一棒需要 handoffPlan，包含工程范围与按顺序的交付目标');
+                                }
+                                handoffPlan = { projectRegion: bounds(args.handoffPlan.projectRegion, '接力工程范围'),
+                                    stages: stages.map(stage => text(stage, '工序目标')) };
                             }
-                            handoffPlan = { projectRegion: bounds(args.handoffPlan.projectRegion, '接力工程范围'),
-                                stages: stages.map(stage => text(stage, '工序目标')) };
                             const area = run.spec.benchmarkSites;
                             if (area && !area.some(site => containsRegion(site.region, handoffPlan.projectRegion))) {
                                 throw new Error('接力工程范围必须落在题卡工位内');
@@ -936,6 +955,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                                 throw new Error('第一棒已经登记，或当前工序已经是末棒');
                             }
                             if (runTasks(state, run).some(task => task.handoffStage === handoffStage)) throw new Error('下一棒已登记，请检查现有任务');
+                            validateHandoffDistrict(state, run, region);
                             localOrigin = handoffOrigin(region);
                         }
                         if (serialRouter) {
@@ -1307,6 +1327,7 @@ export function createTeamRuntime({ spec, path = ':memory:', now = Date.now, lea
                         if (!containsRegion(run.handoffPlan.projectRegion, requestedRegion)) throw new Error('纠正后的范围超出整场工程边界');
                         const region = handoffWriteRegion(run, requestedRegion);
                         if (!region) throw new Error('纠正后的范围必须覆盖可施工高度 Y=' + run.origin[1] + ' 或以上');
+                        validateHandoffDistrict(state, run, region, task.id);
                         if (amendFinal || !isDeepStrictEqual(task.scope.region, region)) {
                             task.scope = { region };
                             task.localOrigin = handoffOrigin(region);

@@ -509,6 +509,19 @@ function validateTopLevelStep(step, path) {
     return built;
 }
 
+export function canRegisterHandoffPlan(spec, name, job) {
+    const entry = spec?.entryAgent;
+    return Boolean(entry && spec.agents?.[entry]?.role === 'relay' && !spec.handoffDistricts && name === entry &&
+        !job.teamTask && !job.teamContext?.handoff?.projectRegion);
+}
+
+export function delegateTaskSchema(spec, name, job) {
+    const schema = TOOL_SCHEMAS.delegate_task;
+    if (canRegisterHandoffPlan(spec, name, job)) return schema;
+    const { handoffPlan, ...properties } = schema.properties;
+    return { ...schema, properties };
+}
+
 export function decisionContract(actionNames, toolNames, toolSchemas = TOOL_SCHEMAS) {
     // Reuse identical leaf schemas instead of paying for the same coordinate
     // and text constraints in every tool. Validation still uses full schemas.

@@ -503,6 +503,63 @@ assert.throws(()=>validateBenchmarkBlueprint(localPiece,floorBlock,testSite,test
 const outOfLot=compileBlueprint({shapes:[{kind:'point',at:[16,0,0],block:'stone'}]},testOrigin);
 assert.throws(()=>validateBenchmarkBlueprint(outOfLot,floorBlock,testSite,testOrigin,undefined,{partial:true}),err=>err.code==='BENCHMARK_SITE_BOUNDS');
 
+// Replay both T05 field failures through dispatch, delivery and final acceptance.
+for (const origin of [[780, 0, -486], [0, 0, -946]]) {
+    const spec = benchmarkSpec('handoff', compactT05, origin);
+    const runtime = createTeamRuntime({spec});
+    try {
+        const runId = 'handoff-t05';
+        const entry = runtime.connect('entry'), first = runtime.connect('relay_1');
+        const second = runtime.connect('relay_2'), third = runtime.connect('relay_3');
+        const call = (name, session, method, args = {}) => runtime.request(name, session, method, {runId, ...args});
+        call('entry', entry, 'open_run', {id: runId, request: 'Build three sculptures', owner: 'tester',
+            dimension: 'overworld', origin: sharedBlueprintOrigin(compactT05, origin)});
+        const [northwest, northeast, south] = spec.handoffDistricts;
+        const opening = {key: 'first', recipient: 'relay_1', scope: {region: northwest},
+            description: 'Northwest sculpture', success: 'Verified sculpture'};
+        if (origin[0] === 0) opening.handoffPlan = {
+            projectRegion: {min: [-20, 1, -965], max: [20, 40, -927]},
+            stages: ['西侧雕像', '东侧雕像', '南侧雕像', '入口整体验收']
+        };
+        call('entry', entry, 'delegate', opening);
+        assert.equal(call('entry', entry, 'context').handoff.stages.length, 3);
+        const take = (name, session) => {
+            const {id, token, localOrigin} = call(name, session, 'take_task').task;
+            return {lease: {taskId: id, token}, localOrigin};
+        };
+        const deliver = (name, session, {lease, localOrigin}) => {
+            const blueprint = compileBlueprint({shapes: [{kind: 'point', at: [0, 0, 0], block: 'stone'}]}, localOrigin);
+            const {assignmentVersion} = call(name, session, 'publish', {...lease, previousVersion: 0,
+                design: {origin: localOrigin}, assignment: {version: 1, dimension: 'overworld', blueprint}});
+            return call(name, session, 'task_result', {...lease, status: 'completed', blueprintVersion: assignmentVersion,
+                summary: 'Verified', evidence: [{partId: 'part-1', total: 1, remaining: 0}]});
+        };
+        const leg1 = take('relay_1', first);
+        const next = {key: 'second', recipient: 'relay_2', description: 'Northeast sculpture', success: 'Verified sculpture', ...leg1.lease};
+        const misrouted = {min: [origin[0] - 20, 1, origin[2]], max: [origin[0] - 2, 40, origin[2] + 18]};
+        for (const region of [misrouted, northwest]) {
+            assert.throws(() => call('relay_1', first, 'delegate', {...next, scope: {region}}), /可用子区/);
+        }
+        assert.equal(runtime.snapshot().tasks.length, 1);
+        const accepted = call('relay_1', first, 'delegate', {...next, scope: {region: northeast}});
+        assert.equal(accepted.status, 'queued');
+        assert.throws(() => call('entry', entry, 'reassign', {taskId: accepted.taskId, recipient: 'relay_2',
+            scope: {region: misrouted}}), /可用子区/);
+        assert.deepEqual(runtime.snapshot().tasks.find(task => task.id === accepted.taskId).scope.bounds, northeast);
+        assert.deepEqual(call('relay_1', first, 'context').handoff.districts, [northwest, northeast, south]);
+        assert.equal(call('relay_2', second, 'take_task'), null);
+        assert.equal(deliver('relay_1', first, leg1).status, 'completed');
+        const leg2 = take('relay_2', second);
+        call('relay_2', second, 'delegate', {...leg2.lease, key: 'third', recipient: 'relay_3', scope: {region: south},
+            description: 'South sculpture', success: 'Verified sculpture'});
+        assert.equal(deliver('relay_2', second, leg2).status, 'completed');
+        assert.throws(() => call('entry', entry, 'finish_run'), /尚未全部完成/);
+        assert.equal(deliver('relay_3', third, take('relay_3', third)).status, 'completed');
+        const run = runtime.snapshot().runs[0];
+        assert.equal(call('entry', entry, 'finish_run', {verifiedVersion: run.blueprintVersion, summary: 'Verified'}).status, 'completed');
+    } finally { runtime.close(); }
+}
+
 // Benchmark specs: competitive is draft competition (two sites, drafts then selection);
 // swarm keeps the shared-lot local-blueprint flow with all-member acceptance.
 for (const mode of ['swarm','competitive']) {

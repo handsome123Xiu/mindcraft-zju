@@ -121,6 +121,20 @@ assert.throws(() => TEAM_PRESETS.voting(['lead', 'v1']), /七位不同的投票�
 assert.throws(() => TEAM_PRESETS.handoff(['e', 'r1', 'r2', 'r3', 'r4', 'r5']), /3–5 位/);
 assert.throws(() => TEAM_PRESETS.blackboard(['d1']), /至少两位设计成员/);
 
+{
+    const spec = TEAM_PRESETS.handoff();
+    assert(validateTeamSpec(spec).ok);
+    spec.agents.entry.permissions.finishGate = false;
+    spec.agents.relay_1.permissions.finishGate = true;
+    const validation = validateTeamSpec(spec);
+    assert.equal(validation.ok, false);
+    assert(validation.errors.some(error => /接力协作入口必须持有全局验收权限/.test(error)));
+    spec.agents.entry.permissions.finishGate = true;
+    assert(validateTeamSpec(spec).errors.some(error => /接力协作仅由入口全局验收.*relay_1/.test(error)));
+    spec.agents.relay_1.permissions.finishGate = false;
+    assert(validateTeamSpec(spec).ok);
+}
+
 // 验收权由用户决定给谁：显式配置被原样尊重，但至少要有一人持有；
 // 配了"完工送验"（taskAcceptanceTo）的施工成员，其验收目标必须确实持有验收权。
 {
@@ -307,6 +321,18 @@ assert(actionAllowed(TEAM_PRESETS.peers(), 'arch_2', 'delegate_task').allowed, '
     assert(!/子任务完成后抽查|交出后 wait_for_team 等待结果/.test(member), '接力成员不再被要求等下一棒或验收下一棒');
     assert(relay.edges.every(edge => !/转交.*蓝图/.test(edge.description) || /不转交蓝图/.test(edge.description)), '关系说明不要求转交蓝图');
     assert(actionAllowed(relay, 'entry', 'delegate_task').allowed && !actionAllowed(relay, 'entry', 'design_blueprint').allowed);
+    const protocol = (self, overrides = {}) => decisionInstructions(
+        { events: [], plan: { steps: [] }, ...overrides },
+        { runtime: true, self, spec: () => relay }, self);
+    const assertPlanField = (result, expected) => {
+        const native = result.nativeFunctions.find(tool => tool.name === 'delegate_task');
+        assert(native, 'delegate_task must remain available for the relay workflow');
+        assert.equal(Object.hasOwn(native.parameters.properties, 'handoffPlan'), expected);
+        assert.equal(Object.hasOwn(result.actionContract.$defs.delegate_task.properties, 'handoffPlan'), expected);
+    };
+    assertPlanField(protocol('entry'), true);
+    assertPlanField(protocol('entry', { teamContext: { handoff: { projectRegion: { min: [0, 0, 0], max: [2, 2, 2] } } } }), false);
+    assertPlanField(protocol('relay_1', { assignment: {}, teamTask: { id: 'first', from: 'entry' } }), false);
     for (const name of Object.keys(relay.agents).filter(name => name !== 'entry')) assert(actionAllowed(relay, name, 'delegate_task').allowed && actionAllowed(relay, name, 'design_blueprint').allowed,
         '接力成员 ' + name + ' 既能交棒也能自己设计');
 }

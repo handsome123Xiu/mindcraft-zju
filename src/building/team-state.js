@@ -272,9 +272,14 @@ export function validateTeamSpec(spec) {
                 }
             }
         }
-        // 验收权独立于入口：由组织者指定谁持有 finishGate（可以全员持有）。
-        // 只要求团队里至少一人持有全局验收权限，不要求是入口。
-        if (!names.some(name => capabilities(spec, name).finishGate)) errors.push('团队需要至少一名持有全局验收权限（finishGate）的成员');
+        // 接力运行时由入口验收，其他团队仍可自行配置验收权。
+        if (spec.agents[entry]?.role === 'relay') {
+            if (!capabilities(spec, entry).finishGate) errors.push('接力协作入口必须持有全局验收权限（finishGate）');
+            const otherFinishers = names.filter(name => name !== entry && capabilities(spec, name).finishGate);
+            if (otherFinishers.length) errors.push('接力协作仅由入口全局验收，请关闭以下成员的验收权限：' + otherFinishers.join('、'));
+        } else if (!names.some(name => capabilities(spec, name).finishGate)) {
+            errors.push('团队需要至少一名持有全局验收权限（finishGate）的成员');
+        }
     }
     return { ok: !errors.length, errors };
 }

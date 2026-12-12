@@ -4,7 +4,7 @@ import { executeBlackboardTool } from './blueprint-blackboard.js';
 import { actionAllowed, roleOf, capabilities, edgeAllows, isConsensusEntry } from './team-state.js';
 import { inspectCells } from './inspection.js';
 import { compilePlacement, executePlacement, PLACEMENT_ACTIONS } from './placement-actions.js';
-import { ACTION_SCHEMAS, TOOL_SCHEMAS, validateToolArgs } from './action-protocol.js';
+import { ACTION_SCHEMAS, TOOL_SCHEMAS, validateToolArgs, delegateTaskSchema } from './action-protocol.js';
 import { DEMOLITION_ACTIONS, compileDemolition, extendDemolitionTarget, inspectDemolition } from './demolition.js';
 import { scanEnvironment, scanCells } from './observation.js';
 import { rememberObservation, rememberBlockObservation, markObservationsStale } from './observation-memory.js';
@@ -570,9 +570,10 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             }
             // The world can change while the design model is responding.
             for (const [pos, block] of completedCells()) preserve.set(pos, block);
-            // 单人任务仍要求新设计保留已完成坐标，避免把新建任务变成隐式拆除；
-            // 团队工程按覆盖语义处理（后写者胜出，留痕），不强制保留。
-            if (!team?.spec()) for (const [pos, block] of preserve) {
+            // Router 返修保留现场已经符合旧版蓝图的方块。需要调整它们时，先走显式拆除流程。
+            // 其他团队范式继续使用原有覆盖规则。
+            if (!team?.spec() || (routerTask && job.assignment)) for (const [pos, block] of preserve) {
+                if (routerTask && world.read(pos.split(',').map(Number)) !== block) continue;
                 if (planned.get(pos) !== block) throw new Error('新设计必须保留已完成坐标 ' + pos + ' 的 ' + block + '；需要改变时先显式删除该方块');
             }
             // Validate the actual candidate, not a truncated terrain sample.
@@ -633,6 +634,10 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                     parameters: ACTION_SCHEMAS.skill.properties.args };
                 const tool = TOOL_CATALOG.find(tool => tool.name === args.name);
                 if (!tool) throw new Error('未知工具；请从当前 TOOLS 中选择名称');
+                if (tool.name === 'delegate_task') {
+                    return { status: 'observed', name: tool.name, description: tool.description,
+                        parameters: delegateTaskSchema(team?.spec(), team?.self, job) };
+                }
                 return { status: 'observed', name: tool.name, description: tool.description, parameters: tool.parameters };
             }
             if (name === 'prepare_parallel_build') return prepareParallel(args);

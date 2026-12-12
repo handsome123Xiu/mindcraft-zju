@@ -556,7 +556,22 @@ function multiFinisherTeam() {
         builder_1: builder(() => ++designCalls === 1 ? {
             ...row('stone_bricks', -1, 1),
             shapes: [{ kind: 'point', part: 'unsupported', at: [0, 2, 0], block: 'stone_bricks' }]
-        } : row('stone_bricks', -1, 1)),
+        } : designCalls === 2 ? row('stone', -1, 1) : designCalls === 3 ? row('stone_bricks', -1, 1) : {
+            ...row('stone_bricks', 0, 1),
+            shapes: [
+                { kind: 'point', part: 'base', at: [-1, 0, 0], block: 'stone' },
+                ...row('stone_bricks', 0, 1).shapes
+            ]
+        }, {
+            step(context, state) {
+                if (!context.blueprint) return;
+                state.revisionStep = (state.revisionStep ?? 0) + 1;
+                if (state.revisionStep === 1) return { action: 'tool', name: 'place_block',
+                    args: { position: [0, 0, 0], block: 'stone', partId: 'part-1', assignmentVersion: 1 } };
+                if (state.revisionStep <= 3) return { action: 'skill', name: 'design_blueprint',
+                    args: { brief: '修订门楼，保留已建方块和工位范围' } };
+            }
+        }),
         builder_2: builder(() => row('oak_planks', -1, 1)),
         builder_3: builder(() => { throw new Error('unused Builder must not design'); }),
         builder_4: builder(() => { throw new Error('unused Builder must not design'); })
@@ -573,13 +588,14 @@ function multiFinisherTeam() {
     try {
         h.start(overall);
         await h.until(() => h.run()?.status === 'completed', 'Router serial dispatch and project acceptance');
-        assert.equal(designCalls, 2, 'floating design is repaired before any construction');
+        assert.equal(designCalls, 4, 'repair the floating draft, reject changing a built block, then publish the valid revision');
+        assert.equal(h.taskTo('builder_1').blueprintVersion, 2, 'the same Router task delivers the revised blueprint');
         assert.equal(h.world.read([1, 2, 0]), 'air');
         assert(h.seen.builder_1.every(context => context.ORIGINAL_GOAL === gate.description && context.TEAM_GOAL === overall));
         assert(h.seen.builder_2.every(context => context.ORIGINAL_GOAL === path.description && context.TEAM_GOAL === overall));
         assert.deepEqual(h.seen.builder_2[0].origin, [41, 0, 0], 'remote segments start at their own local origin');
         assert.deepEqual(h.tasks().map(task => task.status), ['completed', 'completed']);
-        assert.deepEqual([0, 1, 2].map(x => material(h, x)), Array(3).fill('stone_bricks'));
+        assert.deepEqual([0, 1, 2].map(x => material(h, x)), ['stone', 'stone_bricks', 'stone_bricks']);
         assert.deepEqual([40, 41, 42].map(x => material(h, x)), Array(3).fill('oak_planks'));
         assert.equal(h.run().blueprintVersion, 2, 'both components are available for project acceptance');
         assert.deepEqual(h.errors, []);
