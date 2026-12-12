@@ -164,7 +164,10 @@ const server = createServer(async (request, response) => {
             if (request.method === 'POST' && path === '/api/benchmark/stop') return json(response, 200, await benchmarkRunner.stop());
             if (request.method === 'POST' && path === '/api/benchmark/resume') { const {id,port}=await readBody(request); return json(response, 200, await benchmarkRunner.resume(id,{port})); }
             if (request.method === 'POST' && path === '/api/benchmark/retry-empty') { const {id,jobId}=await readBody(request); return json(response, 200, await benchmarkRunner.retryEmpty(id,jobId)); }
-            if (request.method === 'POST' && path === '/api/benchmark/rejudge') { const body = await readBody(request); return json(response, 200, await benchmarkRunner.rejudge(body.id, body.jobId, body.judgeProfile)); }
+            if (request.method === 'POST' && path === '/api/benchmark/rejudge') {
+                const { id, jobId, judgeProfile, onlyMissing } = await readBody(request);
+                return json(response, 200, await benchmarkRunner.rejudge(id, jobId, judgeProfile, {onlyMissing:onlyMissing===true}));
+            }
             if (request.method === 'GET' && parts.length === 5 && parts[2] === 'calculation') {
                 const batch = await benchmarkRunner.get(parts[3]);
                 const job = batch.jobs.find(j => j.id === parts[4]);

@@ -12,6 +12,31 @@ const unreachableCell = job => job.lastPlacement?.assignmentVersion === job.assi
 const supersededKeys = job => job.superseded instanceof Set ? job.superseded : new Set(job.superseded ?? []);
 const liveCells = (cells, superseded) => superseded.size ? cells.filter(cell => !superseded.has(cell.pos.join(','))) : cells;
 
+export function pendingParallelFloor(job, world) {
+    if (!world.benchmarkParallel || !job.assignment) return undefined;
+    const blocks = job.assignment.blueprint.blocks;
+    const planned = new Map(blocks.map(cell => [cell.pos.join(','),cell]));
+    const missingBelow = ([x,y,z]) => {
+        const below = planned.get([x,y-1,z].join(','));
+        return below && world.read(below.pos) !== below.block ? below : undefined;
+    };
+    let hasNormalPlacement;
+    return pos => {
+        const below = missingBelow(pos);
+        if (!below) return undefined;
+        const upper = planned.get(pos.join(','));
+        if (world.read(below.pos) === 'air' && upper &&
+            attachmentFailure(below,world) && !attachmentFailure(upper,world)) {
+            // A model can design an underside supported from above. Permit its
+            // anchor only when direct bottom-up work cannot advance anywhere.
+            hasNormalPlacement ??= blocks.some(cell => world.read(cell.pos) === 'air' &&
+                !missingBelow(cell.pos) && !attachmentFailure(cell,world));
+            if (!hasNormalPlacement) return undefined;
+        }
+        return below;
+    };
+}
+
 export function taskChecklistParts(job, full = false) {
     const parts = checklistParts(job);
     return job.teamTask ? scopedParts(parts, job.teamTask.partIds, taskScope(job.teamTask, full)) : parts;
@@ -95,12 +120,19 @@ export function refreshChecklist(job, world) {
 // replacement/opening operations. They are never executed by this function.
 // Extra/wrong-material blocks become dig suggestions with the
 // actually observed material as expectedBlock.
-export function suggestPartActions(part, world, origin, assignmentVersion, limit = 8, deferred = new Set(), superseded = new Set()) {
+export function suggestPartActions(part, world, origin, assignmentVersion, limit = 8, deferred = new Set(), superseded = new Set(), pendingFloor) {
     const cells = liveCells(part.cells, superseded);
     const pending = new Map(cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
         .sort((a, b) => a.pos[1] - b.pos[1] || a.pos[0] - b.pos[0] || a.pos[2] - b.pos[2])
         .map(cell => [cell.pos.join(','), cell.block]));
     const deferredCells = [...deferred].filter(key => pending.delete(key));
+    const lowerTargets = new Map();
+    if (pendingFloor) for (const key of pending.keys()) {
+        const below = pendingFloor(key.split(',').map(Number));
+        if (!below) continue;
+        pending.delete(key);
+        lowerTargets.set(below.pos.join(','),below);
+    }
     const occupiedCells = [];
     let occupiedCount = 0;
     if (world.blockingEntities) for (const key of pending.keys()) {
@@ -156,7 +188,8 @@ export function suggestPartActions(part, world, origin, assignmentVersion, limit
         Object.assign(args, name === 'place_block' ? { position: min } : name === 'place_row' ? { start: min, end: max } : { min, max });
         actions.push({ action: 'tool', name, args });
     }
-    return { actions, moreMissingCells: pending.size + extra.size + deferredCells.length + occupiedCount,
+    return { actions, moreMissingCells: pending.size + extra.size + deferredCells.length + occupiedCount + lowerTargets.size,
+        ...(lowerTargets.size ? { pendingFloor: [...lowerTargets.values()].slice(0,8), pendingFloorCount: lowerTargets.size } : {}),
         ...(deferredCells.length ? { deferredUnreachable: deferredCells.map(key => key.split(',').map(Number)) } : {}),
         ...(occupiedCount ? { entityBlockedCount: occupiedCount, entityBlockedCells: occupiedCells } : {}),
         note: '缺失格子给出 place，多余或材料错误的占位给出 dig（expectedBlock 为现场材料，自上而下）。dig 后重新 inspect_part 确认空气再放置；未知区块先观察。建议不是拆除授权，执行仍受任务范围、租约及站位核验。逐项调用对应函数，不要调用 batch。' };
@@ -190,17 +223,19 @@ export function inspectPart(job, world, partId, { offset = 0, limit = 32, fullTa
     const result = inspectCells(cells, world);
     const unreachable = unreachableCell(job);
     const deferred = new Set(unreachable ? [unreachable] : []);
-    const suggestions = suggestPartActions(part, world, origin, job.assignmentVersion, 8, deferred, superseded);
+    const pendingFloor = pendingParallelFloor(job, world);
+    const suggestions = suggestPartActions(part, world, origin, job.assignmentVersion, 8, deferred, superseded, pendingFloor);
     const supportingParts = [];
     let outsideSupport = [];
     if (result.differences.some(cell => cell.reason === 'missing') && !suggestions.actions.length) {
-        const positions = new Set(cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
-            .flatMap(cell => faces.map(step => cell.pos.map((n, i) => n + step[i]).join(','))));
+        const positions = new Set(suggestions.pendingFloor?.map(({pos})=>pos.join(',')) ??
+            cells.filter(cell => cell.block !== 'air' && world.read(cell.pos) === 'air')
+                .flatMap(cell => faces.map(step => cell.pos.map((n, i) => n + step[i]).join(','))));
         const others = parts.filter(other => other.id !== partId);
         const candidates = others.filter(other => liveCells(other.cells, superseded).some(cell => cell.block !== 'air'
             && world.read(cell.pos) === 'air' && positions.has(cell.pos.join(','))));
         for (const other of [...candidates, ...others.filter(other => !candidates.includes(other))]) {
-            const actions = suggestPartActions(other, world, origin, job.assignmentVersion, 1, deferred, superseded).actions;
+            const actions = suggestPartActions(other, world, origin, job.assignmentVersion, 1, deferred, superseded, pendingFloor).actions;
             if (actions.length) supportingParts.push({ partId: other.id, title: other.title, actions });
             if (supportingParts.length === 2) break;
         }
@@ -220,5 +255,6 @@ export function inspectPart(job, world, partId, { offset = 0, limit = 32, fullTa
         } : {}),
         ...(outsideSupport.length ? {
             recovery: 'outsideSupport 是其他委托范围内尚未建好的相邻蓝图方块。把部件、坐标和可能负责的任务 ID 发给分派者，由团队决定施工顺序或重派。'
-        } : supportingParts.length ? { recovery: '先执行 supportingParts 中本委托范围内可推进施工的动作，再复查当前部件。' } : {}) };
+        } : supportingParts.length ? { recovery: '先执行 supportingParts 中本委托范围内可推进施工的动作，再复查当前部件。' } :
+            suggestions.pendingFloorCount ? { recovery: '先等或施工尚未核验的下层格（见 suggestions.pendingFloor），再覆盖相同 X/Z；可先施工其他已就绪的位置。' } : {}) };
 }

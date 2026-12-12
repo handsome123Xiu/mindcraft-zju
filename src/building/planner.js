@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { compileBlueprint, MATERIALS } from './blueprint.js';
 import { materialSummary } from './materials.js';
+import { DESIGN_BRIEF_LIMIT } from './action-protocol.js';
 
 export const BLUEPRINT_SKILL = Object.freeze({
     name: 'design_blueprint',
@@ -18,8 +19,8 @@ function parseDesignReply(text, previous) {
     if(!previous?.shapes || !Object.hasOwn(spec??{},'edits')) return spec;
     const edits=spec.edits;
     const replacements=new Map();
-    if(!Array.isArray(edits)||!edits.length||edits.length>previous.shapes.length+1)
-        throw Object.assign(new Error('edits 必须是非空的局部修改数组'),{code:'INVALID_BLUEPRINT_JSON'});
+    if(!Array.isArray(edits)||(!edits.length&&!Array.isArray(spec.coverage))||edits.length>previous.shapes.length+1)
+        throw Object.assign(new Error('edits 必须是局部修改数组，仅修正 coverage 时可为空'),{code:'INVALID_BLUEPRINT_JSON'});
     for(const edit of edits) {
         const {index,shapes}=edit??{};
         if(!Number.isInteger(index)||index<0||index>previous.shapes.length||
@@ -49,8 +50,8 @@ export function createBlueprintSkill(model) {
     const instructions = readFileSync(BLUEPRINT_SKILL.path, 'utf8');
     return async ({ request, origin, signal, runId, context, validate, previousRepair }) => {
         const fullBenchmarkGoal = context?.benchmarkFrame && request === context.originalGoal;
-        if (typeof request !== 'string' || !request.trim() || (!fullBenchmarkGoal && request.length > 1000)) {
-            throw new Error('建筑描述需为 1–1000 个字符');
+        if (typeof request !== 'string' || !request.trim() || (!fullBenchmarkGoal && request.length > DESIGN_BRIEF_LIMIT)) {
+            throw new Error('建筑描述需为 1–'+DESIGN_BRIEF_LIMIT+' 个字符');
         }
         signal?.throwIfAborted();
         const { supportedMaterials = MATERIALS, ...details } = context ?? {};
@@ -70,7 +71,7 @@ export function createBlueprintSkill(model) {
         }[details.benchmarkFrame?.taskId]??'';
         const baseRule=partial?'Y=0 is the first buildable layer above the ground. Anchor local shapes to observed support.':
             'Center each work on its supplied center without shifting it. Always set the first physical layer to y=0.';
-        const system = benchmark ? instructions + '\nBENCHMARK WINS OVER GENERAL ORIGIN RULES: localRegions and its center are already shapes coordinates. '+baseRule+' Prefer disjoint boxes. If you explicitly intend one complete volume of the final design to take precedence, use {"kind":"overlay","min":[x,y,z],"max":[x,y,z],"block":"sandstone","part":"name"}. It fills the chosen volume, including air, and replaces earlier draft materials there without a from field. Keep it small and never use it to fill a corridor or an opening. Use replace only over existing uniform source material. Ground every component through adjacent faces. '+taskHint+' Cover requirementId goal with concise evidence. For a rejected draft, fix all reported expected.issues together. Prefer {"edits":[{"index":0,"shapes":[replacement]}]} using zero-based original indices. Empty shapes removes that operation; index equal to shape count appends. Keep verified components and unrelated operations unchanged. Choose a proposed connection only if it preserves intended clearances. You may return a full draft if necessary.' : instructions;
+        const system = benchmark ? instructions + '\nBENCHMARK WINS OVER GENERAL ORIGIN RULES: localRegions and its center are already shapes coordinates. '+baseRule+' Prefer disjoint boxes. If you explicitly intend one complete volume of the final design to take precedence, use {"kind":"overlay","min":[x,y,z],"max":[x,y,z],"block":"sandstone","part":"name"}. It fills the chosen volume, including air, and replaces earlier draft materials there without a from field. Keep it small and never use it to fill a corridor or an opening. Use replace only over existing uniform source material. Ground every component through adjacent faces. '+taskHint+' Provide one coverage entry per requirement with 1–1000 characters of concrete design evidence. For a rejected draft, fix all reported expected.issues together. Prefer {"edits":[{"index":0,"shapes":[replacement]}]} using zero-based original indices. Empty shapes removes that operation; index equal to shape count appends. Keep verified components and unrelated operations unchanged. Choose a proposed connection only if it preserves intended clearances. You may return a full draft if necessary.' : instructions;
         let repair=benchmark ? previousRepair?.feedback : undefined;
         let previous=benchmark ? previousRepair?.draft : undefined;
         let repairAttempts = 0;
@@ -97,6 +98,15 @@ export function createBlueprintSkill(model) {
                 if(benchmark && Array.isArray(spec?.shapes) && spec.shapes.length<=512) previous=spec;
                 const draft = compileDesign(spec, origin, supportedMaterials);
                 await validate?.(draft.blueprint);
+                if (benchmark) {
+                    const invalid = (details.requirements ?? []).filter(({id})=>{
+                        const evidence = draft.coverage.find(item=>item?.requirementId===id)?.evidence;
+                        return typeof evidence !== 'string' || !evidence.trim() || evidence.length > 1000;
+                    }).map(({id})=>id);
+                    if (invalid.length) throw Object.assign(new Error('蓝图覆盖说明缺失或长度超限：'+invalid.join('、')), {
+                        code:'INVALID_BLUEPRINT_JSON',field:'coverage',expected:{requirementIds:invalid,maxEvidenceChars:1000},
+                    });
+                }
                 return draft;
             }
             catch (error) {
@@ -104,21 +114,31 @@ export function createBlueprintSkill(model) {
                 const rejected=benchmark&&previous ? JSON.stringify(previous) : text;
                 const localized=error.code==='BENCHMARK_UNSUPPORTED'&&error.expected?.components.length===1&&
                     error.expected.components[0].oneCellConnectionOptions?.length>0;
-                const issue=error.expected?.issues?.[0];
-                const solidOverlap=benchmark&&error.expected?.issueCount===1&&issue?.previousBlock&&
-                    issue.previousBlock!=='air'&&['point','box'].includes(previous?.shapes?.[issue.shapeIndex]?.kind);
-                const edit=solidOverlap?previous.shapes[issue.shapeIndex]:null;
-                const suggestedEdit=edit&&{
-                    index:issue.shapeIndex,shapes:[{kind:'overlay',block:edit.block,part:edit.part,
-                        min:edit.min??edit.at,max:edit.max??edit.at}]
-                };
+                const solidOverlaps = benchmark ? (error.expected?.issues??[]).flatMap(issue=>{
+                    const shape=previous?.shapes?.[issue.shapeIndex];
+                    if (!issue.field?.endsWith('.block') || !issue.previousBlock || issue.previousBlock==='air' ||
+                        !['point','box'].includes(shape?.kind)) return [];
+                    return [{index:issue.shapeIndex,shapes:[{kind:'overlay',block:shape.block,part:shape.part,
+                        min:shape.min??shape.at,max:shape.max??shape.at}]}];
+                }) : [];
+                const suggestedEdit=solidOverlaps.length===1 && error.expected.issueCount===1 ? solidOverlaps[0] : null;
+                const shapeIndex = error.expected?.shapeIndex;
+                const unknownFields = error.expected?.unknownFields;
+                const unknownFieldEdit = benchmark && unknownFields?.every(field => field === 'note') && previous?.shapes?.[shapeIndex]
+                    ? { index: shapeIndex, shapes: [Object.fromEntries(Object.entries(previous.shapes[shapeIndex])
+                        .filter(([field]) => !unknownFields.includes(field)))] }
+                    : null;
                 repair = { code: error.code, field: error.field, message: error.message.slice(0, 1000), expected:error.expected,
                     ...(error.code==='BENCHMARK_SITE_BOUNDS'?{nextStep:'Return local edits for every listed boundary issue in the same response. Use expected.localRegions as inclusive shapes limits. Keep the origin, intended entrance, routes and other parts unchanged. External walking start points are existing ground with air above them. Do not place or reserve blocks outside the allowed site.'}:{}),
                     ...(localized?{nextStep:'Only one component is unconnected. If an offered coordinate preserves passage, append one authored point there using index equal to shape count and retain the rest of the draft. Otherwise give a local component edit.'}:{}),
                     ...(suggestedEdit?{suggestedEdit,nextStep:'If overwrite is intentional at this contact, return only {"edits":[suggestedEdit]} using the exact object provided. Otherwise move or split the overlapping part. Do not regenerate the rest.'}:{}),
+                    ...(solidOverlaps.length&&!suggestedEdit?{suggestedEdits:solidOverlaps,nextStep:'Address every listed material overlap in one edits response. Use one material on intersecting structural components, split the intersecting boxes, or use the exact suggested overlay for each intentional overwrite. Keep unchanged coordinates and preserve corridors.'}:{}),
+                    ...(unknownFieldEdit ? { suggestedEdit: unknownFieldEdit,
+                        nextStep: 'Return {"edits":[suggestedEdit]} to remove the unsupported note while keeping the geometry and other shapes unchanged.' } : {}),
+                    ...(error.field==='coverage'?{nextStep:'Keep shapes unchanged and return {"edits":[],"coverage":[...]} with corrected coverage.'}:{}),
                     rejectedDraft: rejected.slice(0, 48000), draftTruncated: rejected.length > 48000 };
                 const fingerprint=JSON.stringify([repair.code,repair.field,repair.message,rejected]);
-                if (repairAttempts >= (benchmark?(localized||suggestedEdit?5:4):2) || (benchmark&&fingerprint===lastFailure)) {
+                if (repairAttempts >= (benchmark?(localized||solidOverlaps.length?5:4):2) || (benchmark&&fingerprint===lastFailure)) {
                     if(benchmark) error.blueprintRepair={draft:rejected.length<=48000?previous:undefined,feedback:repair,recoveredTruncation};
                     throw error;
                 }

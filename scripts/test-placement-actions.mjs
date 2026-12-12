@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { compileBlueprint } from '../src/building/blueprint.js';
-import { compilePlacement, executePlacement } from '../src/building/placement-actions.js';
+import { compilePlacement, enclosedByPlacement, executePlacement } from '../src/building/placement-actions.js';
 import { createBuildingTools, TOOL_CATALOG } from '../src/building/tools.js';
 
 function fixture(overrides = {}) {
@@ -93,6 +93,20 @@ for (const actual of ['glass', null]) {
 }
 
 // A failed block is tried once; later cells wait for the agent's next decision.
+{
+    const f=fixture();
+    const exterior=[0,0,0],interior=[1,0,0];
+    for(const pos of [[2,0,0],[1,1,0],[1,0,-1],[1,0,1]]) f.blocks.set(pos.join(','),'stone');
+    f.world.enclosedByPlacement=pos=>enclosedByPlacement(pos,f.world.read,
+        target=>target.join(',')===interior.join(','));
+    const blocked=await f.run('place_block',{position:exterior,block:'stone'});
+    assert.equal(blocked.attempts,0);
+    assert.equal(blocked.differences[0].reason,'would_enclose_target');
+    assert.deepEqual(blocked.differences[0].trapped,interior);
+    assert.equal((await f.run('place_row',{start:exterior,end:interior,block:'stone'})).status,'completed');
+    assert.deepEqual(f.placed,[interior,exterior]);
+}
+
 {
     const f = fixture();
     f.world.place = async cell => {

@@ -219,10 +219,17 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
         const found = at(c.pos);
         return found?.block === c.block && JSON.stringify(found.properties) === JSON.stringify(c.properties);
     });
-    const siteIntact = surfaceUnchanged && changed.every((c) => layout.some((site) =>
-        site.districts.some((district) => contains(district,c.pos))));
+    const authorizedRegions=layout.flatMap(site=>site.districts);
+    const outsideAuthorized=changed.filter(cell=>!authorizedRegions.some(bounds=>contains(bounds,cell.pos)));
+    const siteIntact=surfaceUnchanged && outsideAuthorized.length===0;
+    const siteFacts={siteIntact,surfaceUnchanged,unauthorizedPlacementCount:outsideAuthorized.length,authorizedRegions};
     const routes = [];
     let guardianGeometry;
+    let lightGeometry;
+    let siteIntegrity;
+    let platformGeometry;
+    let beastRouteGeometry;
+    const sculptureGeometry = [];
     const checks = Object.fromEntries(task.criteria.map(({id}) => [id,null]));
     const plan = (id, path, exact = true) => {
         if (!path?.length) return false;
@@ -241,6 +248,11 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
         builtBlocks: selected.length,
         worldSignature: worldSignature(world),
         ...(guardianGeometry ? {guardianGeometry} : {}),
+        ...(lightGeometry ? {lightGeometry} : {}),
+        ...(siteIntegrity ? {siteIntegrity} : {}),
+        ...(platformGeometry ? {platformGeometry} : {}),
+        ...(beastRouteGeometry ? {beastRouteGeometry} : {}),
+        ...(sculptureGeometry.length ? {sculptureGeometry} : {}),
         ...extra,
     });
     if (!group || !selected.length) return finish({ artifact: !group ? changed.length > 0 : false });
@@ -262,7 +274,10 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
         T05: [cx,1,group.bounds.max[2]+1], T06: local(0,1,approachZ),
     };
     const first = entrances[task.id];
-    if ('E1' in checks) checks.E1 = Number(siteIntact);
+    if ('E1' in checks) {
+        checks.E1=Number(siteIntact);
+        siteIntegrity={evidenceId:'site_E1',...siteFacts};
+    }
     if ('E2' in checks) {
         checks.E2 = 0;
         if (entryClear && plan('E2',floorPath(origin,first),false)) checks.E2 = null;
@@ -280,7 +295,7 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
             const span = base.map(({pos}) => pos[axis]-offset);
             return span.length && Math.abs(Math.min(...span)+Math.max(...span)) <= 1;
         };
-        const light = new Set(selected.filter((c) => emitsLight(c.block) && c.properties?.lit !== false).map((c) => key(c.pos)));
+        const lights = selected.filter(({block,properties}) => emitsLight(block) && properties?.lit !== false);
         if(task.subject==='standing_guardian') guardianGeometry=measureGuardian(selected);
         checks.S1 = Number(Boolean(isCentered(0,cx) && isCentered(2,cz)
             && (!large || new Set(base.map(c=>c.pos[0])).size >= (task.minimumBaseWidth??15))
@@ -290,8 +305,20 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
             ? (guardianGeometry.shouldersAndNeck && grounded(selected.filter(solid),at) ? null : 0)
             : (selected.filter(c=>quartzOrGlass(c.block)).length>selected.length/2 ? null : 0);
         checks.S3 = Number(blockHeight(selected) >= (large?20:8));
-        checks.S4 = [...light].some((s) => neighbors.some((step) =>
-            light.has(key(add(s.split(',').map(Number),step))))) ? null : 0;
+        const occupiedLight = new Set(lights.map(({pos})=>key(pos)));
+        const hasAdjacentLights = lights.some(({pos}) => neighbors.some(step=>occupiedLight.has(key(add(pos,step)))));
+        const levels = new Map(), materials = new Map();
+        for (const {pos:[x,y,z],block} of lights) {
+            const level = levels.get(y) ?? {y,count:0,minXZ:[x,z],maxXZ:[x,z]};
+            level.count++;
+            level.minXZ = [Math.min(x,level.minXZ[0]), Math.min(z,level.minXZ[1])];
+            level.maxXZ = [Math.max(x,level.maxXZ[0]), Math.max(z,level.maxXZ[1])];
+            levels.set(y,level);
+            materials.set(block,(materials.get(block)??0)+1);
+        }
+        lightGeometry = {evidenceId:'light_S4',count:lights.length,hasAdjacentLights,
+            materials:Object.fromEntries(materials),levels:[...levels.values()].sort((a,b)=>a.y-b.y)};
+        checks.S4 = hasAdjacentLights ? null : 0;
         checks.F1 = stand(first) ? null : 0;
         const loop = [first];
         for (const [dx,dz,count] of [[1,0,rim],[0,-1,2*rim],[-1,0,2*rim],[0,1,2*rim],[1,0,rim]])
@@ -302,13 +329,17 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
             const cells = selected.filter((c) => contains(district,c.pos));
             const ids = [1,2,3,4].map((n) => 'R'+(i+1)+'S'+n);
             if (!cells.length) {
+                sculptureGeometry.push({district:i+1,hasContinuousBase:false,heightAboveGround:0,grounded:false});
                 for (const id of ids) checks[id]=0;
                 continue;
             }
             const hasBase = cells.some(({pos:[x,y,z]}) => y===1 && square(x,1,z,platformRadius).every((p) =>
                 contains(district,p) && solid(at(p))));
+            const height = blockHeight(cells);
+            const supported = grounded(cells,at);
+            sculptureGeometry.push({district:i+1,hasContinuousBase:hasBase,heightAboveGround:height,grounded:supported});
             checks[ids[1]]=Number(hasBase);
-            checks[ids[2]]=Number(hasBase && blockHeight(cells) >= (large?12:7) && grounded(cells,at));
+            checks[ids[2]]=Number(hasBase && height >= (large?12:7) && supported);
             const position=[(district.min[0]+district.max[0])/2,1,district.max[2]+1];
             checks[ids[3]]=entryClear && plan(ids[3],floorPath(origin,position),false) ? null : 0;
         }
@@ -323,6 +354,7 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
         const validGround = grounded(selected,at);
         checks.P3 = entryClear && validGround && plan('P3',viewing,false) ? null : 0;
         checks.P4 = Number(siteIntact && entryClear && Boolean(viewing));
+        siteIntegrity={evidenceId:'site_P4',...siteFacts,entryClear,hasGroundRoute:Boolean(viewing),southernEntrance:origin};
     } else {
         const occupied = selected.map(({pos}) => pos);
         const spans = [0,2].map(extent);
@@ -355,6 +387,7 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
             checks.S4 = null;
             checks.F1 = 0;
             checks.F2 = 0;
+            let reachedPlatformBySearch = false;
             for (const pad of tops) {
                 const feet = pad[0][1];
                 const target = new Set(pad.map(key));
@@ -362,15 +395,29 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
                     stand(p) && (key(p)===key(first) || contains(group.bounds,p))
                     && (p[1]===1 || target.has(key(p)) || p[1]===feet
                         || selected.some((c)=>c.pos[0]===p[0] && c.pos[2]===p[2] && c.pos[1]>p[1]+1)));
-                if (!route || !turnBack(route)) continue;
+                if (!route) continue;
+                reachedPlatformBySearch = true;
+                if (!turnBack(route)) continue;
                 checks.S3 = 1;
                 checks.F2 = 1;
                 if (plan('F1',route)) checks.F1 = null;
                 break;
             }
+            beastRouteGeometry = {
+                evidenceId: 'route_F1', southStart: first, clearHeight: 2,
+                platformCandidates: tops.length, reachedPlatformBySearch,
+                qualifyingRouteFound: routes.some(route=>route.id==='F1'),
+            };
         } else {
+            const platform = tops[0];
+            platformGeometry = {
+                evidenceId: 'platform_S4', requiredSide: platformRadius * 2 + 1,
+                minimumHeight: platformHeight - 1, requiredHeadroom: 2, found: Boolean(platform),
+                ...(platform ? { minStandingPosition: platform[0], maxStandingPosition: platform.at(-1),
+                    heightAboveGround: platform[0][1] - 1 } : {}),
+            };
             checks.S3 = 0;
-            checks.S4 = 0;
+            checks.S4 = Number(platformGeometry.found);
             checks.F1 = 0;
             checks.F2 = 0;
             // Try each order to avoid relying on a single greedy allocation of available paths.
@@ -409,7 +456,6 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
             }
             if (paths.length === 4) {
                 checks.S3 = 1;
-                checks.S4 = 1;
                 checks.F1 = null;
                 checks.F2 = null;
                 paths.forEach((path,i) => plan('side' + i,path));

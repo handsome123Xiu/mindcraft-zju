@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { EXHIBIT_ORDER, EXHIBIT_SIZES, PARK_LAYOUT_VERSION, PLOT, PRESETS, TASKS, parkExhibitSize, toWorld, trialBounds } from './tasks.js';
+import { EXHIBIT_ORDER, EXHIBIT_SIZES, PARK_LAYOUT_VERSION, PLOT, PRESETS, TASKS, isCompactPark, parkExhibitSize, toWorld, trialBounds } from './tasks.js';
 import { readJson, saveJson } from './files.js';
 
 const columns = TASKS.length;
@@ -11,39 +11,39 @@ const rowDepths=EXHIBIT_ORDER.map(([left])=>EXHIBIT_SIZES[left][1]);
 const parkRows=[PRESETS.slice(0,5),PRESETS.slice(5)];
 const parkDepth=sum(rowDepths)+(EXHIBIT_ORDER.length-1)*aisle+2*margin;
 const repeatStride=parkDepth*parkRows.length;
-const parkWidth=preset=>{
-    const widths=EXHIBIT_ORDER.map(row=>sum(row.map(id=>parkExhibitSize(id,preset)[0]))+aisle);
+const parkWidth=(preset,layout)=>{
+    const widths=EXHIBIT_ORDER.map(row=>sum(row.map(id=>parkExhibitSize(id,preset,layout)[0]))+aisle);
     if(widths.some(width=>width!==widths[0])) throw new Error('各排工地宽度须一致');
     return widths[0]+2*margin;
 };
-const campusWidth=Math.max(...parkRows.map(row=>sum(row.map(parkWidth))));
+const campusWidth=layout=>Math.max(...parkRows.map(row=>sum(row.map(preset=>parkWidth(preset,layout)))));
 
-export function compactParkBounds(base,preset,repeat) {
+export function compactParkBounds(base,preset,repeat,layout=PARK_LAYOUT_VERSION) {
     const index=PRESETS.indexOf(preset);
     const row=Math.floor(index/5);
-    const left=sum(parkRows[row].slice(0,index%5).map(parkWidth));
+    const left=sum(parkRows[row].slice(0,index%5).map(member=>parkWidth(member,layout)));
     const min=toWorld([left,0,(repeat-1)*repeatStride+row*parkDepth],base);
-    return {min,max:toWorld([parkWidth(preset)-1,PLOT.height,parkDepth-1],min)};
+    return {min,max:toWorld([parkWidth(preset,layout)-1,PLOT.height,parkDepth-1],min)};
 }
 
-export function compactPlot(base,taskId,preset,repeat) {
+export function compactPlot(base,taskId,preset,repeat,layout=PARK_LAYOUT_VERSION) {
     const old=matrixPlot(base,taskId,preset,repeat);
-    const park=compactParkBounds(base,preset,repeat);
+    const park=compactParkBounds(base,preset,repeat,layout);
     const depthIndex=EXHIBIT_ORDER.findIndex(row=>row.includes(taskId));
     const row=EXHIBIT_ORDER[depthIndex], side=row.indexOf(taskId);
-    const [width,depth]=parkExhibitSize(taskId,preset);
-    const west=park.min[0]+margin+(side?parkExhibitSize(row[0],preset)[0]+aisle:0);
+    const [width,depth]=parkExhibitSize(taskId,preset,layout);
+    const west=park.min[0]+margin+(side?parkExhibitSize(row[0],preset,layout)[0]+aisle:0);
     const south=park.max[2]-margin-sum(rowDepths.slice(0,depthIndex))-depthIndex*aisle;
     const display={min:[west,base[1],south-depth+1],max:[west+width-1,base[1],south]};
     const exhibit=[west+(width-1)/2,base[1],south-(depth-1)/2];
     const origin=exhibit;
-    const local=trialBounds({id:taskId,layout:PARK_LAYOUT_VERSION},preset);
-    return {...old,origin,exhibit,display,staged:false,layout:PARK_LAYOUT_VERSION,
+    const local=trialBounds({id:taskId,layout},preset);
+    return {...old,origin,exhibit,display,staged:false,layout,
         bounds:{min:toWorld(local.min,origin),max:toWorld(local.max,origin)}};
 }
 
-function campusBounds(base,repeats) {
-    return {min:[...base],max:toWorld([campusWidth-1,PLOT.height,repeatStride*repeats-1],base)};
+function campusBounds(base,repeats,layout) {
+    return {min:[...base],max:toWorld([campusWidth(layout)-1,PLOT.height,repeatStride*repeats-1],base)};
 }
 
 export function validateOrigin(origin) {
@@ -93,12 +93,12 @@ function withGap(bounds) {
 }
 
 export function nearSpawnOrigin(spawn, groundY, jobs, repeats, reserved, layout) {
-    const compact=layout===PARK_LAYOUT_VERSION;
+    const compact=isCompactPark(layout);
     const boundsFor=compact?campusBounds:parkBounds;
     const plotFor=compact?compactPlot:matrixPlot;
-    const relative = boundsFor([0, groundY, 0], repeats);
+    const relative = boundsFor([0, groundY, 0], repeats,layout);
     const selected = jobs.map(({taskId,preset,repeat}) => {
-        const plot=plotFor([0,groundY,0],taskId,preset,repeat);
+        const plot=plotFor([0,groundY,0],taskId,preset,repeat,layout);
         return plot.exhibit??plot.origin;
     });
     const protectedBounds = {
@@ -117,7 +117,7 @@ export function nearSpawnOrigin(spawn, groundY, jobs, repeats, reserved, layout)
     let best;
     for (const x of candidates[0]) for (const z of candidates[1]) {
         const origin=[x,groundY,z];
-        const bounds=boundsFor(origin,repeats);
+        const bounds=boundsFor(origin,repeats,layout);
         if ([bounds.min,bounds.max].some(([x,,z])=>Math.abs(x)>29000000||Math.abs(z)>29000000)) continue;
         const buffer=withGap(bounds);
         if (occupied.some((area)=>overlaps(buffer,area))) continue;
@@ -142,12 +142,12 @@ export async function reservePlots(directory, base, jobs, repeats, {spawn,layout
         return { version: 2, reserved: [] };
     });
     if (ledger.version !== 2) throw new Error('不兼容的分区记录');
-    const compact=layout===PARK_LAYOUT_VERSION;
+    const compact=isCompactPark(layout);
     const boundsFor=compact?campusBounds:parkBounds;
     const plotFor=compact?compactPlot:matrixPlot;
     const reserve = async (actual) => {
-        const plots=jobs.map((job)=>plotFor(actual,job.taskId,job.preset,job.repeat));
-        ledger.reserved.push({origin:actual,bounds:boundsFor(actual,repeats),repeats,...(layout?{layout}:{})});
+        const plots=jobs.map((job)=>plotFor(actual,job.taskId,job.preset,job.repeat,layout));
+        ledger.reserved.push({origin:actual,bounds:boundsFor(actual,repeats,layout),repeats,...(layout?{layout}:{})});
         await saveJson(file,ledger);
         return {base:actual,plots};
     };
@@ -155,7 +155,7 @@ export async function reservePlots(directory, base, jobs, repeats, {spawn,layout
     const span = (compact?repeatStride:PARK.repeatStride) * repeats;
     for (let shift = 0; shift < 10000; shift++) {
         const actual = toWorld([0, 0, shift * span], base);
-        const bounds = boundsFor(actual, repeats);
+        const bounds = boundsFor(actual, repeats,layout);
         if (ledger.reserved.some((item)=>overlaps(withGap(bounds),item.bounds))) continue;
         return reserve(actual);
     }

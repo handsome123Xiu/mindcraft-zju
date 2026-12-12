@@ -4,7 +4,7 @@ import { blueprintRepairErrors, createBlueprintSkill } from './planner.js';
 import { compactResult, createBuildingTools, requiredText } from './tools.js';
 import { PLACEMENT_ACTIONS } from './placement-actions.js';
 import { addTokenUsage, emptyTokenUsage, restoreTokenUsage } from './token-usage.js';
-import { parseAction, protocolError, validateBatchStep } from './action-protocol.js';
+import { CHAT_TEXT_LIMIT, parseAction, protocolError, validateBatchStep } from './action-protocol.js';
 import { DEMOLITION_ACTIONS, validateDemolitionTarget } from './demolition.js';
 import { createProgressTracker, failureFingerprint } from './progress.js';
 
@@ -14,6 +14,7 @@ import { roleOf, actionAllowed, requiresUnanimousConsensus } from './team-state.
 import { scopeSummary, taskScope } from './task-scope.js';
 import { markObservationsStale } from './observation-memory.js';
 import { createBlackboardBlueprintDesigner, leavePublishedBuildArea } from './blueprint-blackboard.js';
+import { isTransientModelError } from './api-check.js';
 
 class LoopLimitError extends Error {}
 class InputChangedError extends Error {}
@@ -46,7 +47,7 @@ function waitForRecovery(job, reason) {
     return { status: 'waiting_user', reason, teamRecovery: { taskState: recoveryTaskState(job) } };
 }
 
-export function validateFinishReview(plan, benchmarkRequirements, review) {
+export function validateFinishReview(plan, benchmarkRequirements, review, districts) {
     const required=benchmarkRequirements??plan.requirements;
     const byId=new Map((review??[]).map(item=>[item.requirementId,item]));
     const missing=required.filter(({id})=>{
@@ -62,6 +63,14 @@ export function validateFinishReview(plan, benchmarkRequirements, review) {
         code:'FINISH_REVIEW_INCOMPLETE',field:'requirementReview',
         expected:{missing,unexpected,required:ids},
         recovery:'Call finish again with exactly the requirement IDs listed in finishRequirements when supplied. Give an honest true/false and evidence for each; do not repeat site inspection unless conditions changed.'
+    });
+    const unbuilt = (districts??[]).filter(({blocks,unloaded})=>blocks===0&&unloaded===0)
+        .map(({district})=>district);
+    const contradicted = required.map(({id})=>id).filter(id=>
+        byId.get(id).satisfied===true && unbuilt.some(district=>id.startsWith('R'+district+'S')));
+    if (contradicted.length) throw Object.assign(new Error('现场实测子区 '+unbuilt.join('、')+' 没有雕像，不能填通过：'+contradicted.join('、')), {
+        code:'FINISH_REVIEW_CONTRADICTED',field:'requirementReview',expected:{unbuilt,contradicted},
+        recovery:'Use inspect_build.site.districts. Assign or complete the unbuilt district through the existing team workflow. If submitting a partial result, report false for the unsupported items.',
     });
     return required.map(({id})=>({requirementId:id,satisfied:byId.get(id).satisfied,
         evidence:requiredText(byId.get(id).evidence,'需求完成依据')}));
@@ -89,8 +98,8 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
             details: 'All registered cells must be air. inspect_build returns remaining differences.' } : null,
         blueprint: job.assignment ? { version: job.assignmentVersion, bounds: job.assignment.blueprint.bounds,
             blocks: job.assignment.blueprint.blocks.length, design: job.design } : null,
-        ...(pendingRepair?.code === 'BENCHMARK_SITE_BOUNDS' ? {
-            blueprintBoundsRepair: { message: pendingRepair.message, outsideCount: pendingRepair.expected?.outsideCount }
+        ...(!job.assignment && pendingRepair ? {
+            blueprintRepair: { code:pendingRepair.code, field:pendingRepair.field, message:pendingRepair.message }
         } : {}),
         team: team?.spec() ? { self: team.self, role: roleOf(team.spec(), team.self).name,
             edges: team.spec().edges,
@@ -107,6 +116,7 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
             // 平等协商：本轮谁已同意、谁还没表态。入口据此决定是派工还是继续等，
             // 不必先撞一次闸门才知道缺谁。
             ...(job.teamContext?.consensus ? { consensus: job.teamContext.consensus } : {}),
+            ...(job.teamContext?.ownClaimedParts?.length ? {ownClaimedParts:job.teamContext.ownClaimedParts} : {}),
             // 紧凑任务视图：完整记录（长描述/凭据/scope）由 list_tasks 按需读取。
             tasks: (job.teamContext?.tasks ?? []).map(task => {
                 const view = { id: task.id, key: task.key, to: task.to, partIds: task.partIds, status: task.status,
@@ -149,12 +159,25 @@ export function createDecisionRequest(job, world, budget, agentName = 'builder',
     const protocol = decisionInstructions(job, team, agentName);
     const blockers = dispatchedBlockers(job,team);
     if (context.team && blockers.length) context.team.recoveryTasks = blockers.map(task=>({id:task.id,to:task.to,partIds:task.partIds,
-        reason:task.reason??task.summary, ...(task.routerRetryExhausted ? { retryExhausted: true } : {})}));
+        reason:task.summary??task.reason, ...(task.blockedOnSupport?.length ? { missingSupport: task.blockedOnSupport } : {}),
+        ...(task.routerRetryExhausted ? { retryExhausted: true } : {})}));
     if (protocol.blueprintTool) {
         context.blueprintTool = protocol.blueprintTool;
     }
     if (team?.runtime) context.canFinishProject = roleOf(team.spec(),team.self).finishGate === true;
-    const { context: compact, metrics } = compactDecisionContext(context);
+    if (protocol.draftSelectionReady) context.draftSelectionReady = true;
+    const { context: compact, metrics } = compactDecisionContext(context, job.events.slice(-24));
+    if (finishRequirements && job.teamTask && compact.nextPlacement &&
+        (job.teamTask.kind === 'selected_construction' || compact.team?.role === 'module_builder')) {
+        const { name, arguments: args } = compact.nextPlacement;
+        const reminder = compact.nextPlacements
+            ? '\n当前工单已有以下现场建议：' + JSON.stringify(compact.nextPlacements) +
+                '。现场无新变化时可在一轮内按所列顺序提交多条放置动作，保留各自原参数。出现失败时停止这批动作并按实际错误处理。'
+            : '\n现场检查已确认一项当前工单可执行的动作：' + name + ' ' + JSON.stringify(args) +
+                '。现场无新变化时按原参数施工，之后再检查。若该动作失败，依据实际错误处理站位、支撑或占位。';
+        protocol.nativeInstructions += reminder;
+        protocol.instructions += reminder;
+    }
     return { turns: [{ role: 'user', content: JSON.stringify(compact) }], ...protocol,
         contextMetrics: { ...metrics, instructionsChars: protocol.instructions.length,
             contractChars: JSON.stringify(protocol.nativeFunctions).length } };
@@ -166,6 +189,7 @@ function updatePlan(job, action) {
     if (action.requirements != null && !Array.isArray(action.requirements)) throw planError('requirements', 'requirements 必须是数组');
     for (const entry of action.requirements ?? []) {
         const id = requiredText(entry?.id, '需求 ID', 40);
+        if (requirements.has(id) && requirements.get(id).description === entry.description) continue;
         const description = requiredText(entry.description, '需求描述');
         if (requirements.has(id)) {
             if (requirements.get(id).description !== description) preservedRequirements.push(id);
@@ -215,7 +239,7 @@ function validateState(state) {
         !['paused', 'waiting_user', 'waiting_team', 'blocked', 'thinking', 'observing', 'designing', 'building', 'verifying', 'moving', 'flying', 'landing', 'looking', 'demolishing', 'planning', 'stopping'].includes(state.status)) {
         throw new Error('无效或已结束的 Agent 状态文件');
     }
-    requiredText(state.request, '原始任务');
+    requiredText(state.request, '原始任务', CHAT_TEXT_LIMIT);
     requiredText(state.dimension, '任务维度', 100);
     coordinates(state.origin, '施工原点');
     state.demolitionAttempts ??= 0;
@@ -232,10 +256,11 @@ function validateState(state) {
     state.clarifications ??= (state.events ?? []).filter(event => event.kind === 'user' && event.name === 'message')
         .map(event => ({ from: event.input.from, content: event.input.text }));
     if (!Array.isArray(state.clarifications) || state.clarifications.some(item => !item ||
-        typeof item.content !== 'string' || !item.content.trim() || item.content.length > 1000)) throw new Error('保存的用户补充要求无效');
+        typeof item.content !== 'string' || !item.content.trim() || item.content.length > CHAT_TEXT_LIMIT)) throw new Error('保存的用户补充要求无效');
     if (!Number.isInteger(state.inputRevision) || state.inputRevision < 0 || !Array.isArray(state.messages) ||
         state.messages.length > 40 || state.messages.some(item => !item || !['user', 'assistant'].includes(item.role) ||
-            typeof item.content !== 'string' || !item.content.trim() || item.content.length > 1000 ||
+            typeof item.content !== 'string' || !item.content.trim() ||
+            item.content.length > CHAT_TEXT_LIMIT ||
             !(item.role === 'assistant' && item.to === '(team)') && !/^[a-zA-Z0-9_]{1,16}$/.test((item.role === 'user' ? item.from : item.to) ?? ''))) {
         throw new Error('保存的对话消息无效');
     }
@@ -323,6 +348,10 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
         const nativeProtocol = (model.decisionProtocol ?? (model.provider === 'DeepSeek' ? 'native_functions' : 'json_action')) === 'native_functions';
         const benchmarkNativeRecovery = nativeProtocol && Boolean(world.benchmarkFinishRequirements);
         const invalidDecisionLimit = benchmarkNativeRecovery ? 4 : 3;
+        const pipelineDesigner = Boolean(world.benchmarkFinishRequirements && team?.runtime &&
+            team.spec().agents[agentName]?.role === 'designer' && actionAllowed(team.spec(),agentName,'design_blueprint').allowed);
+        let designRecovery = false;
+        let designAttempted = job.events.some(event=>event.kind==='decision' && event.input?.name==='design_blueprint');
         let decisionTeamRevision = job.teamEventRevision ?? 0;
         const waitForWorkers = reason => {
             session.waitRevision = decisionTeamRevision;
@@ -348,7 +377,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                 const requestStarted = Date.now();
                 let waiting;
                 let usageReceived = false;
-                args[3] = { ...options, onUsage(usage) {
+                args[3] = { retryNetwork: Boolean(world.benchmarkFinishRequirements), ...options, onUsage(usage) {
                     if (usageReceived) return;
                     usageReceived = true;
                     addTokenUsage(job.tokenUsage, usage);
@@ -446,13 +475,17 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                     const instructions = (nativeProtocol ? request.nativeInstructions : request.instructions) +
                         (benchmarkNativeRecovery && invalidDecisions > 0 ?
                             '\nRECOVER THIS CALL: Select one function from the current function catalog and call it once. Its arguments must be one complete JSON object matching that function schema. Do not call a function from another phase. Read the result before calling another function.' : '');
-                    const text = await countedModel.sendRequest(request.turns, instructions,
-                        null, { signal, runId: job.id, purpose: 'decision', nativeFunctions: request.nativeFunctions, notes,
-                            contextMetrics: { ...request.contextMetrics, instructionsChars: instructions.length } });
+                    const text = designRecovery ? JSON.stringify({action:'skill',name:'design_blueprint',args:{}}) :
+                        await countedModel.sendRequest(request.turns, instructions,
+                            null, { signal, runId: job.id, purpose: 'decision', nativeFunctions: request.nativeFunctions, notes,
+                                contextMetrics: { ...request.contextMetrics, instructionsChars: instructions.length } });
+                    if (designRecovery) notes.warnings = ['已完成施工计划，重复查询没有推进。使用原题卡和已采集证据生成初稿。'];
+                    designRecovery = false;
                     signal.throwIfAborted();
                     // notes 带出协议容错的结果（被忽略的追加段、从 batch 拆出的
                     // 顶层动作）；action 本身始终是合法动作。
                     action = parseAction(text, notes);
+                    if (action.action==='skill' && action.name==='design_blueprint') designAttempted = true;
                     // batch.steps 里混入的顶层动作：batch 全部成功后作为独立动作执行。
                     const followUp = notes.followUp ?? null;
                     // 持有验收权的成员可以在协调回合提交 finish：全员 finish 的范式里，
@@ -586,14 +619,24 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             if (await deliverForAcceptance(result)) result = null;
                         }
                         if (['end_turn', 'wait_for_user'].includes(current.action)) {
-                            if (!job.teamCoordination && job.messages.at(-1)?.role !== 'assistant') throw new Error('请先用 send_message 回复或向用户提问');
+                            const reason = current.action === 'wait_for_user' ? requiredText(current.reason, '待澄清事项') : null;
+                            const consensus = job.teamContext?.consensus;
+                            const waitingForVotes = reason?.startsWith('【等队友】') && !job.teamTask && !job.teamCoordination &&
+                                requiresUnanimousConsensus(team?.spec?.()) && consensus?.required && consensus.round > 0 &&
+                                !consensus.timedOut && !consensus.objected?.length && consensus.pending?.length;
+                            if (waitingForVotes && (job.teamEventRevision ?? 0) !== teamRevision) {
+                                output = { status: 'superseded', message: '等待期间收到新的团队事件，请先读取当前表态状态' };
+                                return;
+                            }
+                            if (!waitingForVotes && !job.teamCoordination && job.messages.at(-1)?.role !== 'assistant')
+                                throw new Error('请先用 send_message 回复或向用户提问');
                             if (current.action === 'end_turn') {
                                 if (job.assignment || job.demolition || job.plan.steps.length || job.placementAttempts || job.demolitionAttempts) {
                                     throw new Error('建筑任务不能用 end_turn 跳过验收，请使用 finish 或 wait_for_user');
                                 }
                                 result = { status: 'completed', outcome: 'conversation' };
                                 if (team?.runtime && !job.teamTask && !job.teamCoordination) await team.finish(job, { outcome: 'conversation' });
-                            } else result = { status: 'waiting_user', reason: requiredText(current.reason, '待澄清事项') };
+                            } else result = { status: 'waiting_user', reason };
                             output = result;
                         }
                         if (current.action === 'finish') {
@@ -618,7 +661,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                                 (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done'))) throw Object.assign(
                                     new Error('整体计划仍有未完成步骤：' + job.plan.steps.filter(step => step.status !== 'done').map(step => step.id).join(', ')),
                                     { code: 'PLAN_INCOMPLETE', recovery: 'Steps with observed evidence should be marked done via update_plan {patch:true, steps:[{id, status:"done", evidence:"observed fact"}]}; genuinely unfinished steps need construction or inspection first.' });
-                            const review = validateFinishReview(job.plan,world.benchmarkFinishRequirements,current.requirementReview);
+                            const review = validateFinishReview(job.plan,world.benchmarkFinishRequirements,current.requirementReview,inspection.site?.districts);
                             if (handoff && (!inspection.blueprint || inspection.blueprint.differenceCount || inspection.site?.unloaded ||
                                 review.some(item => !item.satisfied))) {
                                 throw new Error('接力整体验收尚有缺项：核查汇总蓝图差异和现场对原始要求的覆盖，再安排补建');
@@ -668,7 +711,8 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             '模型服务请求失败' + (error.httpStatus ? '（HTTP ' + error.httpStatus + '）' : '') +
                             (error.retries ? '，已自动重试 ' + error.retries + ' 次仍失败' : '') +
                             '，已保存进度。请检查网络、额度或 API 配置，然后发送“继续”重试';
-                        result = { status: 'paused', reason };
+                        result = { status: 'paused', reason, ...(world.benchmarkFinishRequirements
+                            ? { infrastructurePause: true, infrastructureRetryable: isTransientModelError(error) } : {}) };
                     }
                     // 业务规则错误的 recovery 写的是"下一步动作"，不能被协议
                     // 恢复提示覆盖；协议错误才使用通用格式指引。
@@ -700,10 +744,24 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                 await checkpoint();
                 if (job.inputRevision !== decisionRevision) result = null;
                 invalidDecisions = ['INVALID_DECISION', 'INVALID_ARGUMENT', 'INVALID_PLAN', 'API_INVALID_RESPONSE'].includes(output?.code) ? invalidDecisions + 1 : 0;
-                if (!result && invalidDecisions >= invalidDecisionLimit) result = { status: 'paused',
-                    reason: '模型连续'+(benchmarkNativeRecovery?'四':'三')+'次返回不符合当前函数或动作协议的调用，已保存进度及 response 原始响应日志。可发送“继续”重试' };
                 const protocolRetryPending = benchmarkNativeRecovery && invalidDecisions > 0;
                 const progress = trackProgress(action, output);
+                const consensus=job.teamContext?.consensus;
+                if (!result && progress.idle>=3 && !job.teamTask && !job.teamCoordination &&
+                    consensus?.required && consensus.round>0 && !consensus.timedOut &&
+                    !consensus.objected?.length && consensus.pending?.length) {
+                    if ((job.teamEventRevision ?? 0)!==teamRevision) continue;
+                    result={status:'waiting_user',reason:'【等队友】第 '+consensus.round+
+                        ' 轮方案还在等 '+consensus.pending.join('、')+' 表态。'};
+                }
+                if (!result && pipelineDesigner && !designAttempted && !job.assignment && !job.teamTask && !job.teamCoordination &&
+                    !job.siteIssue && job.plan.steps.length && (progress.idle>=3 || invalidDecisions>=invalidDecisionLimit)) {
+                    designRecovery = true;
+                    invalidDecisions = 0;
+                    continue;
+                }
+                if (!result && invalidDecisions >= invalidDecisionLimit) result = { status: 'paused',
+                    reason: '模型连续'+(benchmarkNativeRecovery?'四':'三')+'次返回不符合当前函数或动作协议的调用，已保存进度及 response 原始响应日志。可发送“继续”重试' };
                 const recovery = dispatchedBlockers(job,team);
                 if (!result && progress.idle>=3 && recovery.length) {
                     result = coordinatorHasWork()
@@ -753,7 +811,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                 catch { /* A disconnect or dimension change can make final inspection unavailable. */ }
             }
             job.elapsedMs += Date.now() - started;
-            if (job.teamTask && ['paused','blocked'].includes(result?.status) && !session.stop && !job.teamPaused) {
+            if (job.teamTask && ['paused','blocked'].includes(result?.status) && !session.stop && !job.teamPaused && !result.infrastructurePause) {
                 const priorInspection = job.events.filter(event => event.kind === 'feedback')
                     .flatMap(({output}) => [output, ...(output?.steps ?? []).map(step => step.result)])
                     .findLast(output => output?.id && output.assignmentVersion === job.assignmentVersion && output.outsideSupport?.length);
@@ -773,15 +831,15 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                 if (detail) result.reason = routerFailure ? [detail,result.reason].filter(Boolean).join('；').slice(0, 1000) :
                     [result.reason,detail].filter(Boolean).join('；');
             }
-            if (job.teamTask && result?.status === 'paused' && !session.stop && !job.teamPaused) {
+            if (job.teamTask && result?.status === 'paused' && !session.stop && !job.teamPaused && !result.infrastructurePause) {
                 result = { ...result, status: 'blocked', reason: result.reason + '；已报告协调者，可重派此任务' };
             }
             // Exhausting a chat-only round must not strand the worker. Explicit
             // user/team pauses still require resume and never grant work rights.
-            if (job.teamCoordination && result?.status === 'paused' && !session.stop && !job.teamPaused) {
+            if (job.teamCoordination && result?.status === 'paused' && !session.stop && !job.teamPaused && !result.infrastructurePause) {
                 result = { ...result, status: 'blocked', reason: result.reason + '；协调回合已结束，等待正式任务' };
             }
-            if (team?.runtime && !job.teamTask && !job.teamCoordination &&
+            if (team?.runtime && !job.teamTask && !job.teamCoordination && !result?.infrastructurePause &&
                 (result?.status === 'blocked' || (result?.status === 'paused' && !session.stop && !job.teamPaused))) {
                 const boardBuilder = job.teamContext?.blackboard?.publishedDraftId &&
                     roleOf(team.spec(), team.self).name === 'board_builder';
@@ -799,6 +857,18 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                     reason: '施工坐标 ' + obstruction.pos.join(',') + ' 仍被 ' +
                         obstruction.blockers.map(entity => entity.name).join('、') +
                         ' 占用。已保留批准的蓝图和现有施工进度，清空站位后可继续。' } : { ...result, status: 'failed' };
+            }
+            if (team?.runtime && requiresUnanimousConsensus(team.spec()) && world.benchmarkFinishRequirements &&
+                job.assignment && !session.stop && !signal.aborted && !result?.infrastructurePause &&
+                (result?.status === 'waiting_team' || (job.teamTask && ['completed','blocked'].includes(result?.status)))) {
+                const departure = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+                try {
+                    const parked = await leavePublishedBuildArea(world,job.assignment.blueprint.bounds,departure);
+                    if (parked) {
+                        markObservationsStale(job,'movement');
+                        record('tool','fly_to',{phase:'yield_shared_site'},parked);
+                    }
+                } catch { /* Keep completion and task status even when flight is unavailable. */ }
             }
             job.status = result?.status ?? 'blocked';
             job.result = { ...result, status: job.status, runId: job.id, modelRequests: job.modelRequests,
@@ -844,7 +914,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
     const controller = {
         start({ request, origin, dimension, owner, originLocked = false, siteIssue = null, teamAssignment = null, coordination = null }) {
             if (active) throw new Error('当前任务仍在运行，请先暂停或取消');
-            const content = requiredText(request, '用户消息');
+            const content = requiredText(request, '用户消息', CHAT_TEXT_LIMIT);
             const messages = [...(history.get(owner) ?? []), { role: 'user', from: owner, content, at: new Date().toISOString() }].slice(-40);
             job = { version: 1, kind: 'building-loop', id: randomUUID(), request: content,
                 origin: coordinates(origin, '施工原点'), dimension: requiredText(dimension, '维度', 100), owner,
@@ -884,7 +954,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             }
             if (['message', 'share_proposal'].includes(event.kind) && event.payload.context && controller.canAcceptTask()) {
                 const context = event.payload.context;
-                controller.start({ request: '处理队友协调请求：' + event.payload.text.slice(0, 900),
+                controller.start({ request: event.payload.text,
                     owner: context.owner, origin: context.origin, dimension: context.dimension, originLocked: true,
                     coordination: event }).catch(error => report('team_error', { reason: error.message }));
                 await checkpoint();
@@ -898,7 +968,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             // 生命周期事件进短动态流而非聊天窗口：完整任务状态每轮由 teamContext
             // 刷新并进入上下文，聊天窗口只保留真实对话，避免两处重复膨胀。
             if (['message', 'share_proposal'].includes(event.kind)) {
-                job.messages.push({ role: 'user', from: event.from, content: ('[团队事件 ' + event.kind + '] ' + JSON.stringify(event.payload)).slice(0, 300), at: new Date().toISOString() });
+                job.messages.push({ role: 'user', from: event.from, content: event.payload.text, at: new Date().toISOString() });
                 job.messages = job.messages.slice(-40);
             } else {
                 job.teamFeed = [...(job.teamFeed ?? []), { at: new Date().toISOString(), kind: event.kind, from: event.from,
@@ -959,7 +1029,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
             return true;
         },
         async receiveMessage(input) {
-            const content = requiredText(input.request, '用户消息');
+            const content = requiredText(input.request, '用户消息', CHAT_TEXT_LIMIT);
             if (active?.finishing) await active.done;
             if (!job || ['completed', 'cancelled', 'failed'].includes(job.status)) {
                 // 队友消息不足以单独开启一个新任务；需要用户显式发起。

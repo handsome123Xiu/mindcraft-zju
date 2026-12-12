@@ -4,6 +4,7 @@ import { compileBlueprint, MATERIALS } from '../src/building/blueprint.js';
 import { createBuildingTools } from '../src/building/tools.js';
 import { createBuildingLoop } from '../src/building/loop-agent.js';
 import { attachmentFailure, compilePlacement, executePlacement } from '../src/building/placement-actions.js';
+import { createProgressTracker } from '../src/building/progress.js';
 
 const task = { request: '拆除指定砂岩', origin: [0, 0, 0], dimension: 'overworld', owner: 'tester' };
 const tool = (name, args = {}) => ({ action: 'tool', name, args });
@@ -223,6 +224,19 @@ const removeRow = tool('dig_row', { start: [0, 0, 0], end: [2, 0, 0], expectedBl
     assert.equal(paused.status, 'paused');
     assert.match(paused.reason, /连续六次/);
     assert.equal(repeats.calls.length, 7);
+}
+
+// A batch can discover new parts and obtain leases without writing any blocks yet.
+{
+    const track=createProgressTracker({plan:{steps:[]}}, {snapshot:()=>({position:[0,0,0]})});
+    const result={status:'partial',id:'part-3',remaining:4};
+    const claim={status:'claimed',partId:'part-3',blueprintVersion:1,owner:'arch_1',token:'first'};
+    const batch=(name,value)=>track({action:'batch'},{status:'completed',steps:[{name,status:'ok',result:value}]});
+    assert.equal(batch('inspect_part',result).progressed,true);
+    assert.equal(track(tool('inspect_part'),result).progressed,false);
+    assert.equal(batch('claim_part',claim).progressed,true);
+    assert.equal(batch('claim_part',{...claim,token:'renewed'}).progressed,false);
+    assert.equal(batch('inspect_part',{...result,id:'part-4'}).progressed,true);
 }
 
 // Batch demolition is top-down, bounded and cancellable. A pause arriving just

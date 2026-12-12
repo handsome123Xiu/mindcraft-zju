@@ -299,8 +299,19 @@ export async function connectObserver(settings, port, signal) {
             if(!options.decoratePark)
                 for (const {foundation} of foundationOperations(bounds))
                     await prepareFoundation(foundation,()=>requireEmpty(origin,area));
-            const cells=scan(origin,0,MAX_CLEAR_HEIGHT,0,area);
-            const conflict=parkBaselineConflict(cells,origin,fixedBlocks);
+            let conflict=parkBaselineConflict(scan(origin,0,MAX_CLEAR_HEIGHT,0,area),origin,fixedBlocks);
+            if (options.decoratePark && conflict?.block.startsWith('缺少园区固定方块 ')) {
+                for (const {pos,block} of fixedBlocks) {
+                    if (block!=='cut_sandstone') continue;
+                    const local=pos.map((value,axis)=>value-origin[axis]);
+                    const current=blockAt(local,origin)?.name;
+                    if (!AIR.has(current)) continue;
+                    await requireEmpty(origin,area);
+                    const coordinate=pos.join(' ');
+                    await command('/execute if block '+coordinate+' minecraft:'+current+' run setblock '+coordinate+' minecraft:'+block);
+                }
+                conflict=parkBaselineConflict(scan(origin,0,MAX_CLEAR_HEIGHT,0,area),origin,fixedBlocks);
+            }
             if(conflict) throw Object.assign(new Error('工地基线校验失败 '+showPosition(conflict.pos,origin)+' '+conflict.block),{retryableSetup:true});
             return {baseline:capture(origin,area),clearance:{bounds,cleared:0,materials:{},preparedByPark:options.decoratePark}};
         }

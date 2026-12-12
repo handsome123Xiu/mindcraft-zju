@@ -3,14 +3,17 @@ export const PRESETS = [
     'debating', 'handoff', 'blackboard', 'swarm', 'parallel',
 ];
 export const PLOT = Object.freeze({ radius: 48, height: 40, stride: 104 });
-export const PARK_LAYOUT_VERSION='parks-v7';
+export const PARK_LAYOUT_VERSION='parks-v8';
 const FIRST_PARK_LAYOUT='parks-v1';
 const ALIGNED_PARK_LAYOUT='parks-v2';
 const DENSE_PARK_LAYOUT='parks-v3';
 const RECTANGULAR_PARK_LAYOUT='parks-v4';
 const PACKED_PARK_LAYOUT='parks-v5';
 const WIDE_PARK_LAYOUT='parks-v6';
-export const hasSharedSeparators=layout=>[DENSE_PARK_LAYOUT,RECTANGULAR_PARK_LAYOUT,PACKED_PARK_LAYOUT,WIDE_PARK_LAYOUT,PARK_LAYOUT_VERSION].includes(layout);
+const PREVIOUS_COMPACT_LAYOUT='parks-v7';
+export const isCompactPark=layout=>layout===PARK_LAYOUT_VERSION||layout===PREVIOUS_COMPACT_LAYOUT;
+export const hasSharedSeparators=layout=>isCompactPark(layout)||
+    [DENSE_PARK_LAYOUT,RECTANGULAR_PARK_LAYOUT,PACKED_PARK_LAYOUT,WIDE_PARK_LAYOUT].includes(layout);
 export const isCenteredPark=layout=>layout===ALIGNED_PARK_LAYOUT||hasSharedSeparators(layout);
 export const isParkLayout=layout=>layout===FIRST_PARK_LAYOUT||isCenteredPark(layout);
 export const EXHIBIT_ORDER=[['T01','T06'],['T02','T04'],['T03','T05']];
@@ -23,12 +26,11 @@ const beastFootprint=[36,18], pyramidBase=27;
 const MAX_LARGE_TASK_BLOCKS=2500;
 const multipleBuilders=preset=>preset==='swarm'||preset==='parallel';
 const worksiteCount=preset=>preset==='competitive'?2:multipleBuilders(preset)?3:1;
-// 协作机制与物理工位解耦：草案竞争挂在 competitive 预设上（draftCompetition），
-// parallel 改为"一份共享设计、分区并行施工"，swarm 仍是各自局部蓝图；园区布局保持不变。
-const sharedLot=(task,preset)=>task.layout===PARK_LAYOUT_VERSION&&multipleBuilders(preset);
-export const parkExhibitSize=(taskId,preset)=>{
+const sharedLot=(task,preset)=>task.layout===PARK_LAYOUT_VERSION||
+    (task.layout===PREVIOUS_COMPACT_LAYOUT&&multipleBuilders(preset));
+export const parkExhibitSize=(taskId,preset,layout=PARK_LAYOUT_VERSION)=>{
     const [width,depth]=EXHIBIT_SIZES[taskId];
-    return [preset==='competitive'?2*width+1:width,depth];
+    return [layout===PREVIOUS_COMPACT_LAYOUT&&preset==='competitive'?2*width+1:width,depth];
 };
 export const subplotCenters = task => task.scale === 'large'
     ? [[-20,-20],[20,-20],[0,20]] : [[-16,-16],[16,-16],[0,16]];
@@ -151,8 +153,8 @@ export const TASKS=scaledTasks.map(task=>{
 
 export function getTask(id,layout=PARK_LAYOUT_VERSION) {
     const shared = hasSharedSeparators(layout);
-    const packed = [PACKED_PARK_LAYOUT,WIDE_PARK_LAYOUT,PARK_LAYOUT_VERSION].includes(layout);
-    const task = (layout===PARK_LAYOUT_VERSION ? TASKS : shared && (packed || id !== 'T05') ? scaledTasks : previousTasks)
+    const packed = isCompactPark(layout)||[PACKED_PARK_LAYOUT,WIDE_PARK_LAYOUT].includes(layout);
+    const task = (isCompactPark(layout) ? TASKS : shared && (packed || id !== 'T05') ? scaledTasks : previousTasks)
         .find(item => item.id === id);
     if (!task) throw new Error('未知题目 ' + id);
     const copy = structuredClone(task);
@@ -174,10 +176,10 @@ export function siteLayout(task, preset) {
     if(isParkLayout(task.layout)) {
         const aligned=isCenteredPark(task.layout);
         const singleWorksite=sharedLot(task,preset);
-        const inPark=task.layout===PARK_LAYOUT_VERSION||task.layout===WIDE_PARK_LAYOUT;
+        const inPark=isCompactPark(task.layout)||task.layout===WIDE_PARK_LAYOUT;
         const packed=inPark||task.layout===PACKED_PARK_LAYOUT;
         const sizes={
-            [PARK_LAYOUT_VERSION]:EXHIBIT_SIZES, [WIDE_PARK_LAYOUT]:EXHIBIT_SIZES,
+            [PARK_LAYOUT_VERSION]:EXHIBIT_SIZES, [PREVIOUS_COMPACT_LAYOUT]:EXHIBIT_SIZES, [WIDE_PARK_LAYOUT]:EXHIBIT_SIZES,
             [PACKED_PARK_LAYOUT]:EXHIBIT_SIZES, [RECTANGULAR_PARK_LAYOUT]:RECTANGULAR_PARK_EXHIBITS,
             [DENSE_PARK_LAYOUT]:DENSE_PARK_EXHIBITS, [ALIGNED_PARK_LAYOUT]:ALIGNED_PARK_EXHIBITS,
         }[task.layout] ?? FIRST_PARK_EXHIBITS;

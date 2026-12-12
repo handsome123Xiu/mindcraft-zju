@@ -1,6 +1,9 @@
 // One schema source for prompts and validation. Normalization only translates
 // unambiguous envelopes; it never invents coordinates, materials or operations.
 const string = { type: 'string', minLength: 1, maxLength: 1000 };
+export const DESIGN_BRIEF_LIMIT = 4000;
+export const CHAT_TEXT_LIMIT = 4000;
+const chatText = { ...string, maxLength: CHAT_TEXT_LIMIT };
 const integer = { type: 'integer' };
 const vector = { type: 'array', items: integer, minItems: 3, maxItems: 3 };
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -34,8 +37,8 @@ export const TOOL_SCHEMAS = Object.freeze({
     commit_task_share: object({ proposalId: string }, ['proposalId']),
     list_tasks: object({}),
     reassign_task: object({ taskId: string, recipient: string, dependsOn: array(string, 200), scope: object({ region }, ['region']) }, ['taskId', 'recipient']),
-    send_message: object({ text: string, recipient: string }, ['text']),
-    broadcast: object({ text: string }, ['text']),
+    send_message: object({ text: chatText, recipient: string }, ['text']),
+    broadcast: object({ text: chatText }, ['text']),
     list_peers: object({}),
     claim_part: object({ partId: string }, ['partId']),
     release_part: object({ partId: string }, ['partId']),
@@ -82,7 +85,7 @@ export const ACTION_SCHEMAS = Object.freeze({
         steps: array(object({ name: { enum: [...Object.keys(TOOL_SCHEMAS), 'update_plan'] }, args: { type: 'object' } }, ['name']), 32) },
         ['action', 'steps']),
     skill: object({ action: { const: 'skill' }, name: { const: 'design_blueprint' },
-        args: object({ brief: string, origin: vector }) }, ['action', 'name', 'args']),
+        args: object({ brief: {...string,maxLength:DESIGN_BRIEF_LIMIT}, origin: vector }) }, ['action', 'name', 'args']),
     finish: object({ action: { const: 'finish' }, summary: string,
         requirementReview: array(object({ requirementId: string, satisfied: { type: 'boolean' }, evidence: string },
             ['requirementId', 'satisfied', 'evidence']), 200) }, ['action', 'summary', 'requirementReview']),

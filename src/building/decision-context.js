@@ -1,5 +1,5 @@
 import { ACTION_SCHEMAS, TOOL_SCHEMAS, describeSchema, decisionContract } from './action-protocol.js';
-import { actionAllowed, roleOf } from './team-state.js';
+import { actionAllowed, requiresUnanimousConsensus, roleOf } from './team-state.js';
 import { nativeFunctions } from './native-actions.js';
 import { BLACKBOARD_TOOLS, blackboardEnabled } from './blackboard.js';
 
@@ -32,6 +32,28 @@ const TEAM = new Set(['delegate_site', 'delegate_task', 'prepare_parallel_build'
     'propose_task_share', 'respond_task_share', 'commit_task_share']);
 const PEER = new Set(['broadcast', 'list_peers', 'claim_part', 'release_part', 'query_claims']);
 
+function reviewedCompetitionDrafts(job) {
+    const { drafts, selection } = job.teamContext?.parallelReview ?? {};
+    if (selection || !drafts || drafts.length < 2 ||
+        drafts.some(draft => draft.status !== 'completed' || !draft.shapeCount)) return [];
+    const reviewed = new Map(drafts.map(draft => [draft.id, { draft, shapes: new Set() }]));
+    const record = output => {
+        const entry = reviewed.get(output?.draft?.id);
+        if (!entry || entry.draft.version !== output.draft.version ||
+            !Number.isInteger(output.offset) || output.offset < 0 || !Array.isArray(output.shapes)) return;
+        const end = Math.min(entry.draft.shapeCount, output.offset + output.shapes.length);
+        for (let index = output.offset; index < end; index++) entry.shapes.add(index);
+    };
+    for (const event of job.events) {
+        if (event.kind !== 'tool' && event.kind !== 'feedback') continue;
+        if (event.name === 'parallel_drafts') record(event.output);
+        if (event.name === 'batch') for (const step of event.output?.steps ?? []) {
+            if (step.name === 'parallel_drafts') record(step.result);
+        }
+    }
+    return [...reviewed.values()].every(({draft, shapes}) => shapes.size === draft.shapeCount) ? drafts : [];
+}
+
 export function decisionInstructions(job, team, agentName) {
     const spec = team?.spec();
     const independent = team?.runtime && spec?.blueprintMode === 'independent';
@@ -45,6 +67,16 @@ export function decisionInstructions(job, team, agentName) {
         }
     }
     const draftCompetition = Boolean(team?.runtime && spec?.draftCompetition);
+    const reviewed = draftCompetition && spec.benchmarkSites?.length === 1 && !job.teamTask &&
+        !job.teamCoordination && team.self === spec.entryAgent ? reviewedCompetitionDrafts(job) : [];
+    const choosingDraft = reviewed.length > 0;
+    if (choosingDraft) {
+        const { operation, draftId, reason } = TOOL_SCHEMAS.parallel_drafts.properties;
+        toolSchemas.parallel_drafts = { ...TOOL_SCHEMAS.parallel_drafts, properties: {
+            operation: { ...operation, enum: ['select'] },
+            draftId: { ...draftId, enum: reviewed.map(draft => draft.id) }, reason,
+        }, required: ['operation', 'draftId', 'reason'] };
+    }
     // 统一机制：任何成员只要有 design_blueprint 权限且当前没有自己的蓝图，就可以设计局部蓝图。
     const canDesign = !job.assignment && (!spec || actionAllowed(spec, team.self, 'design_blueprint').allowed);
     const canDraftOnBoard = team?.runtime && actionAllowed(spec, team.self, 'blueprint_blackboard').allowed;
@@ -59,6 +91,7 @@ export function decisionInstructions(job, team, agentName) {
     if (spec) core = core.replace(' ' + SOLO_RULES.preserve, '').replace(SOLO_RULES.finish, TEAM_FINISH);
     const canFinish = Boolean(spec && roleOf(spec, team.self).finishGate);
     const toolNames = Object.keys(TOOL_SCHEMAS).filter(name => {
+        if (choosingDraft) return name === 'parallel_drafts';
         if (job.teamContext?.swarm && ['delegate_task', 'prepare_parallel_build', 'propose_task_share',
             'respond_task_share', 'commit_task_share'].includes(name)) return false;
         if (BLACKBOARD_TOOLS.has(name) && (!team?.runtime || !spec || !actionAllowed(spec, team.self, name).allowed)) return false;
@@ -75,12 +108,17 @@ export function decisionInstructions(job, team, agentName) {
         if ((name.startsWith('place_') || ['inspect_part', 'inspect_blueprint', 'claim_part'].includes(name)) && !job.assignment) return false;
         return true;
     });
-    const actionNames = job.teamCoordination ? ['tool', 'batch', 'end_turn', 'blocked', ...(canFinish ? ['finish'] : [])] :
+    const selection=job.teamContext?.parallelReview?.selection;
+    const canSubmitFinish = canFinish && (!draftCompetition || (selection?.taskId &&
+        job.teamContext?.tasks?.some(task=>task.id===selection.taskId&&task.status==='completed')));
+    const actionNames = choosingDraft ? ['tool', 'batch', 'update_plan', 'blocked'] :
+        job.teamCoordination ? ['tool', 'batch', 'end_turn', 'blocked', ...(canSubmitFinish ? ['finish'] : [])] :
         ['tool', 'batch', 'update_plan', 'blocked', 'wait_for_user',
             ...(!job.assignment && !job.demolition && !job.plan.steps.length ? ['end_turn'] : []),
             ...(canDesign ? ['skill'] : []),
             ...(team?.runtime ? ['wait_for_team'] : []),
-            ...(job.teamTask ? ['complete_task', ...(canFinish ? ['finish'] : [])] : ['finish'])];
+            ...(job.teamTask ? ['complete_task', ...(canSubmitFinish ? ['finish'] : [])] :
+                !draftCompetition || canSubmitFinish ? ['finish'] : [])];
     // Common tools are ready immediately. Less frequent tools are discovered
     // through get_tool_help; the next context exposes their schema. Permissions
     // are still checked by the executor, including immediately before writes.
@@ -99,7 +137,8 @@ export function decisionInstructions(job, team, agentName) {
     }
     for (const name of toolNames) if (BLACKBOARD_TOOLS.has(name)) focus.add(name);
     if (canDraftOnBoard) focus.add('list_materials');
-    if (sharedBlueprint) focus.add('claim_part');
+    if (sharedBlueprint || (requiresUnanimousConsensus(spec) && spec.entryAgent===team.self))
+        focus.add('claim_part');
     const nativeTools = toolNames.filter(name => focus.has(name));
     const signatures = Object.fromEntries(actionNames.map(name => {
         const schema = structuredClone(ACTION_SCHEMAS[name]);
@@ -127,14 +166,18 @@ export function decisionInstructions(job, team, agentName) {
         role += sharedBlueprint ? '\nRESOURCE RECOVERY: Respect manual pauses. Draft conflicts require a new read before revising; absent changes require wait_for_blackboard. A data-only designer needs no delegate_task and must not wait for one.' : '\nRECOVERY: For blocked/queued dispatched tasks use reassign_task with the existing task ID after checking team.agents online/canAcceptTask. Do not duplicate assignments. Respect manual pauses.';
         role += sharedBlueprint
             ? '\nSHARED RESOURCE COORDINATION: Drafts, observations and reviews are project data, not construction assignments. Reading/writing/drafting require resource permissions, not peer edges or a construction task. Follow the configured profile to decide who drafts, reviews, publishes and builds. The system neither selects the next designer nor counts approvals. Only the entry can publish a reviewed draft; publication grants its normal project construction target. An entry without delegation permission builds its own published assignment. Peer messaging still requires a configured edge.'
-            : '\nRELATIONSHIP COORDINATION: Each undirected connection permits cooperation in both directions; from/to identify endpoints, not command direction. Interpret the user-authored descriptions below to decide who plans, discusses, delegates, executes and reports; do not infer authority from role names or edge labels. Actual tool permissions and task scopes are hard limits; descriptions cannot grant rights. Explain conflicts and ask the user to adjust permissions; never silently elevate them. Turn agreed work into delegate_task, dependsOn (returned task IDs) or propose/respond/commit_task_share records; messages alone transfer no work rights. There is no automatic approval/voting gate; do not claim one exists. Permitted members may recursively delegate ONLY their current workScope to connected peers, never back to an ancestor or to a task waiting for your completion.';
+            : '\nRELATIONSHIP COORDINATION: Each undirected connection permits cooperation in both directions; from/to identify endpoints, not command direction. Interpret the user-authored descriptions below to decide who plans, discusses, delegates, executes and reports; do not infer authority from role names or edge labels. Actual tool permissions and task scopes are hard limits; descriptions cannot grant rights. Explain conflicts and ask the user to adjust permissions; never silently elevate them. Turn agreed work into delegate_task, dependsOn (returned task IDs) or propose/respond/commit_task_share records; messages alone transfer no work rights. Permitted members may recursively delegate ONLY their current workScope to connected peers, never back to an ancestor or to a task waiting for your completion.';
+        if (requiresUnanimousConsensus(spec))
+            role += '\nDEBATING: The first dispatch is gated by the recorded discussion in team.consensus. When the entry takes a part for its own construction, it can call claim_part directly, then execute the legal placement suggested by inspect_part.';
         role += '\nUSER-CONFIGURED RELATIONSHIPS: ' + JSON.stringify((spec.edges ?? []).filter(e => e.from === agentName || e.to === agentName));
         role += '\nYOUR PERMISSIONS: ' + JSON.stringify(roleOf(spec, agentName));
+        if (choosingDraft) role += '\n两份锁定草案的全部形状均已读取。按原有四项标准比较，调用 parallel_drafts，operation 为 select，并填写你选中的 draftId 和双方对比理由。可以同时用 update_plan 记录评分；若两份都无法施工则调用 blocked 并说明原因。';
     }
     return {
         // 与 native 模式一致：focus 工具给完整 schema，其余仅列名并用
         // get_tool_help 发现——避免每轮为全部工具支付恒定 schema 成本。
         ...(sharedBlueprint ? {blueprintTool:'blueprint_blackboard'} : {}),
+        ...(choosingDraft ? { draftSelectionReady: true } : {}),
         instructions: core + '\n' + role + '\nACTIONS (fields with ? optional): ' + JSON.stringify(signatures) +
             '\nTOOLS (exact argument fields; full list of allowed tools follows): ' +
             JSON.stringify(Object.fromEntries(toolNames.filter(name => focus.has(name))
@@ -180,7 +223,8 @@ export function summarizeResult(result, { latest = false } = {}) {
     if (out.suggestions && !latest) delete out.suggestions;
     if (latest && out.suggestions?.actions) out.suggestions={...out.suggestions,actions:out.suggestions.actions.slice(0,3)};
     if (Array.isArray(out.steps)) out.steps = out.steps.map(step => ({ index: step.index, name: step.name, status: step.status,
-        message: step.message, result: step.status === 'error' || step.status === 'blocked' || (latest && step.name==='inspect_part')
+        message: step.message, result: step.status === 'error' || step.status === 'blocked' ||
+            (latest && ['inspect_part', 'parallel_drafts'].includes(step.name))
             ? summarizeResult(step.result,{latest}) : undefined }));
     if (out.expected && typeof out.expected === 'object' &&
         (out.expected.type || out.expected.enum || out.expected.const !== undefined)) out.expected = describeSchema(out.expected);
@@ -244,7 +288,30 @@ export function recentModelEvents(events) {
     return recent;
 }
 
-export function compactDecisionContext(context) {
+const NON_WRITING_FOLLOWUPS = new Set(['claim_part','get_build_checklist','get_tool_help','list_tasks','query_claims','update_plan']);
+
+function lastScopedPlacements(events, partIds, version) {
+    if (!partIds?.length || !version) return [];
+    const actions = events.filter(event=>event.kind!=='decision').flatMap(({name,output})=>name==='batch' && output?.steps?.length
+        ? output.steps.map(step=>({name:step.name,output:step.result}))
+        : [{name,output}]);
+    for (const {name,output} of actions.reverse()) {
+        if (name==='inspect_part') {
+            const inScope = ({args}) => args?.assignmentVersion===version && partIds.includes(args.partId);
+            const direct = output?.suggestions?.actions?.filter(inScope) ?? [];
+            if (direct.length || output?.outsideSupport?.length) return direct;
+            for (const part of output?.supportingParts ?? []) {
+                const support = part.actions.filter(inScope);
+                if (support.length) return support;
+            }
+            break;
+        }
+        if (!NON_WRITING_FOLLOWUPS.has(name)) break;
+    }
+    return [];
+}
+
+export function compactDecisionContext(context, journal = context.recentEvents ?? []) {
     context.observation = compactObservation(context.observation);
     if (context.observation) {
         // observe_environment also stores the then-current world snapshot.
@@ -284,9 +351,19 @@ export function compactDecisionContext(context) {
     const feedback = [actionable, ...(actionable?.steps??[]).map(step=>step.result)].filter(Boolean).reverse();
     const supported = feedback.find(item=>item.outsideSupport?.length);
     const movement = feedback.find(item=>item.movementRecovery)?.movementRecovery;
-    const suggested=feedback.flatMap(item=>item.suggestions?.actions??[])[0] ??
+    const assignment=context.team?.assignment;
+    const fixedWork = assignment && (assignment.kind==='selected_construction' || context.team?.role==='module_builder');
+    const scopedParts=fixedWork ? assignment.partIds : context.team?.ownClaimedParts;
+    const scopedPlacements = lastScopedPlacements(journal, scopedParts, context.blueprint?.version);
+    const [scopedPlacement] = scopedPlacements;
+    const suggested = fixedWork ? scopedPlacement : scopedPlacement ??
+        feedback.flatMap(item=>item.suggestions?.actions??[])[0] ??
         (!supported && feedback.find(item=>item.supportingParts?.length)?.supportingParts[0].actions[0]);
     if(suggested) context.nextPlacement={name:suggested.name,arguments:suggested.args};
+    if (fixedWork && scopedPlacements.length > 1 &&
+        scopedPlacements.every(({name}) => name.startsWith('place_'))) {
+        context.nextPlacements = scopedPlacements.slice(0,4).map(({name,args}) => ({name,arguments:args}));
+    }
     const teamTasks = context.team?.tasks ?? [];
     const openTasks = teamTasks.some(task=>!['completed','cancelled','superseded'].includes(task.status));
     const remainingCells = context.constructionChecklist?.remainingCells;
@@ -307,16 +384,32 @@ export function compactDecisionContext(context) {
     const holder = context.canFinishProject === true;
     const myVotePending = holder && (context.team?.finishWaiting ?? []).includes(context.team.self);
     const voted = holder && context.team?.finishVotes?.includes(context.team.self);
-    context.nextStep = myVotePending ?
+    const consensus=context.team?.consensus;
+    const selection=context.team?.parallelReview?.selection;
+    const winnerTask=selection && teamTasks.find(task=>task.id===selection.taskId);
+    const blockedDraft=!selection && context.team?.parallelReview && teamTasks.find(task=>task.status==='blocked');
+    context.nextStep = context.draftSelectionReady ?
+        '已读完两份草案。选择一份并用 parallel_drafts 的 select 提交 draftId 和比较理由。' :
+        myVotePending ?
         (ownOpenTask ? '有队友已提交 finish。先完成并交付自己范围内的施工（complete_task），再提交你的验收结论。'
             : '有队友已提交 finish，轮到你表态：' + (evidence ? evidenceNote : '先调用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），') +
                 '判断整体建筑可接受后单独调用 finish，requirementReview 逐条给出结论与证据。') :
         voted && context.team?.finishWaiting?.length ? '你已提交验收结论，不能再领任务或施工；等待其余验收者表态（超时视为弃权）。' :
         // 草案竞争：草案任务只设计不施工；选中后按锁定蓝图施工。
         context.team?.assignment?.kind === 'blueprint_draft' ?
-        '草案竞争阶段：只提交一份覆盖整道题的完整蓝图（设计原点用工地 origin，全部方块与预留空位落在本工地），本阶段不能施工；提交后等待领队选案。' :
-        context.team?.assignment?.kind === 'selected_construction' ?
-        '你的草案已被选中：按这份锁定蓝图施工（不能重新设计），完成后现场核验并 complete_task。' :
+        (context.blueprintRepair
+            ? '上一稿仍需修正。下一步单独调用 design_blueprint，省略全部参数，即 {}。规划器会复用原题、固定工地、上一份草案和校验反馈。无需重写计划或把草案填进 brief。'
+            : '草案竞争阶段：只提交一份覆盖整道题的完整蓝图（设计原点用工地 origin，全部方块与预留空位落在本工地），本阶段不能施工；提交后等待领队选案。') :
+        assignment?.kind === 'selected_construction' && remainingCells!==0 ?
+        (scopedPlacement
+            ? '你已获得胜出工单。现场无新变化时直接调用该函数和参数；有 nextPlacements 时可以按顺序提交多条已核验的动作。落块后再检查，已锁定的草案无需重做。'
+            : '你的草案已被选中。检查下一处未完成部件，按锁定蓝图施工；完成后现场核验并 complete_task。') :
+        holder && selection && winnerTask?.status!=='completed' ?
+        (winnerTask?.status==='blocked' ?
+            '胜出草案已锁定，但胜出工单仍受阻。核对原因；现场条件改变后，用 reassign_task 把原工单交回同一胜出者续建。' :
+            '胜出草案已锁定，胜出者仍在施工。用 wait_for_team 等待原工单完成；选案和草案提交都不是施工证据。') :
+        holder && blockedDraft ?
+        '候选者 '+blockedDraft.to+' 的草案工单受阻。按 team.recoveryTasks 中的原因处理；候选者可接单时用 reassign_task，taskId 为 '+blockedDraft.id+'，recipient 为 '+blockedDraft.to+'。须保留原工位并等两份正式草案，无需反复读取已提交的草案。' :
         context.team?.swarm?.unassigned.length && context.team.design.sites && !context.team.design.publish && !context.coordinationOnly && context.plan.steps.length ?
         '用 delegate_site 派给下一名成员 ' + context.team.swarm.unassigned[0] +
             (context.team.swarm.site ? '，其 region 和 origin 必须原样复制 team.swarm.site。' : '，为同一件作品选一块所有人共用的工地。') :
@@ -344,6 +437,8 @@ export function compactDecisionContext(context) {
         holder && context.team?.assignment?.kind === 'acceptance' ?
             (evidence ? evidenceNote + '这是全场只读验收任务：判断整体建筑可接受就单独调用 finish，' + (context.finishRequirements ? '用 finishRequirements 的每个 ID 提交实际证据和 true/false。' : '用 plan.requirements 的每个需求提交 satisfied 与 evidence。') + '需要返工就用 blocked 交付验收任务并写明具体差异。'
                 : '这是全场只读验收任务：调用 inspect_build 取现场证据（blueprint 差异、site 实测、overwrites 覆盖留痕），对照原始要求判断整体建筑是否可接受；可接受就单独调用 finish，需要返工就用 blocked 交付并写明具体差异。') :
+        !context.coordinationOnly && context.team?.ownClaimedParts?.includes(suggested?.args?.partId) ?
+        '你已认领 nextPlacement 所属部件。现场无新变化时直接调用 nextPlacement 中的函数和参数。完成这一步后再检查部件；无需重复认领或分派这一步。' :
         context.canFinishProject === true && context.team?.runtime && !openTasks && teamTasks.length && context.blueprint &&
         !context.team?.assignment && remainingCells > 0 ?
             (evidence ? evidenceNote + '需要返工就 reassign_task 或登记新的委托；认为整体建筑可接受就单独调用 finish（差异只是证据，不再阻断提交）。' :
@@ -361,6 +456,8 @@ export function compactDecisionContext(context) {
         'You hold the published project blueprint: use the checklist and your existing plan to construct and verify it. Follow your profile; no delegation is required. If design must change, request_revision and wait for a newly reviewed draft.' :
         serialRouter && context.team?.recoveryTasks?.some(task => task.retryExhausted) ?
         '当前施工段连续两次没有施工进展。先用 send_message 向用户说明任务、现场确认的原因和所需处理，再单独调用 wait_for_user。' :
+        !context.coordinationOnly && context.team?.recoveryTasks?.some(task => task.missingSupport?.length) ?
+        '被卡住的工单需要外部支撑，精确部件和世界坐标见 team.recoveryTasks[].missingSupport。先处理这些支撑：已派给队友的由原执行者处理；未分配的按协商分配，或用 claim_part 认领支撑部件后亲自施工。支撑实测到位会重新排队原工单。无需反复转派原工单。' :
         !context.coordinationOnly && context.team?.recoveryTasks?.length ?
         'Recover your blocked assignments before waiting: '+context.team.recoveryTasks.map(task=>task.id).join(', ')+'. Inspect the reported cause and fresh world facts, check peer online/canAcceptTask, then use reassign_task on the existing task ID when conditions changed or a ready replacement can help. Other running tasks may be waiting for this support. A message cannot grant scope or override leases. Do not repeat unchanged inspections or reassign to the same member without a changed approach. Respect user pauses; explain unresolved blockers instead of waiting for an event that cannot occur.' :
         context.coordinationOnly ? 'If there is no new fact or unresolved question, call end_turn alone now. Otherwise contribute once with send_message, read its result, then call end_turn alone in the NEXT response. Never combine send_message with end_turn. No construction writes.' :
@@ -368,11 +465,13 @@ export function compactDecisionContext(context) {
         context.team?.parallelReview && !context.blueprint ?
             (!context.team.parallelReview.selection ?
                 (context.team.parallelReview.drafts.length > 0 && context.team.parallelReview.drafts.every(draft=>draft.status==='completed') ?
-                    'All drafts are submitted: compare them via parallel_drafts read (optionally by draftId), then select one with parallel_drafts select and a reason.' :
+                    '所有草案已提交。用 parallel_drafts read 比较各草案的摘要和达标证据；只有缺少作出判断的证据时才按 draftId 查看形状，用返回的 nextOffset 翻页。nextOffset 为 null 表示已读到末页，勿重复读取已比较的页。证据足够时按相同标准记录评分，并用 parallel_drafts select 提交有理由的选择。' :
                     'Draft competition is running: register every candidate site with delegate_site, then wait_for_team while drafts are submitted.') :
                 'A draft is selected and locked. Call wait_for_team while its author builds it; then inspect_build and finish.') :
-        context.blueprintBoundsRepair && !sharedBlueprint ?
-            'The draft still violates the site boundary. Call design_blueprint alone with empty arguments to resume the stored draft. The planner will receive all boundary issues. Repeated tool help or scans do not repair the draft.' :
+        context.blueprintRepair && !sharedBlueprint && (!context.team || context.team.design?.publish) ?
+            '上次草案被校验拒绝，错误见 blueprintRepair。单独调用 design_blueprint，省略参数以继续修正同一份草案。规划器会读取原题卡和具体错误；重复查工具或扫描不会修好草案。' :
+        consensus?.required && consensus.round>0 && !consensus.timedOut && !consensus.objected?.length && consensus.pending?.length ?
+            '方案已发给全组，仍在等 '+consensus.pending.join('、')+' 表态。现在单独调用 wait_for_user，reason 以【等队友】开头。' :
         serialRouter && openTasks ? '上一施工段尚未完成，用 wait_for_team 等待事件；收到 completed 才能派下一段。' :
         context.team?.runtime && !context.team.assignment && context.team.tasks?.some(task=>!['completed','cancelled','superseded'].includes(task.status)) &&
         !context.team?.unallocatedWork?.length ?

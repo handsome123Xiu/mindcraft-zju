@@ -40,7 +40,7 @@ export function createTeamClient({ name, spec, channel = process, onError = erro
         if (!job?.teamRunId || job.teamCoordination || result.submittedDraft || result.status === 'waiting_user' || result.status === 'waiting_team') return;
         // User/team pauses retain their lease for explicit resume. Autonomous
         // failure pauses must release work and wake the coordinator for recovery.
-        if (result.status === 'paused' && (result.stopRequested || job.teamPaused)) return;
+        if (result.status === 'paused' && (result.stopRequested || job.teamPaused || result.infrastructurePause)) return;
         if (!job.teamTask) {
             if (!['failed', 'blocked', 'paused'].includes(result.status)) return;
             results.set('run:' + job.teamRunId, { method: 'fail_run', args: { runId: job.teamRunId,

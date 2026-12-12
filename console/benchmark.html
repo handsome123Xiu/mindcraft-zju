@@ -133,7 +133,7 @@ function draw(batch) {
     if(!batch){el('status').textContent='暂无批次';return;}
     const venue=batch.venues?.[batch.parkNow];
     const parkStatus=venue ? ' · 正在布场 '+batch.parkNow+' '+venue.completed+'/'+venue.total
-        :['parks-v1','parks-v2','parks-v3','parks-v4','parks-v5','parks-v6','parks-v7'].includes(batch.config?.layout)&&batch.config.decoratePark
+        :['parks-v1','parks-v2','parks-v3','parks-v4','parks-v5','parks-v6','parks-v7','parks-v8'].includes(batch.config?.layout)&&batch.config.decoratePark
           ? ' · 已备公园 '+Object.values(batch.venues??{}).filter(v=>v.ready).length
         :batch.config?.decoratePark && !batch.parkReady
         ? ' · 公园布景 '+(batch.parkSteps??0)+'/'+(batch.parkStepTotal??'…') : '';

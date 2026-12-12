@@ -7,7 +7,8 @@ import { refreshSwarmInstructions, validateTeamSpec } from '../src/building/team
 import { BUILDING_MODEL_APIS } from '../src/building/model.js';
 import { createTeamTranscript } from './team-transcript.js';
 
-export function createTeamSupervisor({ root, log = () => {}, launch = spawn, workdir = root, environment = {}, benchmark = false }) {
+export function createTeamSupervisor({ root, log = () => {}, launch = spawn, workdir = root, environment = {}, benchmark = false,
+    onBenchmarkError = () => {} }) {
     const children = new Map();
     const ready = new Set();
     let runtime, sweep, currentSpec, starting = false;
@@ -65,7 +66,8 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn, wor
                     try {
                         const saved = JSON.parse(await readFile(join(workdir, 'bots', run.root, 'builds', run.id + '.state.json'), 'utf8'));
                         const failed = ['failed', 'blocked'].includes(saved.status) || ['failed', 'blocked'].includes(saved.result?.status) ||
-                            (saved.result?.status === 'paused' && saved.result.stopRequested === false && !saved.teamPaused);
+                            (saved.result?.status === 'paused' && saved.result.stopRequested === false && !saved.teamPaused &&
+                                !saved.result.infrastructurePause);
                         if (failed) {
                             runtime.archiveRun(run.id, { status: 'failed', reason: saved.result?.reason ?? '旧工程已执行失败' });
                             log(`[Team] 已结束失败工程 ${run.id}，可直接提交新任务`);
@@ -100,7 +102,12 @@ export function createTeamSupervisor({ root, log = () => {}, launch = spawn, wor
                     children.set(name, { child, session });
                     child.on('message', message => {
                         if (benchmark && message?.type === 'benchmark_ready') { ready.add(name); return; }
-                        if (benchmark && message?.type === 'benchmark_error') { log('[Benchmark] ' + name + ': ' + message.error); return; }
+                        if (benchmark && message?.type === 'benchmark_error') {
+                            const error = '[Benchmark] ' + name + ': ' + message.error;
+                            log(error);
+                            onBenchmarkError({ kind: message.kind, error, retryable: message.retryable === true });
+                            return;
+                        }
                         if (message?.type !== 'team_request') return;
                         let response;
                         try { response = { result: runtime.request(name, session, message.method, message.args) }; }

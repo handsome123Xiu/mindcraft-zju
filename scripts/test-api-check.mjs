@@ -58,6 +58,7 @@ try {
         const result = await run();
         assert.equal(result.ok, false);
         assert.match(result.reason, reason);
+        assert.equal(result.retryable,status===503);
         assert(messages.some(text => /检测失败/.test(text)));
         assert(!messages.some(text => /检测通过/.test(text)));
     }
@@ -97,6 +98,7 @@ try {
     attempts = 0;
     const retryTimeout = await run({ timeoutMs: 25, retryDelayMs: 1000 });
     assert.match(retryTimeout.reason, /请求超时/);
+    assert.equal(retryTimeout.retryable,true);
     assert.equal(attempts, 1);
     assert.equal(retryTimeout.tokenUsage.unreportedRequests, 1);
 

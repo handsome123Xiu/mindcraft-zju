@@ -78,6 +78,48 @@ const base = [
     { kind: 'box', part: '底部两侧', min: [-1, 0, 3], max: [1, 1, 3], block: 'white_wool' }
 ];
 
+// Parallel can cover finished columns independently, while a side attachment
+// cannot hide a planned but missing cell directly below it.
+{
+    const f = fixture([
+        { kind: 'box', part: 'floor', min: [0,0,0], max: [1,0,0], block: 'stone' },
+        { kind: 'box', part: 'next level', min: [0,1,0], max: [2,1,0], block: 'stone' },
+    ]);
+    f.world.benchmarkParallel = true;
+    const [x,y,z] = origin;
+    f.blocks.set([x,y,z].join(','),'stone');
+    const args = { start: [0,1,0], end: [2,1,0], block: 'stone',
+        coordinateSpace: 'blueprint', partId: 'part-2', assignmentVersion: 1 };
+    const first = await f.tools.call('inspect_part', { partId: 'part-2' });
+    assert.deepEqual(first.suggestions.pendingFloor, [{ pos: [x+1,y,z], block: 'stone' }]);
+    assert.deepEqual(first.suggestions.actions[0].args.position, [0,1,0]);
+    const partial = await f.tools.call('place_row', args);
+    assert.equal(f.world.read([x,y+1,z]), 'stone');
+    assert.equal(f.world.read([x+1,y+1,z]), 'air');
+    assert.equal(partial.differences[0].reason, 'lower_cell_pending');
+    f.blocks.set([x+1,y,z].join(','),'stone');
+    assert.equal((await f.tools.call('place_row', args)).status, 'completed');
+    assert.equal(f.world.read([x+2,y,z]), 'air', 'planned air remains open under the overhang');
+}
+
+// An underside may depend on a side-mounted anchor above it. With no direct
+// bottom-up move, the anchor can be placed first without changing the design.
+{
+    const f = fixture([
+        { kind: 'point', at: [0,0,0], part: 'underside', block: 'stone' },
+        { kind: 'point', at: [0,1,0], part: 'anchor', block: 'stone' },
+    ]);
+    const [x,y,z] = origin;
+    f.world.benchmarkParallel = true;
+    f.world.read = pos => f.blocks.get(pos.join(',')) ?? 'air';
+    f.blocks.set([x+1,y+1,z].join(','),'stone');
+    const options = { coordinateSpace: 'blueprint', assignmentVersion: 1, block: 'stone' };
+    const check = await f.tools.call('inspect_part', { partId: 'part-2' });
+    assert.deepEqual(check.suggestions.actions[0].args.position,[0,1,0]);
+    assert.equal((await f.tools.call('place_block', { ...options, position: [0,1,0], partId: 'part-2' })).status,'completed');
+    assert.equal((await f.tools.call('place_block', { ...options, position: [0,0,0], partId: 'part-1' })).status,'completed');
+}
+
 // Reproduce the actual cake omission: the 70-cell center is built, but 12 side
 // cells remain. They stay visible even after 20 later tool feedback entries.
 {

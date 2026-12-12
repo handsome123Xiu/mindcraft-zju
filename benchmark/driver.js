@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { createTeamSupervisor } from '../console/team-supervisor.js';
 import { TEAM_PRESETS, validateTeamSpec } from '../src/building/team-state.js';
 import { entryAgent } from '../src/building/team-runtime.js';
-import { getTask, hasSharedSeparators, isCenteredPark, isParkLayout, jobSites, PARK_LAYOUT_VERSION, sharedBlueprintOrigin, siteCenter, siteLayout, taskPrompt, toWorld, trialBounds } from './tasks.js';
+import { getTask, hasSharedSeparators, isCenteredPark, isCompactPark, isParkLayout, jobSites, PARK_LAYOUT_VERSION, sharedBlueprintOrigin, siteCenter, siteLayout, taskPrompt, toWorld, trialBounds } from './tasks.js';
 import { AIR, assertParkSurface, connectObserver, inPlot, isSpectator, observerColumns, validateOrigin } from './world.js';
 import { addWalking, evaluateWorld } from './rules.js';
 import { renderEvidence } from './render.js';
@@ -43,6 +43,20 @@ export function benchmarkSpec(preset, task, origin) {
     const spec = TEAM_PRESETS[preset === 'debating' ? 'peers' : preset]();
     // The selected construction model is the same for all agents.
     for (const node of Object.values(spec.agents)) delete node.profile;
+    if (preset === 'debating' && task.id === 'T05') {
+        spec.agents[entryAgent(spec)].instructions +=
+            '\n协商方案要覆盖题卡三个子区。入口的 design_blueprint 发布的是覆盖全场的共享蓝图；如果入口要亲自建某个子区，先发布覆盖三区的共享蓝图，再按部件派工并认领自己负责的部件。' +
+            '如果选择由成员各自设计局部蓝图，为每个子区登记带实际 scope.region 的工单；同一成员可以分段领取多个工单。两张局部工单的成果汇总只覆盖已派的区域。' +
+            'finish 前核对 inspect_build.site.districts 中三个子区，不能以汇总蓝图零差异断言未施工的子区已完成。';
+    }
+    if (preset === 'pipeline') {
+        spec.pipelineSingleAssembly = true;
+        const builder = Object.keys(spec.agents).find(name => spec.agents[name].role === 'builder');
+        spec.agents[entryAgent(spec)].instructions +=
+            '\n蓝图发布后，只调用一次 delegate_task 将整份蓝图交给 ' + builder +
+            '。仅填写 recipient、key、description 和 success，省略 partIds、scope 和 dependsOn。' +
+            'Builder 在一张工单内处理构件之间的支撑依赖，完成后由验收员核查。';
+    }
     if (preset === 'handoff' && origin) {
         const sites = jobSites(task, preset);
         spec.benchmarkSites = sites.map(site => ({
@@ -62,14 +76,21 @@ export function benchmarkSpec(preset, task, origin) {
             root.instructions += '\n可用园内工位：' + JSON.stringify(sites) +
                 '。按建造依赖和专长依次安排施工段，每段的 scope.region 必须完全落在其中一个工位里。每次只发本段目标和验收标准，等它完成才派下一段。';
             spec.benchmarkSites = sites;
+        } else if (preset === 'competitive' && task.layout===PARK_LAYOUT_VERSION) {
+            spec.benchmarkSites = sites;
+            root.instructions += '\n唯一共用工位（世界坐标）：' + JSON.stringify(sites[0]) +
+                '。对两名候选人分别调用 delegate_site，两次都原样使用这个 region 和 origin。' +
+                '两人独立提交覆盖整个工位的完整草案；选案后只在这一工位施工。';
         } else if (preset === 'swarm') {
             spec.benchmarkSites = sites.slice(0, 1);
             root.instructions += '\n题卡的共用工地（世界坐标）：' + JSON.stringify(spec.benchmarkSites[0]) +
                 '。向每名施工成员原样发送同一组 region 和 origin。';
         } else {
             root.instructions += '\n可用施工工位及坐标基准：' + JSON.stringify(sites) + '。各工位由团队自行分配。';
-            if (task.layout===PARK_LAYOUT_VERSION) root.instructions += '派工时从清单选一处，原样使用其 region 和 origin。';
-            if (task.layout===PARK_LAYOUT_VERSION) spec.benchmarkSites=sites;
+            if (isCompactPark(task.layout)) {
+                root.instructions += '派工时从清单选一处，原样使用其 region 和 origin。';
+                spec.benchmarkSites=sites;
+            }
         }
         if (preset === 'competitive')
             root.instructions += '\n择优后请明确报告胜出成员的机器人名。以单行“胜出者：机器人名”开头，作为正式作品认定依据。';
@@ -254,13 +275,12 @@ export function createMinecraftDriver({
             const price = config.price ?? (profile.model === DEFAULT_PRICE.model ? DEFAULT_PRICE : null);
             if (price && price.model !== profile.model) throw new Error('参考价模型与施工模型不一致');
             let selectedActor = checkpoint?.selectedActor ?? null;
-            let startupError = null;
+            let serviceError;
             let requested = checkpoint?.requested ?? 0;
             const supervisor = createTeamSupervisor({
                 root,
                 log: (line) => {
                     if (/ API\] requesting /.test(line)) requested++;
-                    if (/^\[Benchmark\] .*启动API检测未通过/.test(line)) startupError = line;
                     if (job.preset === 'competitive' && line.includes('胜出者：') && line.includes(entryAgent(spec)))
                         selectedActor = line.match(/胜出者：\s*([a-zA-Z0-9_]{1,16})/)?.[1] ?? selectedActor;
                     log(line);
@@ -268,6 +288,7 @@ export function createMinecraftDriver({
                 workdir,
                 environment,
                 benchmark: true,
+                onBenchmarkError: issue => { serviceError ??= issue; },
             });
             let observer,
                 baseline,
@@ -302,6 +323,11 @@ export function createMinecraftDriver({
                         throw new Error('原工地与最近的 checkpoint 不一致，保留当前现场，待人工核对后补跑');
                     await access(join(workdir,'bots','team-runtime.sqlite'));
                 } else {
+                    if (job.retryWorldSignature) {
+                        await observer.moveObserver(origin,{area});
+                        if (worldSignature(observer.capture(origin,area)) !== job.retryWorldSignature)
+                            throw Object.assign(new Error('原工位与空场检查点不一致，已暂停原址补跑'),{retryableSetup:true});
+                    }
                     const prepared = await observer.prepare(origin,config,area,job.plot?.fixedBlocks);
                     baseline = prepared.baseline;
                     if (job.retryWorldSignature && worldSignature(baseline) !== job.retryWorldSignature)
@@ -325,6 +351,12 @@ export function createMinecraftDriver({
                         'benchmark/architecture-metrics.js',
                         'benchmark/architecture-rubric.js',
                         'src/building/loop-agent.js',
+                        'src/building/start.js',
+                        'src/building/tools.js',
+                        'src/building/decision-context.js',
+                        'src/building/planner.js',
+                        'src/building/blueprint.js',
+                        'src/models/course_responses.js',
                         'src/building/team-state.js',
                         'src/building/team-client.js',
                         'src/building/team-runtime.js',
@@ -356,7 +388,9 @@ export function createMinecraftDriver({
                 const readyDeadline = Date.now() + 150000;
                 while (!supervisor.ready()) {
                     signal.throwIfAborted();
-                    if (startupError) throw new Error(startupError);
+                    if (serviceError?.kind === 'startup') return {paused:true,requeue:!checkpoint,
+                        infrastructureError:serviceError.error,retryableModelService:serviceError.retryable};
+                    if (serviceError) throw new Error(serviceError.error);
                     if (
                         supervisor.snapshot().processes.length !==
                         Object.keys(spec.agents).length
@@ -398,7 +432,11 @@ export function createMinecraftDriver({
                     const snapshot = supervisor.snapshot();
                     const runs = snapshot.runs;
                     if (signal.aborted) { constructionStatus='paused'; break; }
-                    if (startupError) throw new Error(startupError);
+                    if (serviceError) {
+                        if (serviceError.kind !== 'model_service') throw new Error(serviceError.error);
+                        constructionStatus = 'paused';
+                        break;
+                    }
                     if (Date.now() - lastProgress >= 10000) {
                         const humans = observer.players();
                         for (const warning of playerWarnings(
@@ -472,7 +510,9 @@ export function createMinecraftDriver({
                 if (!run && signal.aborted) return {paused:true,requeue:true};
                 await saveCheckpoint([]);
                 if (constructionStatus==='paused' || signal.aborted) {
-                    return {paused:true,constructionStatus:'paused'};
+                    return {paused:true,constructionStatus:'paused',
+                        ...(serviceError?.kind === 'model_service'
+                            ? {infrastructureError:serviceError.error, retryableModelService:serviceError.retryable} : {})};
                 }
                 await phase('capturing');
                 const world = observer.capture(origin,area);
@@ -492,6 +532,8 @@ export function createMinecraftDriver({
                     frozen.get(pos.map((n,i)=>n-origin[i]).join(','))?.block===block))
                     constructionStatus='acceptance_blocked';
                 const ruleResult = evaluateWorld(task, job.preset, baseline, world, official);
+                if (constructionStatus==='completed' && (!ruleResult.artifact || ruleResult.submissionMissing))
+                    constructionStatus='construction_failed';
                 // 蓝图保真度不再计分：局部蓝图允许相互覆盖，成品以现场为准。机器规则分只作参考。
                 const walking = await observer.walkRoutes(ruleResult.routes, origin).catch((error) =>
                     ({ checks: {}, details: [], error: error.message }));
@@ -557,7 +599,35 @@ export function createMinecraftDriver({
             if (config.deferJudge || !config.judgeProfile)
                 return { task, judgment, error: '等待配置多模态 Judge Profile' };
 
-            const measured=completionMeasurements(evidence);
+            let assignment;
+            const optional=async name=>readJson(join(path,name)).catch(error=>{
+                if(error.code==='ENOENT') return null;
+                throw error;
+            });
+            if(task.id==='T04') {
+                const published=await optional('agent-blueprints.json');
+                assignment=evidence.submittedBy
+                    ?published?.sites?.find(site=>site.to===evidence.submittedBy)?.assignment??published?.shared
+                    :published?.shared;
+            }
+            const replaySite=!evidence.rules.siteIntegrity && task.criteria.some(item=>['E1','P4'].includes(item.id));
+            const replayPlatform=task.id==='T06' && !evidence.rules.platformGeometry;
+            const replayRoute=task.id==='T02' && !evidence.rules.beastRouteGeometry;
+            const replayLight=task.id==='T03' && !evidence.rules.lightGeometry;
+            if (replaySite || replayPlatform || replayRoute || replayLight) {
+                const baseline=await optional('baseline.json');
+                if (baseline) {
+                    const replay=evaluateWorld(task,job.preset,baseline,evidence.world,evidence.officialGroup);
+                    if (replaySite) evidence.rules.siteIntegrity=replay.siteIntegrity;
+                    if (replayPlatform) {
+                        evidence.rules.platformGeometry=replay.platformGeometry;
+                        judgment.referenceChecks.S4=replay.checks.S4;
+                    }
+                    if (replayRoute) evidence.rules.beastRouteGeometry=replay.beastRouteGeometry;
+                    if (replayLight) evidence.rules.lightGeometry=replay.lightGeometry;
+                }
+            }
+            const measured=completionMeasurements(evidence,supplemental,assignment);
             let judge, error;
             const attempts = [];
             const runJudge = async (kind, execute) => {
@@ -570,7 +640,8 @@ export function createMinecraftDriver({
                     return result.value;
                 } catch (failure) {
                     attempts.push({ kind, seconds: (Date.now() - started) / 1000, error: failure.message,
-                        raw: failure.raw ?? null, usage: failure.judgeUsage ?? null });
+                        raw: failure.raw ?? null, usage: failure.judgeUsage ?? null,
+                        ...(failure.transportFailures?{transportFailures:failure.transportFailures}:{}) });
                     error = failure.message;
                     return null;
                 }
@@ -593,7 +664,10 @@ export function createMinecraftDriver({
                             judgment.checks[id]=value.rating;
                         }
                     }
-                    if(job.judgment?.aesthetics?.status==='ok') judgment.aesthetics=job.judgment.aesthetics;
+                    if(job.judgment?.aesthetics?.status==='ok') {
+                        judgment.aesthetics=job.judgment.aesthetics;
+                        judgment.promptVersion=job.judgment.promptVersion;
+                    }
                 }
                 const items = judgeCompletionItems(task,judgment.checks,judgment.referenceChecks,measured);
                 if (items.length) {
@@ -605,7 +679,7 @@ export function createMinecraftDriver({
                 }
                 if (!judgment.aesthetics&&!attempts.some((attempt)=>/Judge HTTP |鉴权/.test(attempt.error??'')))
                     judgment.aesthetics = await runJudge('aesthetics', () => judgeAesthetics(judge, task, photos, options));
-                judgment.promptVersion = AESTHETICS_VERSION;
+                judgment.promptVersion ??= AESTHETICS_VERSION;
             } catch (failure) {
                 error = failure.message;
             }

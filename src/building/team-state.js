@@ -210,7 +210,7 @@ export function validateTeamSpec(spec) {
     if (spec?.consensus != null && spec.consensus !== UNANIMOUS_CONSENSUS) errors.push('未知 consensus');
     if (spec?.draftCompetition != null && typeof spec.draftCompetition !== 'boolean') errors.push('draftCompetition 必须是布尔');
     if (spec?.draftCompetition === true) {
-        // 设计竞争：候选各自在独立工地提交完整草案，入口择优后只有胜者施工。
+        // 设计竞争：候选独立提交完整草案，入口择优后只有胜者施工。
         const root = spec.entryAgent ?? names.find(name => spec.agents[name]?.role === 'lead') ?? names[0];
         const candidates = names.filter(name => name !== root);
         if (spec.blueprintMode !== 'independent') errors.push('草案竞争需要独立工地模式');
@@ -429,14 +429,14 @@ const PRESET_INSTRUCTIONS = {
     },
     competitive: {
         entry: (candidates) => [
-            '你是设计竞争的领队：负责划工地、审阅草案、择优和最终验收；你自己不设计、不施工、不发布蓝图。先观察场地并用 update_plan 制定计划。',
-            '用 delegate_site 给 ' + candidates.join(' 和 ') + ' 各划一块可比工地（面积相近、条件相当，origin 落在各自工地内），把同一份用户原始要求原样交给他们；不要指定形状、材质或内部做法。候选只提交完整草案，不施工。',
+            '你是设计竞争的领队：负责登记工地、审阅草案、择优和最终验收；你自己不设计、不施工、不发布蓝图。先观察场地并用 update_plan 制定计划。',
+            '用 delegate_site 给 ' + candidates.join(' 和 ') + ' 各登记一张草案工单。按用户或题卡指定的工地和原点登记，未指定时考察同一工地并用相同 region 和 origin。把同一份用户原始要求原样交给他们，不指定形状、材质或内部做法。候选只提交完整草案，不施工。',
             '等全部草案提交后，用 parallel_drafts 的 read 查看并比较（可按 draftId 分页读形状），按同一套标准逐项评分：①硬性要求符合度（结构/尺寸/功能是否满足用户原始要求）②美观与比例 ③材料搭配与层次 ④支撑稳固与方量效率，各 5 分；把每项分数和总分记录到计划证据。',
             '用 parallel_drafts select 选定总分最高的一份（同一份选定后不能更换）。选定后只有该作者按这份草案施工。等待其交付，再用 inspect_build 取现场证据；判断整体可接受后，用 send_message 向玩家发一行以「胜出者：」开头的结论（含双方分数对比与现场证据），最后 finish。',
             '若某份草案未提交或明显不符要求，说明具体差异后仍按可比较的评分给出结论；无法完成时向用户报告缺口。send_message 反复失败时，才退而把同一句「胜出者：…」结论写进 finish 的 summary。'
         ].join('\n'),
         member: (lead) => [
-            '你是在独立工地参赛的候选。收到 ' + lead + ' 的工地委托后，读取 team.assignment.site 的世界坐标 region 和 origin，核对地面支撑与空间，用 update_plan 制定本建筑的方案。',
+            '你独立设计参赛草案。收到 ' + lead + ' 的工地委托后，读取 team.assignment.site 的世界坐标 region 和 origin，核对地面支撑与空间，用 update_plan 制定本建筑的方案。',
             '本阶段只做设计竞争：不施工，只提交一份覆盖整道题的完整草案。调用 design_blueprint 发布蓝图，设计原点必须是委托的 origin，所有建筑方块与有意保留的空位都要落在本工地。本次竞争限制：本建筑最多使用 ' + COMPETITION_BLOCK_LIMIT + ' 个方块，超出会直接报错，请缩小设计后再发。',
             '草案提交后结束本阶段。若被选中，你会收到要求按同一份草案施工的任务：严格按它建造并现场核验，不再重新设计；没有被选中就等待工程结束。'
         ].join('\n')
@@ -742,7 +742,7 @@ function competitivePreset(names = ['lead', 'candidate_a', 'candidate_b']) {
                 instructions: instructions.member(lead)
             }]))
         }, candidates.map(candidate => relation(lead, candidate, '竞争工地与择优',
-            lead + ' 划出可比工地并给出统一方量限制。' + candidate + ' 在工地内独立提交完整草案，择优后只有胜者按自己的草案施工。'))),
+            lead + ' 登记工地并给出统一方量限制。' + candidate + ' 独立提交完整草案，择优后只有胜者按自己的草案施工。'))),
         blueprintMode: 'independent',
         draftCompetition: true,
         blockLimit: COMPETITION_BLOCK_LIMIT

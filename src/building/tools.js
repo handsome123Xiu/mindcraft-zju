@@ -3,13 +3,13 @@ import { BLACKBOARD_TOOLS } from './blackboard.js';
 import { executeBlackboardTool } from './blueprint-blackboard.js';
 import { actionAllowed, roleOf, capabilities, edgeAllows, isConsensusEntry } from './team-state.js';
 import { inspectCells } from './inspection.js';
-import { compilePlacement, executePlacement, PLACEMENT_ACTIONS } from './placement-actions.js';
-import { ACTION_SCHEMAS, TOOL_SCHEMAS, validateToolArgs } from './action-protocol.js';
+import { compilePlacement, enclosedByPlacement, executePlacement, PLACEMENT_ACTIONS } from './placement-actions.js';
+import { ACTION_SCHEMAS, CHAT_TEXT_LIMIT, DESIGN_BRIEF_LIMIT, TOOL_SCHEMAS, validateToolArgs } from './action-protocol.js';
 import { DEMOLITION_ACTIONS, compileDemolition, extendDemolitionTarget, inspectDemolition } from './demolition.js';
 import { scanEnvironment, scanCells } from './observation.js';
 import { rememberObservation, rememberBlockObservation, markObservationsStale } from './observation-memory.js';
 import { assertMaterial, placementNotes } from './materials.js';
-import { checklistParts, taskChecklistParts, refreshChecklist, inspectPart } from './checklist.js';
+import { checklistParts, taskChecklistParts, refreshChecklist, inspectPart, pendingParallelFloor } from './checklist.js';
 import { containsPosition, partitionBuilding, verifyParallelSite } from './parallel-building.js';
 
 const PLACEMENT_FACES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
@@ -65,7 +65,7 @@ export const TOOL_CATALOG = Object.freeze([
     { name: 'prepare_parallel_build', description: 'OPTIONAL coordinator tool for a site where X/Z strips make sense: split blueprint metadata into vertical zones and dispatch builders. Never automatic or mandatory. Usually prefer delegate_task with whole modules or chosen scope, preserving module identities. Requires no unfinished tasks/leases and clear independent supports. Final global verification stays with lead.' },
     { name: 'delegate_site', description: 'Independent-blueprint entry only. Send the original goal and an absolute world site (recipient, origin on first building layer, region.min and region.max). Swarm must send the identical site and origin to every Builder so each contributes a private local design to the same work. Draft competitions assign candidate sites. Call once per Builder, then wait_for_team.' },
     { name: 'parallel_drafts', description: 'Draft-competition lead only. Use operation read to list the submitted candidate drafts. Read by draftId with offset/limit for design shapes. After all candidates submitted, select one draftId and give a comparison reason. Only its original author will receive a building lease; the selected blueprint is locked.' },
-    { name: 'delegate_task', description: 'Assign a module or scope with recipient, key, description and success. Without a shared blueprint, give scope.region for independent local design. In Handoff, the entry also supplies handoffPlan with projectRegion (world) and ordered stages. A relay can delegate its next stage anywhere in projectRegion; the task becomes claimable after the relay completes its own stage. In other workflows, task holders may transfer only their current workScope. Shared blueprints use partIds, optional scope and dependsOn for real prerequisites. coordinateSpace defaults to world; blueprint uses design.origin. Reuse the same key on retries.' },
+    { name: 'delegate_task', description: 'Assign a module or scope with recipient, key, description and success. In Benchmark Pipeline, omit partIds, scope and dependsOn to assign the entire shared blueprint to the sole Builder. Without a shared blueprint, give scope.region for independent local design. In Handoff, the entry also supplies handoffPlan with projectRegion (world) and ordered stages. A relay can delegate its next stage anywhere in projectRegion; the task becomes claimable after the relay completes its own stage. In other workflows, task holders may transfer only their current workScope. Other shared blueprints use partIds and optional scope and dependsOn. coordinateSpace defaults to world; blueprint uses design.origin. Reuse the same key on retries.' },
     { name: 'propose_task_share', description: 'Propose sharing part of your CURRENT workScope with a connected capable teammate. Supply stable key, recipient, partIds, explicit scope (region or positions), coordinateSpace, description and success. Does NOT transfer writes yet. Teammate must respond_task_share, then YOU commit_task_share between actions. Keep original goal; shared work remains part of your final responsibility.' },
     { name: 'respond_task_share', description: 'Accept or decline a proposal addressed to you using proposalId and accept. Inspect list_tasks proposals first. Acceptance does not start construction: finish this conversation with end_turn and wait for a runtime assignment. Do not accept work you cannot take.' },
     { name: 'commit_task_share', description: 'Original builder commits an accepted proposal between physical actions. Atomically releases the chosen cells from your local work and queues a scoped task for the available helper. Original goal is unchanged; complete_task waits for helpers and verifies your full original scope. Retry the same proposalId after a lost response. Use list_tasks and wait_for_team to follow results.' },
@@ -352,6 +352,12 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             report.blueprint = null;
         }
         report.site = scanSite(siteRegion());
+        if (world.benchmarkReviewDistricts) {
+            report.site.districts = world.benchmarkReviewDistricts.map((region,index)=>{
+                const {solid,unloaded,heightAboveOrigin} = scanSite(region);
+                return {district:index+1,region,blocks:solid,unloaded,heightAboveOrigin:heightAboveOrigin??0};
+            });
+        }
         // 收尾检查：未分配格随验收证据一起回传，并留到下一轮的 lastInspection。
         const coverage = coverageReport();
         if (coverage) report.coverage = coverage;
@@ -520,7 +526,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 await world.validateBlueprint?.(blueprint, origin, assignedSite?.region, validationOptions);
                 if (routerTask || handoffTask) validatePlacementSupport(blueprint, world);
             };
-            const proposed = await design({ request: args.brief == null ? job.request : requiredText(args.brief, '设计要求'),
+            const proposed = await design({ request: args.brief == null ? job.request : requiredText(args.brief, '设计要求', DESIGN_BRIEF_LIMIT),
                 validate: routerTask || handoffTask || (world.benchmarkDesignFrame && world.validateBlueprint) ? validateDesign : undefined,
                 previousRepair: job.benchmarkDesignRepair?.origin?.join(',')===origin.join(',') ? job.benchmarkDesignRepair : undefined,
                 origin, signal, runId: job.id, context: {
@@ -688,7 +694,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 name = 'broadcast';
             }
             if (name === 'send_message') {
-                const text = requiredText(args.text, '消息内容');
+                const text = requiredText(args.text, '消息内容', CHAT_TEXT_LIMIT);
                 const recipient = args.recipient ?? job.owner;
                 if (typeof sendMessage !== 'function') throw new Error('消息发送能力未配置');
                 const isPeer = peers?.isPeer?.(recipient);
@@ -705,7 +711,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
             }
             if (name === 'broadcast') {
                 if (!peers) throw new Error('本任务未配置队友通信通道');
-                const text = requiredText(args.text, '消息内容');
+                const text = requiredText(args.text, '消息内容', CHAT_TEXT_LIMIT);
                 const results = await peers.broadcast(text, job);
                 job.messages ??= [];
                 job.messages.push({ role: 'assistant', to: '(team)', content: text, at: new Date().toISOString() });
@@ -867,16 +873,18 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 if (team?.spec() || args.partId) await requireLease(args.partId);
                 writePart = args.partId;
                 const primitive = compilePlacement(name, args);
-                if (team?.runtime) await team.assertWrite(job, args.partId, primitive.cells.map(cell => cell.pos));
                 assertMaterial(args.block, supportedMaterials());
                 const planned = new Map(prepareAssignment(assignment()).targets.map(cell => [cell.pos.join(','), cell.block]));
-                const selectedPart = args.partId ? taskChecklistParts(job).find(part => part.id === args.partId) : null;
+                const taskParts = args.partId ? taskChecklistParts(job) : [];
+                const selectedPart = taskParts.find(part => part.id === args.partId);
                 if (args.partId && !selectedPart) throw new Error('未知部件 ' + args.partId + '；请查看当前施工清单');
                 const partKeys = selectedPart && new Set(selectedPart.cells.map(cell => cell.pos.join(',')));
                 for (const cell of primitive.cells) {
                     nearSite(cell.pos);
                     world.assertBenchmarkWrite?.(cell.pos,job.teamTask?.site?.region);
-                    if (partKeys && !partKeys.has(cell.pos.join(','))) throw new Error('动作超出所选部件 ' + args.partId + '，请按 inspect_part 的最终格子拆分');
+                    if (partKeys && !partKeys.has(cell.pos.join(','))) throw Object.assign(
+                        new Error('世界坐标 ' + cell.pos.join(',') + ' 超出认领部件 ' + args.partId),
+                        {code:'PART_SCOPE',position:cell.pos,recovery:'Use an exact action suggested by inspect_part for this part. A one-cell place_block suggestion cannot be expanded into a row with unassigned cells.'});
                     if (planned.get(cell.pos.join(',')) !== cell.block) {
                         const error = new Error('动作必须符合当前蓝图：' + cell.pos.join(',') + '，蓝图材料=' +
                             (planned.get(cell.pos.join(',')) ?? 'air/outside') + '，请求材料=' + cell.block +
@@ -886,11 +894,19 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                         throw error;
                     }
                 }
+                if (team?.runtime) await team.assertWrite(job, args.partId, primitive.cells.map(cell => cell.pos));
                 if (args.preview) return { ...inspectCells(primitive.cells, world), status: 'preview', region: primitive.region,
                     message: '仅预检坐标、材料与现场占用，未执行放置；不能保证之后的移动和放置成功' };
                 const beforeParts = new Map(refreshChecklist(job, world).parts.map(part => [part.id, part.status]));
                 // Journal confirmed placements even if the user's pause arrives during place().
-                const trackedWorld = { ...world, async place(cell, placeSignal) {
+                const pipelineSegment = world.benchmarkFinishRequirements && selectedPart &&
+                    team?.spec()?.agents[job.teamTask?.from]?.role==='designer';
+                const pipelineTargets = pipelineSegment ? new Map(taskParts.flatMap(part => part.cells
+                    .filter(cell => cell.block !== 'air').map(cell => [cell.pos.join(','), part.id]))) : null;
+                const trackedWorld = { ...world, pendingFloor: pendingParallelFloor(job,world), ...(pipelineTargets ? {
+                    enclosedByPlacement: pos => enclosedByPlacement(pos, sample => world.read(sample),
+                        sample => pipelineTargets.has(sample.join(','))),
+                } : {}), async place(cell, placeSignal) {
                     job.placementAttempts++;
                     const affected = [[0, 0, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
                         .map(offset => cell.pos.map((n, i) => n + offset[i]))
@@ -929,15 +945,25 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 // 失败反馈附材料提示：agent 先自分析（换等价方块/调整站位），
                 // 自行重试仍不行才上报队友或用户。
                 if (result.status === 'blocked') {
-                    if (selectedPart && result.differences.some(cell => ['missing_reference', 'unreachable', 'entity_in_way'].includes(cell.reason))) {
+                    const closure = result.differences.find(cell=>cell.reason==='would_enclose_target');
+                    if (closure) {
+                        const key = closure.trapped.join(',');
+                        result.suggestions = { actions: [{ action: 'tool', name: 'place_block', args: {
+                            position: closure.trapped, coordinateSpace: 'world', block: planned.get(key),
+                            partId: pipelineTargets.get(key), assignmentVersion: job.assignmentVersion,
+                        } }] };
+                        result.movementRecovery = '先按建议放下即将被包住的内部格，再封闭外壳。保留所有预留空位。';
+                    } else if (selectedPart && result.differences.some(cell => ['missing_reference', 'unreachable', 'entity_in_way', 'lower_cell_pending'].includes(cell.reason))) {
                         const inspection = inspectPart(job, world, selectedPart.id, { limit: 1 });
                         const {suggestions,supportingParts,outsideSupport,recovery,movementRecovery} = inspection;
-                        Object.assign(result,{suggestions,supportingParts,outsideSupport,recovery,movementRecovery});
+                        Object.assign(result,{suggestions,supportingParts,outsideSupport,recovery,movementRecovery,
+                            ...(outsideSupport?.length ? {id:inspection.id,assignmentVersion:inspection.assignmentVersion} : {})});
                     }
                     const hints = [...new Set(result.differences?.map(cell => cell.block) ?? [])]
                         .flatMap(block => placementNotes(block)).filter(Boolean);
                     if (hints.length) result.hints = [...new Set(hints)];
-                    result.selfHelp = '按当前蓝图和 hints 调整顺序或站位。重复失败时，向分派者报告精确坐标、原因及缺少的支撑部件。';
+                    result.selfHelp = closure ? result.movementRecovery
+                        : '按当前蓝图和 hints 调整顺序或站位。重复失败时，向分派者报告精确坐标、原因及缺少的支撑部件。';
                 }
                 return result;
             }

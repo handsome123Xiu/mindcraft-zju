@@ -3,13 +3,13 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { TASKS, PRESETS, getTask, taskPrompt, siteCenter, siteLayout, sharedBlueprintOrigin, PARK_LAYOUT_VERSION, trialBounds } from '../benchmark/tasks.js';
+import { TASKS, PRESETS, getTask, taskPrompt, siteCenter, siteLayout, sharedBlueprintOrigin, PARK_LAYOUT_VERSION, toWorld, trialBounds } from '../benchmark/tasks.js';
 import { matrixPlot, overlaps, reservePlots, parkBounds, nearSpawnOrigin, compactPlot, compactParkBounds } from '../benchmark/plots.js';
 import { oldParkRemoval, parkLayout, parkSignLines, compactParkLayout } from '../benchmark/park.js';
 import { saveJson } from '../benchmark/files.js';
 import { score, usageFromRecords } from '../benchmark/scoring.js';
 import { evaluateWorld, addWalking, contains } from '../benchmark/rules.js';
-import { AESTHETICS, validateAesthetics, requestJudge, judgeCompletion, completionMeasurements, judgeCompletionItems } from '../benchmark/judge.js';
+import { AESTHETICS, validateAesthetics, requestJudge, judgeAesthetics, judgeCompletion, completionMeasurements, judgeCompletionItems } from '../benchmark/judge.js';
 import { assertParkSurface, detectSandHeight, foundationCommands, observerColumns, parkBaselineConflict, planClearance } from '../benchmark/world.js';
 import { playerWarnings } from '../benchmark/monitor.js';
 import { benchmarkDesignFrame, benchmarkWriteGuard, validateBenchmarkBlueprint } from '../benchmark/design-validation.js';
@@ -26,6 +26,7 @@ import { createProgressTracker } from '../src/building/progress.js';
 import { worldSignature } from '../benchmark/walking-evidence.js';
 import { createTeamRuntime, entryAgent } from '../src/building/team-runtime.js';
 import { createTeamClient } from '../src/building/team-client.js';
+import { extractNativeActions, nativeFunctions } from '../src/building/native-actions.js';
 const base=[128,-61,128];
 assert.equal(detectSandHeight(([x,y,z])=>y>-1?(y===0&&x===z?'dead_bush':'air'):y===-1?'sand':'stone',[0,0,0],-64,319),-1);
 assert.equal(detectSandHeight(([,y])=>y>0?'air':y===0?'grass_block':y===-1?'sand':'stone',[0,0,0],-64,319),undefined);
@@ -95,6 +96,19 @@ const transport=await requestJudge({api:'openai_chat',url:'http://localhost',mod
     });
 assert.equal(transport.value.score,80);
 assert.equal(usageFromRecords([transport],null).tokens,30);
+let transportCalls=0;
+const retriedTransport=await requestJudge({api:'openai_chat',url:'http://localhost',model:'test',keyName:'TEST'},
+    'fixed','input',[{data:Buffer.from('mock')}],{key:'test',retryDelayMs:0,fetcher:async()=>{
+        if(++transportCalls===1) throw new TypeError('fetch failed');
+        if(transportCalls===2) return Response.json({}, {status:503});
+        return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify(visual)}}]});
+    }});
+assert.equal(transportCalls,3);
+assert.equal(retriedTransport.transportFailures.length,2);
+assert.deepEqual(retriedTransport.value,visual);
+const designBrief='建筑简述'.repeat(350);
+assert.equal(JSON.parse(extractNativeActions({output:[{type:'function_call',name:'design_blueprint',
+    arguments:JSON.stringify({brief:designBrief})}]},nativeFunctions(['skill'],[]))).args.brief,designBrief);
 assert.deepEqual(playerWarnings([{name:'watcher',position:base,gamemode:3}],[],base,0),[]);
 assert.equal(playerWarnings([{name:'builder',position:base,gamemode:1}],[],base,0).length,1);
 const judgeConfig={api:'openai_chat',url:'http://localhost',model:'test',keyName:'TEST'};
@@ -103,6 +117,20 @@ const pictures=[{id:'view_01',data:Buffer.from('mock')}];
 const completionItem=rating=>({rating,reason:'场景观察记录',evidence_ids:['view_01']});
 const completionResponse=value=>Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify(value)}}],
     usage:{prompt_tokens:10,completion_tokens:20}});
+let partialAestheticsCalls=0;
+const partialAesthetics=await judgeAesthetics(judgeConfig,getTask('T02'),pictures,{
+    key:'mock',measured:{builtBlocks:36},fetcher:async(_url,{body})=>{
+        const payload=JSON.parse(body);
+        assert.match(payload.messages[0].content,/一条方块行或一层基座也属于可评价的形态/);
+        const scene=JSON.parse(payload.messages[1].content[0].text);
+        assert.equal(scene.builtBlocks,36);
+        if (partialAestheticsCalls++===0) return completionResponse({...visual,status:'unknown',score:null});
+        assert.match(scene.correction,/已建部分给出整体数值/);
+        return completionResponse({...visual,score:18});
+    },
+});
+assert.equal(partialAesthetics.value.score,18);
+assert.equal(partialAesthetics.attempts.length,2);
 const completionCalls=[];
 const repairedJudge=await judgeCompletion(judgeConfig,judgeTask,judgeTask.criteria.filter(c=>['S2','S4','F1'].includes(c.id)),pictures,{
     key:'mock',fetcher:async(url,{body})=>{
@@ -122,7 +150,54 @@ const insufficient=await judgeCompletion(judgeConfig,judgeTask,judgeTask.criteri
 });
 assert.equal(insufficient.attempts.length,1);
 assert.equal(insufficient.value.S4.rating,null);
+const statueTask=getTask('T05'),walkId='walk_R1S4';
+const routeEvidence={world:{cells:[{pos:[0,1,0],block:'stone'}]},rules:{
+    group:{min:[-1,1,-1],max:[1,12,1]},worldSignature:'frozen',
+    sculptureGeometry:[{district:1,hasContinuousBase:true,heightAboveGround:12,grounded:true}],
+}};
+const walk={worldSignature:'frozen',checks:{R1S4:1},details:[{id:'R1S4',reached:true,goals:[[0,1,2],[0,1,1]]}]};
+const statueMeasured=completionMeasurements(routeEvidence,walk);
+assert.equal(completionMeasurements(routeEvidence,{...walk,worldSignature:'obsolete'}).walking,undefined);
+const statueCriteria=judgeCompletionItems(statueTask,{},{},statueMeasured);
+assert.equal(statueCriteria.find(item=>item.id==='R1S3').geometry.heightAboveGround,12);
+let statueCalls=0;
+const statueJudge=await judgeCompletion(judgeConfig,statueTask,statueCriteria.filter(item=>item.id==='R1S4'),pictures,{
+    key:'mock',measured:statueMeasured,fetcher:async(url,{body})=>{
+        const request=JSON.parse(JSON.parse(body).messages[1].content[0].text);
+        assert.equal(request.criteria[0].walking.evidenceId,walkId);
+        return completionResponse({R1S4:statueCalls++?{...completionItem(1),evidence_ids:['view_01',walkId]}:completionItem(null)});
+    },
+});
+assert.equal(statueJudge.value.R1S4.rating,1);
+const guardianWalk=completionMeasurements(routeEvidence,{...walk,checks:{F2:1},details:[{...walk.details[0],id:'F2'}]});
+assert.equal(judgeCompletionItems(judgeTask,{},{},guardianWalk).find(item=>item.id==='F2').walking.evidenceId,'walk_F2');
+const terraceWalk=completionMeasurements(routeEvidence,{...walk,checks:{side0:1,side2:1},details:[
+    {...walk.details[0],id:'side0'},{...walk.details[0],id:'side2'},
+]});
+assert.equal(terraceWalk.walking.F1.reached,true);
+assert.equal(terraceWalk.walking.F1.routes.length,2);
 const abstractTask=getTask('T04'), abstractChecks={P1:null,P2:1,P3:1,P4:1};
+const formalWorld={origin:base,cells:[{pos:[0,1,0],block:'stone'},{pos:[1,1,0],block:'sandstone'}]};
+const formalBlueprint=compileBlueprint({shapes:[{kind:'box',min:[0,0,0],max:[1,0,0],block:'stone'}]},[128,-60,128]);
+const formalEvidence=completionMeasurements({world:formalWorld,rules:{
+    group:{min:[-2,1,-2],max:[2,10,2]},siteIntegrity:{evidenceId:'site_P4',siteIntact:true,entryClear:true,hasGroundRoute:true},
+}},null,{version:1,blueprint:formalBlueprint});
+const formalItems=judgeCompletionItems(abstractTask,{},{},formalEvidence);
+assert.equal(formalItems.find(item=>item.id==='P2').formalBlueprint.matched,1);
+assert.equal(formalItems.find(item=>item.id==='P4').siteIntegrity.hasGroundRoute,true);
+const formalRatings=await judgeCompletion(judgeConfig,abstractTask,formalItems.filter(item=>['P2','P4'].includes(item.id)),pictures,{
+    key:'mock',measured:formalEvidence,fetcher:async()=>completionResponse({
+        P2:{...completionItem(1),evidence_ids:['blueprint_P2','site_P4','measured']},P4:{...completionItem(1),evidence_ids:['site_P4']},
+    }),
+});
+assert.deepEqual(Object.keys(formalRatings.value),['P2','P4']);
+assert.deepEqual(formalRatings.value.P2.evidence_ids,['blueprint_P2']);
+const wrongEvidence=await judgeCompletion(judgeConfig,abstractTask,formalItems.filter(item=>item.id==='P2'),pictures,{
+    key:'mock',measured:formalEvidence,fetcher:async()=>completionResponse({
+        P2:{...completionItem(1),evidence_ids:['site_P4','measured']},
+    }),
+});
+assert.equal(wrongEvidence.value.P2,undefined,'an unrelated evidence reference alone cannot justify a rating');
 const measured=completionMeasurements({
     world:{cells:[{pos:[-15,1,0],block:'stone'},{pos:[15,13,12],block:'stone'},
         {pos:[40,30,0],block:'stone'},{pos:[0,0,0],block:'sandstone'}]},
@@ -226,7 +301,7 @@ assert.equal(score(getTask('T01'),addWalking({...largeRules,aesthetics:visual},{
 const parks=PRESETS.map(preset=>compactParkLayout(base,1,preset));
 for(const [index,park] of parks.entries()) {
     const {bounds,slots}=park;
-    const width=park.preset==='competitive'?149:75;
+    const width=75;
     assert.deepEqual([bounds.max[0]-bounds.min[0]+1,bounds.max[2]-bounds.min[2]+1],[width,111]);
     assert(!parks.slice(0,index).some(other=>overlaps(other.bounds,bounds)));
     assert(!overlaps(bounds,compactParkBounds(base,park.preset,2)));
@@ -292,13 +367,11 @@ for(const [index,park] of parks.entries()) {
         const sites=spec.benchmarkSites??[];
         assert(sites.every(({region},n)=>contains(slot.bounds,region.min)&&contains(slot.bounds,region.max)&&
             sites.slice(0,n).every(({region:other})=>!overlaps(region,other))));
-        if (['parallel','swarm'].includes(park.preset)) {
-            assert.equal(groups.length,1);
-            assert.deepEqual(groups,siteLayout({id:slot.taskId,layout:slot.layout},'pipeline'));
-        }
+        assert.equal(groups.length,1);
+        assert.deepEqual(groups,siteLayout({id:slot.taskId,layout:slot.layout},'pipeline'));
         if (park.preset==='swarm') assert.equal(sites.length,1,'the shared lot is delegated to every member');
         if (park.preset==='parallel') assert.equal(spec.benchmarkSites,undefined,'parallel builds one shared design: no per-member sites');
-        if (park.preset==='competitive') assert.equal(sites.length,2);
+        if (park.preset==='competitive') assert.equal(sites.length,1);
     }
 }
 assert.equal(parks[1].bounds.min[0]-parks[0].bounds.max[0]-1,0);
@@ -306,6 +379,10 @@ assert.equal(parks[5].bounds.min[2]-parks[0].bounds.max[2]-1,0);
 const legacyT06={...getTask('T06','parks-v1'),layout:'parks-v1'};
 const compactT06={...getTask('T06'),layout:PARK_LAYOUT_VERSION};
 const compactT02={...getTask('T02'),layout:PARK_LAYOUT_VERSION};
+const oldCompetitive=compactParkLayout(base,1,'competitive','parks-v7');
+assert.equal(oldCompetitive.bounds.max[0]-oldCompetitive.bounds.min[0]+1,149);
+assert.equal(siteLayout({id:'T02',layout:'parks-v7'},'competitive').length,2);
+assert.deepEqual(getTask('T02','parks-v7'),getTask('T02'), 'archived layouts retain their task rubric');
 assert.deepEqual(trialBounds(legacyT06,'pipeline'),{min:[-23,0,-23],max:[23,40,23]});
 assert.deepEqual(trialBounds(compactT06,'pipeline'),{min:[-19,0,-19],max:[19,40,19]});
 assert.deepEqual(siteLayout(compactT02,'pipeline')[0].bounds,{min:[-21,1,-15],max:[21,40,15]});
@@ -337,6 +414,10 @@ assert.equal(getTask('T06','parks-v2').blockLimit,undefined);
 assert.match(getTask('T02','parks-v2').brief,/至少40格.*至少20格/);
 const example=parks[0].slots.find(slot=>slot.taskId==='T06');
 const stone=parks[0].fixedBlocks.find(({pos})=>contains(example.bounds,pos));
+const parkFence=parks[0].operations.flatMap(({commands})=>commands).filter(command=>
+    command.includes('minecraft:cut_sandstone replace minecraft:'));
+assert(parkFence.some(command=>command.endsWith('replace minecraft:cave_air')));
+assert(parkFence.some(command=>command.endsWith('replace minecraft:void_air')));
 const protectedCell={...stone,pos:stone.pos.map((n,i)=>n-example.origin[i])};
 assert.equal(parkBaselineConflict([protectedCell],example.origin,[stone]),undefined);
 assert.match(parkBaselineConflict([],example.origin,[stone]).block,/缺少园区固定方块/);
@@ -426,9 +507,53 @@ assert.doesNotThrow(()=>validateBenchmarkBlueprint(terraced,floorBlock,pyramidSi
 const siteWorld=blueprint=>({...baseline,cells:[...baseline.cells,...blueprint.blocks.map(cell=>({
     ...cell,pos:cell.pos.map((n,i)=>n-base[i]),
 }))]});
-assert.equal(evaluateWorld(compactT02,'pipeline',baseline,siteWorld(beast),0).checks.S1,null);
+const beastWorld=siteWorld(beast);
+const beastRules=evaluateWorld(compactT02,'pipeline',baseline,beastWorld,0);
+assert.equal(beastRules.checks.S1,null);
+const beastMeasured=completionMeasurements({world:beastWorld,rules:beastRules},{
+    worldSignature:beastRules.worldSignature,checks:{E2:1},details:[{id:'E2',reached:true,goals:[[0,1,0]]}],
+});
+const beastRoute=judgeCompletionItems(compactT02,{},beastRules.checks,beastMeasured).find(item=>item.id==='F1');
+const beastSiteCriterion=judgeCompletionItems(compactT02,{},beastRules.checks,beastMeasured).find(item=>item.id==='E1');
+assert.equal(beastSiteCriterion.siteIntegrity.evidenceId,'site_E1');
+assert.equal(beastSiteCriterion.siteIntegrity.siteIntact,Boolean(beastRules.checks.E1));
+const siteJudge=await judgeCompletion(judgeConfig,compactT02,[beastSiteCriterion],pictures,{
+    key:'mock',measured:beastMeasured,fetcher:async()=>completionResponse({
+        E1:{...completionItem(1),evidence_ids:['site_E1']},
+    }),
+});
+assert.equal(siteJudge.value.E1.rating,1);
+assert.equal(beastRoute.routeGeometry.qualifyingRouteFound,false);
+assert.equal(beastRoute.walking,undefined);
+const beastJudge=await judgeCompletion(judgeConfig,compactT02,[beastRoute],pictures,{
+    key:'mock',measured:beastMeasured,fetcher:async(_url,init)=>{
+        const payload=JSON.parse(JSON.parse(init.body).messages.at(-1).content[0].text);
+        assert.equal(payload.measured.walking,undefined);
+        assert.deepEqual(payload.criteria[0].allowedEvidenceIds,['view_01','route_F1']);
+        return completionResponse({F1:{...completionItem(0),evidence_ids:['route_F1']}});
+    },
+});
+assert.equal(beastJudge.value.F1.rating,0);
 assert.equal(evaluateWorld(compactT06,'pipeline',baseline,siteWorld(terraced),0).checks.S1,1);
 assert.equal(evaluateWorld(legacyT06,'pipeline',baseline,siteWorld(terraced),0).checks.S1,0);
+const openPlatform=compileBlueprint({shapes:[
+    {kind:'box',min:[0,0,0],max:[0,8,0],block:'sandstone'},
+    {kind:'box',min:[-2,9,-2],max:[2,9,2],block:'sandstone'},
+]},firstLayer);
+const platformWorld=siteWorld(openPlatform);
+const platformRules=evaluateWorld(compactT06,'pipeline',baseline,platformWorld,0);
+assert.equal(platformRules.checks.S3,0,'a standing platform need not have four independent access paths');
+assert.equal(platformRules.checks.S4,1);
+assert.equal(platformRules.platformGeometry.heightAboveGround,10);
+const platformMeasured=completionMeasurements({world:platformWorld,rules:platformRules});
+const platformItem=judgeCompletionItems(compactT06,{},{},platformMeasured).find(item=>item.id==='S4');
+assert.equal(platformItem.platform.found,true);
+const platformJudge=await judgeCompletion(judgeConfig,compactT06,[platformItem],pictures,{
+    key:'mock',measured:platformMeasured,fetcher:async()=>completionResponse({
+        S4:{...completionItem(1),evidence_ids:['platform_S4']},
+    }),
+});
+assert.equal(platformJudge.value.S4.rating,1);
 const sculpture=z=>compileBlueprint({shapes:[
     {kind:'box',part:'base',min:[-14,0,z-2],max:[14,1,z+2],block:'sandstone'},
 ]},firstLayer);
@@ -450,10 +575,10 @@ assert.doesNotThrow(()=>validateBenchmarkBlueprint(statues(0),floorBlock,statueS
 assert.throws(()=>validateBenchmarkBlueprint(statues(-5),floorBlock,statueSite,firstLayer),
     error=>error.code==='BENCHMARK_OFF_CENTER'&&error.expected.issues.length===1&&
         error.expected.issues[0].offset.join(',')==='-5,0');
-// competitive 是草案竞争：题卡给出两个候选工位；parallel 改为共享蓝图并行施工，不再有独立工位。
+// Competitive 在一个工位比较两份私有草案，Parallel 在同样的工位施工。
 const design=benchmarkSpec('competitive',compactT05,base);
 assert.equal(design.draftCompetition,true);
-assert.equal(design.benchmarkSites.length,2);
+assert.equal(design.benchmarkSites.length,1);
 assert.equal(benchmarkSpec('parallel',compactT05,base).blueprintMode,undefined);
 
 const testTask={...getTask('T03'),layout:PARK_LAYOUT_VERSION};
@@ -490,6 +615,18 @@ for(const block of ['sandstone','quartz_block']) {
         {terracedBase:true,legGap:true,joinedLegs:true,shouldersAndNeck:true});
 }
 const solidGuardian = guardianWorld([{kind:'box',min:[-7,0,-4],max:[7,19,4]}],'quartz_block');
+const litGuardian = guardianWorld(guardianShapes,'sandstone');
+litGuardian.cells.push({pos:[8,10,2],block:'sea_lantern'}, {pos:[8,11,2],block:'sea_lantern'},
+    {pos:[8,12,2],block:'redstone_lamp',properties:{lit:false}});
+const lightingRules = evaluateWorld(testTask,'router',baseline,litGuardian,0);
+assert.equal(lightingRules.checks.S4,null,'adjacent lights still need a visual contour judgment');
+assert.deepEqual(lightingRules.lightGeometry,{
+    evidenceId:'light_S4',count:2,hasAdjacentLights:true,materials:{sea_lantern:2},
+    levels:[{y:10,count:1,minXZ:[8,2],maxXZ:[8,2]},{y:11,count:1,minXZ:[8,2],maxXZ:[8,2]}],
+});
+const measuredLighting = completionMeasurements({world:litGuardian,rules:lightingRules});
+assert.deepEqual(judgeCompletionItems(testTask,{},lightingRules.checks,measuredLighting)
+    .find(item=>item.id==='S4').lighting,lightingRules.lightGeometry);
 const solidRules = evaluateWorld(testTask,'router',baseline,solidGuardian,0);
 assert.equal(solidRules.checks.S1,0,'a plain full-height prism has no stepped base');
 assert.equal(solidRules.checks.S2,0,'quartz cannot substitute for a guardian silhouette');
@@ -503,17 +640,27 @@ assert.throws(()=>validateBenchmarkBlueprint(localPiece,floorBlock,testSite,test
 const outOfLot=compileBlueprint({shapes:[{kind:'point',at:[16,0,0],block:'stone'}]},testOrigin);
 assert.throws(()=>validateBenchmarkBlueprint(outOfLot,floorBlock,testSite,testOrigin,undefined,{partial:true}),err=>err.code==='BENCHMARK_SITE_BOUNDS');
 
-// Benchmark specs: competitive is draft competition (two sites, drafts then selection);
+// Benchmark specs: competitive uses a shared site, independent drafts and winner-only construction;
 // swarm keeps the shared-lot local-blueprint flow with all-member acceptance.
 for (const mode of ['swarm','competitive']) {
-    const spec=benchmarkSpec(mode,testTask,base),runtime=createTeamRuntime({spec});
+    const spec=benchmarkSpec(mode,testTask,base);
+    if (mode==='competitive') spec.blockLimit=1;
+    const runtime=createTeamRuntime({spec});
     try {
         const root=entryAgent(spec),members=Object.keys(spec.agents).filter(name=>name!==root);
         const sessions=Object.fromEntries([root,...members].map(name=>[name,runtime.connect(name)]));
         const runId='shared-work';
         const call=(name,method,args={})=>runtime.request(name,sessions[name],method,{runId,...args});
-        call(root,'open_run',{id:runId,request:'One sculpture',owner:'tester',dimension:'overworld',origin:testOrigin});
-        call(root,'open_run',{id:runId,request:'One sculpture',owner:'tester',dimension:'overworld',origin:testOrigin});
+        const request=mode==='competitive' ? '题'.repeat(4000) : 'One sculpture';
+        call(root,'open_run',{id:runId,request,owner:'tester',dimension:'overworld',origin:testOrigin});
+        call(root,'open_run',{id:runId,request,owner:'tester',dimension:'overworld',origin:testOrigin});
+        if (mode==='competitive') {
+            assert.equal(runtime.snapshot().runs[0].request,request);
+            const text='信'.repeat(4000);
+            call(root,'message',{recipient:members[0],text});
+            assert.equal(call(members[0],'inbox').at(-1).payload.text,text);
+            assert.throws(()=>call(root,'message',{recipient:members[0],text:text+'。'}),/消息 无效/);
+        }
         const token=task=>({taskId:task.id,token:task.token});
         let tasks=[];
         const publish=(index,x,origin=testOrigin)=>{
@@ -528,28 +675,34 @@ for (const mode of ['swarm','competitive']) {
             summary:'verified',evidence:[{partId:'part-1',total:1,remaining:0}]});
         if (mode==='competitive') {
             assert.equal(spec.draftCompetition,true);
-            assert.equal(spec.benchmarkSites.length,2,'competitive uses two candidate sites');
+            assert.equal(spec.benchmarkSites.length,1,'competitive uses the same physical site for both drafts');
             assert.equal(runtime.snapshot().tasks.length,0,'draft competition dispatches nothing by itself');
-            for (const [index,site] of spec.benchmarkSites.entries())
-                call(root,'delegate_site',{recipient:members[index],...site});
+            const [site]=spec.benchmarkSites;
+            for (const name of members) call(root,'delegate_site',{recipient:name,...site});
             tasks=members.map(name=>call(name,'take_task').task);
             assert(tasks.every(task=>task.kind==='blueprint_draft'&&task.status==='running'),'candidates only receive draft tasks');
+            for (const task of tasks) assert.deepEqual(task.site,site);
+            assert.throws(()=>write(members[0],tasks[0],site.origin),/草案阶段没有施工授权/);
             assert.throws(()=>call(root,'finish_run'),/先选定一份草案/);
             assert.throws(()=>call(root,'parallel_drafts',{operation:'select',draftId:tasks[0].id,reason:'early'}),/所有候选/);
             assert.equal(publish(0,0,tasks[0].site.origin).draftSubmitted,true);
             assert.equal(publish(0,0,tasks[0].site.origin).draftSubmitted,true,'draft submission retry stays read-only');
-            assert.equal(publish(1,0,tasks[1].site.origin).draftSubmitted,true);
+            assert(!JSON.stringify(call(members[1],'context',token(tasks[1]))).includes('private-0'));
+            assert.equal(publish(1,1,tasks[1].site.origin).draftSubmitted,true,'each draft has its own allowance');
             assert.throws(()=>call(members[1],'parallel_drafts',{operation:'read'}),/权限/);
             const review=call(root,'parallel_drafts',{operation:'read',draftId:tasks[1].id});
             assert.equal(review.shapes[0].part,'private-1');
             const selected=call(root,'parallel_drafts',{operation:'select',draftId:tasks[1].id,reason:'Best candidate'});
+            assert.throws(()=>call(root,'finish_run'),/施工工单尚未交付/);
             assert.equal(call(root,'parallel_drafts',{operation:'select',draftId:tasks[1].id,reason:'Retry'}).taskId,selected.taskId);
             assert.throws(()=>call(root,'parallel_drafts',{operation:'select',draftId:tasks[0].id,reason:'Switch'}),/锁定/);
             assert.equal(call(members[0],'take_task'),null,'the losing candidate stays idle');
             const winner=call(members[1],'take_task');
             assert.equal(winner.task.kind,'selected_construction');
+            assert.throws(()=>call(root,'finish_run'),/施工工单尚未交付/);
             assert.deepEqual(winner.run.assignment,runtime.benchmarkBlueprints(runId).parallelDrafts[1].assignment);
-            assert.equal(write(members[1],winner.task,tasks[1].site.origin).status,'allowed');
+            assert.deepEqual(winner.task.site,site);
+            assert.equal(write(members[1],winner.task,toWorld([1,0,0],site.origin)).status,'allowed');
             complete(members[1],winner.task);
             assert.equal(call(root,'finish_run').status,'completed');
         } else {
@@ -632,7 +785,7 @@ for (const mode of ['swarm','competitive']) {
                 if (!context.plan.steps.length) action=plan(false);
                 else if (name===root) {
                     const review=context.team.parallelReview;
-                    if (context.team.tasks.length<2) action=tool('delegate_site',{recipient:names[context.team.tasks.length+1],...spec.benchmarkSites[context.team.tasks.length]});
+                    if (context.team.tasks.length<2) action=tool('delegate_site',{recipient:names[context.team.tasks.length+1],...spec.benchmarkSites[0]});
                     else if (review.drafts.length<2 || review.drafts.some(draft=>draft.status!=='completed')) action={action:'wait_for_team',reason:'Waiting for the two drafts'};
                     else if (!review.selection) action=tool('parallel_drafts',{operation:'select',draftId:review.drafts.find(draft=>draft.author===winner).id,reason:'Compare submissions'});
                     else if (context.team.tasks.find(task=>task.id===review.selection.taskId)?.status!=='completed') action={action:'wait_for_team',reason:'Waiting for the selected blueprint'};
@@ -668,6 +821,165 @@ for (const mode of ['swarm','competitive']) {
         clients.forEach(client=>client.close());
         runtime.close();
     }
+}
+
+// Keep Debating's approved proposal attached to the actual dispatch.
+{
+    const spec=benchmarkSpec('debating',testTask,base),runtime=createTeamRuntime({spec});
+    try {
+        const root=entryAgent(spec),runId='debating-votes';
+        const names=Object.keys(spec.agents),members=names.filter(name=>name!==root);
+        const sessions=Object.fromEntries(names.map(name=>[name,runtime.connect(name)]));
+        const call=(name,method,args={})=>runtime.request(name,sessions[name],method,{runId,...args});
+        call(root,'open_run',{id:runId,request:'Discuss one sculpture',owner:'tester',dimension:'overworld',origin:testOrigin});
+        const assignment={version:1,dimension:'overworld',blueprint:compileBlueprint({
+            shapes:[{kind:'point',at:[0,0,0],block:'stone',part:'support'},
+                {kind:'point',at:[0,1,0],block:'stone',part:'supported piece'}],
+        },testOrigin)};
+        call(root,'publish',{previousVersion:0,assignment,design:{origin:testOrigin}});
+        const order={recipient:members[0],key:'approved-part',partIds:['part-2'],blueprintVersion:1,
+            description:'Build the agreed part',success:'One verified block'};
+        call(root,'message',{text:'First proposal'});
+        assert.equal(call(root,'consensus_timeout').status,'timed_out');
+        call(root,'message',{text:'Revised proposal'});
+        assert.throws(()=>call(root,'delegate',order),/尚未取得全体同意/);
+        for (const name of members) call(name,'message',{recipient:root,text:'【同意】'});
+        call(root,'delegate',order);
+        call(root,'message',{text:'Everyone: work has started'});
+        assert.equal(call(root,'consensus_timeout').status,'ignored');
+        const recorded=call(root,'context').consensus;
+        assert.equal(recorded.round,2);
+        assert.deepEqual(recorded.agreed,members);
+        assert.equal(recorded.passed,true);
+        assert.equal(recorded.required,false);
+        call(members[0],'heartbeat',{canAcceptTask:true});
+        const active=call(members[0],'take_task').task;
+        call(members[0],'task_result',{taskId:active.id,token:active.token,status:'blocked',
+            summary:'Missing approved support',supportPositions:[testOrigin]});
+        const [blocked]=call(root,'context').tasks;
+        assert.equal(blocked.status,'blocked');
+        assert.deepEqual(blocked.blockedOnSupport,[{partId:'part-1',pos:testOrigin,block:'stone'}]);
+        call(root,'claim',{partId:'part-1',blueprintVersion:1});
+        call(root,'note_write',{writes:[{pos:testOrigin,block:'air'}]});
+        assert.equal(call(root,'context').tasks[0].status,'blocked');
+        call(root,'note_write',{writes:[{pos:testOrigin,block:'stone'}]});
+        const retry=call(members[0],'take_task').task;
+        assert.equal(retry.id,active.id);
+        assert.deepEqual(retry.partIds,active.partIds);
+    } finally {runtime.close();}
+}
+
+// Polling while peers are deciding opens the normal coordination wait instead of failing the project.
+{
+    const spec=benchmarkSpec('debating',testTask,base),runtime=createTeamRuntime({spec});
+    const root=entryAgent(spec),session=runtime.connect(root);
+    const channel=Object.assign(new EventEmitter(),{connected:true,send({id,method,args},callback){
+        queueMicrotask(()=>{
+            try {channel.emit('message',{type:'team_response',id,result:runtime.request(root,session,method,args)});}
+            catch(error){channel.emit('message',{type:'team_response',id,error:error.message});}
+            callback();
+        });
+    }});
+    const team=createTeamClient({name:root,spec,channel});
+    let decisions=0, afterPeerReply=false;
+    try {
+        const agent=createBuildingLoop({team,peers:team.peers,agentName:root,save:async()=>{},
+            world:{snapshot:()=>({dimension:'overworld',position:testOrigin,gameMode:'creative'}),
+                read:floorBlock.read,benchmarkFinishRequirements:testTask.criteria},
+            model:{async sendRequest(){
+                if (afterPeerReply) return JSON.stringify({action:'wait_for_user',reason:'【等队友】继续等待第二名队友'});
+                return JSON.stringify(decisions++===0 ? {action:'tool',name:'send_message',args:{text:'按题卡协商分工，征求全组表态'}}
+                    : {action:'tool',name:'list_tasks',args:{}});
+            }},
+        });
+        team.attach(agent);
+        const result=await agent.start({request:'Discuss the task',origin:testOrigin,owner:'tester',dimension:'overworld',originLocked:true});
+        assert.equal(result.status,'waiting_user');
+        assert.match(result.reason,/^【等队友】.*arch_2、arch_3/);
+        assert.equal(runtime.snapshot().runs[0].status,'active');
+        assert(decisions<7);
+        const runId=agent.snapshot().teamRunId;
+        const peer=Object.keys(spec.agents).find(name=>name!==root);
+        runtime.request(peer,runtime.connect(peer),'message',{runId,recipient:root,text:'【同意】'});
+        await agent.receiveTeamEvent({id:'partial-consensus-reply',from:peer,runId,kind:'message',payload:{text:'【同意】'}});
+        assert.equal(agent.snapshot().messages.at(-1).role,'user');
+        afterPeerReply=true;
+        const waiting=await agent.resume();
+        assert.equal(waiting.status,'waiting_user');
+        assert.equal(waiting.reason,'【等队友】继续等待第二名队友');
+        assert.equal(agent.snapshot().teamContext.consensus.pending.length,1);
+        assert.equal(runtime.snapshot().runs[0].status,'active');
+    } finally {team.close();runtime.close();}
+}
+
+// A single Builder can access every component and clearance cell in the same assignment.
+{
+    const spec=benchmarkSpec('pipeline',testTask,base),runtime=createTeamRuntime({spec});
+    try {
+        const root=entryAgent(spec),builder=Object.keys(spec.agents).find(name=>spec.agents[name].role==='builder');
+        const session=runtime.connect(root),runId='pipeline-assembly';
+        const call=(method,args={})=>runtime.request(root,session,method,{runId,...args});
+        call('open_run',{id:runId,request:'Build one sculpture',owner:'tester',dimension:'overworld',origin:testOrigin});
+        const order={recipient:builder,key:'sculpture',description:'Build the full blueprint',success:'All parts verified'};
+        assert.throws(()=>call('delegate',order),/先发布完整蓝图/);
+        const shapes=[
+            {kind:'point',at:[0,0,0],block:'stone',part:'body'},
+            {kind:'point',at:[0,1,0],block:'glowstone',part:'light'},
+            {kind:'point',at:[1,0,0],block:'air',part:'opening'},
+        ];
+        call('publish',{previousVersion:0,assignment:{version:1,dimension:'overworld',blueprint:compileBlueprint({shapes},testOrigin)},
+            design:{origin:testOrigin,shapes,summary:'One assembly'}});
+        const released={...order,blueprintVersion:1};
+        assert.throws(()=>call('delegate',{...released,partIds:['part-1']}),/一次委托整份蓝图/);
+        assert.throws(()=>call('delegate',{...released,scope:{positions:[testOrigin]}}),/一次委托整份蓝图/);
+        assert.throws(()=>call('prepare_parallel'),/权限不足|一张完整工单/);
+        assert.equal(runtime.snapshot().tasks.length,0);
+        const assignment=call('delegate',released);
+        assert.deepEqual(assignment.partIds,['part-1','part-2','clearance']);
+        assert.equal(call('delegate',released).taskId,assignment.taskId);
+        assert.throws(()=>call('delegate',{...released,key:'duplicate'}),/已经登记完整工单/);
+    } finally {runtime.close();}
+}
+
+// A Pipeline designer who keeps asking for help can still invoke the real design skill with its existing plan.
+{
+    const spec=benchmarkSpec('pipeline',compactT06,base),runtime=createTeamRuntime({spec});
+    const name=entryAgent(spec),session=runtime.connect(name);
+    const channel=Object.assign(new EventEmitter(),{connected:true,send({id,method,args},callback){
+        queueMicrotask(()=>{
+            try {channel.emit('message',{type:'team_response',id,result:runtime.request(name,session,method,args)});}
+            catch(error){channel.emit('message',{type:'team_response',id,error:error.message});}
+            callback();
+        });
+    }});
+    const team=createTeamClient({name,spec,channel});
+    let decisions=0,designs=0;
+    try {
+        const goal='Design the trial pyramid';
+        const agent=createBuildingLoop({team,agentName:name,save:async()=>{},
+            world:{snapshot:()=>({dimension:'overworld',position:firstLayer,gameMode:'creative'}),
+                read:floorBlock.read,benchmarkFinishRequirements:compactT06.criteria},
+            model:{async sendRequest(turns,instructions,stop,{purpose}){
+                if(purpose==='blueprint') {
+                    designs++;
+                    assert.match(turns[0].content,/Design the trial pyramid/);
+                    return JSON.stringify({summary:'draft',coverage:[{requirementId:'goal',evidence:'one supported block'}],
+                        shapes:[{kind:'point',at:[0,0,0],block:'sandstone'}]});
+                }
+                const context=JSON.parse(turns[0].content);
+                decisions++;
+                return JSON.stringify(!context.plan.steps.length ? {action:'update_plan',
+                    steps:[{id:'design',title:'design',success:'blueprint exists',status:'running'}]} :
+                    context.blueprint ? {action:'wait_for_user',reason:'Blueprint saved'} :
+                    {action:'tool',name:'get_tool_help',args:{name:'design_blueprint'}});
+            }},
+        });
+        team.attach(agent);
+        await agent.start({request:goal,origin:firstLayer,dimension:'overworld',owner:'tester',originLocked:true});
+        assert.equal(designs,1);
+        assert(decisions>=4 && decisions<=8,'the rescue invokes design once before the idle watchdog terminates the trial');
+        assert(agent.snapshot().assignment);
+    } finally {team.close();runtime.close();}
 }
 
 const archivedT01={...compactT01,layout:'parks-v5'};
@@ -725,6 +1037,25 @@ assert.deepEqual(alternatives.suggestions.deferredUnreachable,[row[0]]);
 assert.deepEqual(alternatives.suggestions.actions[0].args.start,[1,0,0]);
 assert.equal(alternatives.suggestions.moreMissingCells,1);
 const originalGoal='建造要求'.repeat(300);
+const longerBriefDraft=await createBlueprintSkill({sendRequest:async(turns)=>{
+    assert.equal(JSON.parse(turns[0].content).request,designBrief);
+    return JSON.stringify({shapes:[{kind:'point',at:[0,0,0],block:'sandstone'}]});
+}})({request:designBrief,origin:[0,1,0]});
+assert.equal(longerBriefDraft.blueprint.blocks.length,1);
+let overlapDraftCalls=0;
+const resolvedOverlaps=await createBlueprintSkill({sendRequest:async(turns)=>{
+    if(overlapDraftCalls++) {
+        const repair=JSON.parse(turns.at(-1).content).blueprintRepair;
+        assert.deepEqual(repair.suggestedEdits.map(edit=>edit.index),[1,2]);
+        return JSON.stringify({edits:repair.suggestedEdits});
+    }
+    return JSON.stringify({shapes:[
+        {kind:'box',min:[0,0,0],max:[2,0,0],block:'sandstone'},
+        {kind:'point',at:[0,0,0],block:'stone'},
+        {kind:'point',at:[2,0,0],block:'stone'},
+    ]});
+}})({request:'repair overlaps',origin:[0,1,0],context:{benchmarkFrame:{taskId:'T06'}}});
+assert.deepEqual(resolvedOverlaps.blueprint.blocks.map(cell=>cell.block),['stone','sandstone','stone']);
 let calls=0;
 const draftModel={sendRequest:async(turns)=>{
     calls++;
@@ -748,12 +1079,49 @@ const localRepair=await createBlueprintSkill({sendRequest:async(turns)=>{
     return JSON.stringify({edits:[{index:1,shapes:[corrected]}]});
 }})({request:'test repair',origin:[0,1,0],context:{benchmarkFrame:{}}});
 assert.deepEqual(localRepair.shapes,[floor,corrected]);
+{
+    const frame={kind:'frame',min:[0,1,0],max:[2,3,2],block:'sandstone',part:'rail'};
+    const correctedFrame={...frame,max:[2,1,2]};
+    const coverage=[{requirementId:'goal',evidence:'地基和边框为连续砂岩。'}];
+    let attempt=0;
+    const fixed=await createBlueprintSkill({async sendRequest(turns){
+        if (++attempt===1) return JSON.stringify({shapes:[floor,frame],coverage:[]});
+        const feedback=JSON.parse(turns.at(-1).content).blueprintRepair;
+        if (attempt===2) {
+            assert.equal(feedback.field,'shapes[1].kind');
+            assert.deepEqual(feedback.expected.max,[2,3,2]);
+            return JSON.stringify({edits:[{index:1,shapes:[correctedFrame]}]});
+        }
+        assert.equal(feedback.field,'coverage');
+        assert.deepEqual(feedback.expected.requirementIds,['goal']);
+        return JSON.stringify({edits:[],coverage});
+    }})({request:'test frame and coverage',origin:[0,1,0],
+        context:{benchmarkFrame:{},requirements:[{id:'goal'}]}});
+    assert.equal(attempt,3);
+    assert.deepEqual(fixed.shapes,[floor,correctedFrame]);
+    assert.deepEqual(fixed.coverage,coverage);
+}
 const overlay=compileBlueprint({shapes:[floor,{kind:'overlay',part:'joint',min:[0,0,0],max:[0,1,0],block:'quartz_block'}]},[0,1,0]);
 assert.deepEqual(overlay.blocks,[{pos:[0,1,0],block:'quartz_block'},{pos:[0,2,0],block:'quartz_block'}]);
 
 const teamCriteria=getTask('T05').criteria;
+{
+    const task=getTask('T05');
+    const items=judgeCompletionItems(task,{}, {R3S4:0}, {
+        sculptureGeometry:[{district:2,heightAboveGround:16}, {district:3,heightAboveGround:0}],
+    });
+    assert.equal(items.find(item=>item.id==='R2S4').geometry,undefined);
+    assert.deepEqual(items.find(item=>item.id==='R3S4').geometry,{
+        district:3,heightAboveGround:0,evidenceId:'district_R3S4',emptyDistrict:true,
+    });
+}
 const reviews=teamCriteria.map(({id},i)=>({requirementId:id,satisfied:i!==0,evidence:'fixture evidence'}));
 assert.deepEqual(validateFinishReview({requirements:[{id:'goal'}]},teamCriteria,reviews),reviews);
+const unbuilt=[{district:3,blocks:0,unloaded:0}];
+assert.throws(()=>validateFinishReview({requirements:[{id:'goal'}]},teamCriteria,reviews,unbuilt),
+    error=>error.code==='FINISH_REVIEW_CONTRADICTED'&&error.expected.contradicted.length===4);
+const honestReviews=reviews.map(review=>review.requirementId.startsWith('R3S') ? {...review,satisfied:false} : review);
+assert.deepEqual(validateFinishReview({requirements:[{id:'goal'}]},teamCriteria,honestReviews,unbuilt),honestReviews);
 assert.throws(()=>validateFinishReview({requirements:[{id:'goal'}]},teamCriteria,reviews.slice(1)),
     error=>error.code==='FINISH_REVIEW_INCOMPLETE'&&error.expected.missing[0]==='R1S1');
 const scaleTask=getTask('T05'), subplot=siteLayout(scaleTask,'parallel')[0].districts[0];
@@ -807,7 +1175,7 @@ try {
                 if (failEmpty && job.taskId==='T02' && !job.previousTrialIds) {
                     const field={origin:job.origin,dimension:'overworld',cells:[]};
                     await saveJson(join(path,'baseline.json'),field);
-                    await saveJson(join(path,'checkpoint.json'),{id:job.id,origin:job.origin,planned:[],pids:[],
+                    await saveJson(join(path,'checkpoint.json'),{id:job.id,origin:job.origin,planned:[{pos:[0,1,0],block:'stone'}],pids:[],
                         worldSignature:worldSignature(field)});
                     return {metrics:{...cost,seconds:1},constructionStatus:'construction_failed'};
                 }
@@ -873,6 +1241,76 @@ try {
     assert.equal(evaluated.status,'completed_with_gaps');
     assert.equal(evaluated.jobs[0].status,'graded_with_gaps');
     assert.match(exportBatch(evaluated,'score-matrix.csv'),/\[77\.5–90\]/);
+
+    const startError='[Benchmark] designer: 启动API检测未通过';
+    const transientError='[Benchmark] builder: 模型服务请求失败（HTTP 503）';
+    let serviceAttempt=0;
+    let startupAttempts=0;
+    const serviceRunner=createBenchmarkRunner({
+        directory,
+        autoRecoverDelayMs:0,
+        driver:{
+            async preflight(){},
+            async run({phase,job,path,resume}){
+                await phase('preparing');
+                if (job.taskId==='T03') {
+                    assert.equal(resume,false,'a startup retry without a checkpoint begins on the same empty plot');
+                    if (startupAttempts++===0) return {paused:true,requeue:true,infrastructureError:transientError,retryableModelService:true};
+                    await phase('running');
+                    return {metrics:{...cost,seconds:1},constructionStatus:'completed'};
+                }
+                const attempt=serviceAttempt++;
+                if (attempt===0) throw new Error(startError);
+                if (attempt===1) throw Object.assign(new Error(startError+'：账户余额不足（HTTP 402）'),{retryableSetup:true});
+                await phase('running');
+                assert.equal(job.error,undefined,'startup and model service errors clear once construction resumes');
+                assert.equal(job.constructionStatus,undefined);
+                if (attempt===2 || attempt===3) {
+                    assert.equal(resume,attempt===3);
+                    await saveJson(join(path,'checkpoint.json'),{id:job.id});
+                    return {paused:true,infrastructureError:transientError,retryableModelService:true};
+                }
+                assert.equal(resume,true);
+                return {metrics:{...cost,seconds:1},constructionStatus:'completed'};
+            },
+            async judge({job}){return {judgment:{noArtifact:true,checks:{}},task:getTask(job.taskId)};},
+        },
+    });
+    const serviceBatch=await serviceRunner.start({...input,tasks:['T02'],presets:['pipeline']});
+    for (const status of ['infrastructure_error','queued','paused_trial']) {
+        while (serviceRunner.running()) await new Promise(resolve=>setTimeout(resolve,5));
+        const saved=await serviceRunner.get(serviceBatch.id);
+        assert.equal(saved.status,'paused');
+        assert.equal(saved.jobs[0].status,status);
+        assert.equal(saved.jobs[0].id,serviceBatch.jobs[0].id);
+        if (status==='paused_trial') {
+            assert.equal(saved.jobs[0].error,transientError);
+            assert.equal(saved.jobs[0].autoRecoveredModelService,true,'a second outage requires explicit resume');
+            await assert.rejects(readFile(join(directory,saved.id,saved.jobs[0].id,'submission.json')),{code:'ENOENT'});
+        }
+        await serviceRunner.resume(saved.id);
+    }
+    while (serviceRunner.running()) await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal((await serviceRunner.get(serviceBatch.id)).jobs[0].status,'completed');
+    const startupBatch=await serviceRunner.start({...input,tasks:['T03'],presets:['pipeline']});
+    while (serviceRunner.running()) await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal(startupAttempts,2);
+    const startupResult=(await serviceRunner.get(startupBatch.id)).jobs[0];
+    assert.equal(startupResult.id,startupBatch.jobs[0].id);
+    assert.equal(startupResult.status,'completed');
+    assert.equal(startupResult.autoRecoveredModelService,true);
+
+    useScoreRange=false;
+    const oldLedger=await readFile(join(directory,'plot-allocation.json'),'utf8');
+    const priorVisits=visits.length;
+    const reused=await runner.start({...input,decoratePark:true,tasks:['T01'],presets:['debating'],reuseMatrixFrom:started.id});
+    while (runner.running()) await new Promise(resolve=>setTimeout(resolve,5));
+    assert.deepEqual(reused.matrixOrigin,batch.matrixOrigin);
+    assert.deepEqual(reused.jobs[0].origin,compactPlot(batch.matrixOrigin,'T01','debating',1).origin);
+    assert.deepEqual(visits.slice(priorVisits),['debating']);
+    assert.equal(await readFile(join(directory,'plot-allocation.json'),'utf8'),oldLedger);
+    await assert.rejects(runner.start({...input,decoratePark:true,tasks:['T01'],presets:['debating'],
+        reuseMatrixFrom:started.id}),/已有测试记录/);
 } finally {
     await rm(directory,{recursive:true,force:true});
 }
