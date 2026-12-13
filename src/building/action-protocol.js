@@ -11,7 +11,7 @@ const array = (items, maxItems = 128) => ({ type: 'array', items, maxItems });
 const region = object({ min: vector, max: vector }, ['min', 'max']);
 const paging = { offset: { ...integer, minimum: 0 }, limit: { ...integer, minimum: 1, maximum: 128 } };
 const coordinateSpace = { enum: ['world', 'blueprint'] };
-const placement = { block: string, coordinateSpace, preview: { type: 'boolean' }, partId: string,
+const placement = { failurePolicy: { enum: ['stop', 'continue'] }, block: string, coordinateSpace, preview: { type: 'boolean' }, partId: string,
     assignmentVersion: { ...integer, minimum: 1 } };
 const removal = { expectedBlock: string, coordinateSpace, partId: string, assignmentVersion: { ...integer, minimum: 1 } };
 const row = { start: vector, end: vector };

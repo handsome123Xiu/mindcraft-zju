@@ -22,6 +22,24 @@ function fixture(overrides = {}) {
     return { world, blocks, placed, run };
 }
 
+// Continuing is opt-in and operates within one primitive only.
+{
+    const args = { start:[0,0,0], end:[4,0,0], block:'stone', failurePolicy:'continue' };
+    const f = fixture();
+    f.blocks.set('1,0,0','dirt');
+    const place = f.world.place;
+    f.world.place = cell => cell.pos[0] === 2 ? 'entity_in_way' : place(cell);
+    const result = await f.run('place_row', args);
+    assert.deepEqual(f.placed, [[0,0,0],[3,0,0],[4,0,0]]);
+    assert.equal(result.status, 'blocked');
+    assert.equal(f.blocks.get('1,0,0'), 'dirt');
+    assert.deepEqual(result.failureSummary.reasons, { occupied:1, entity_in_way:1 });
+    assert.equal(result.failureSummary.partial, true);
+    const denied = fixture({ place() { throw new Error('lease expired'); } });
+    assert.equal((await denied.run('place_row', args)).attempts, 1);
+    assert.throws(() => compilePlacement('place_row', {...args, failurePolicy:'retry'}));
+}
+
 // Inclusive reversed rows, exact coordinates, idempotent retries and vertical support.
 {
     const f = fixture();
@@ -92,19 +110,15 @@ for (const actual of ['glass', null]) {
     assert.equal(writes, 0);
 }
 
-// A failed block is tried once; later cells wait for the agent's next decision.
+// An enclosure warning leaves the explicitly selected order intact.
 {
     const f=fixture();
     const exterior=[0,0,0],interior=[1,0,0];
     for(const pos of [[2,0,0],[1,1,0],[1,0,-1],[1,0,1]]) f.blocks.set(pos.join(','),'stone');
-    f.world.enclosedByPlacement=pos=>enclosedByPlacement(pos,f.world.read,
-        target=>target.join(',')===interior.join(','));
-    const blocked=await f.run('place_block',{position:exterior,block:'stone'});
-    assert.equal(blocked.attempts,0);
-    assert.equal(blocked.differences[0].reason,'would_enclose_target');
-    assert.deepEqual(blocked.differences[0].trapped,interior);
-    assert.equal((await f.run('place_row',{start:exterior,end:interior,block:'stone'})).status,'completed');
-    assert.deepEqual(f.placed,[interior,exterior]);
+    assert.deepEqual(enclosedByPlacement(exterior, f.world.read,
+        target=>target.join(',')===interior.join(',')), interior);
+    assert.equal((await f.run('place_block',{position:exterior,block:'stone'})).status,'completed');
+    assert.deepEqual(f.placed,[exterior]);
 }
 
 {

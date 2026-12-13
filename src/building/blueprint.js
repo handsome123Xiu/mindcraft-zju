@@ -1,4 +1,4 @@
-import { MATERIALS, KNOWN_MATERIALS, assertMaterial } from './materials.js';
+import { MATERIALS, KNOWN_MATERIALS, verticalPair, supportedState, assertMaterial } from './materials.js';
 export { MATERIALS, GRAVITY_MATERIALS } from './materials.js';
 const MAX_SPAN = 256;
 const MAX_VOLUME = 2000000;
@@ -81,8 +81,8 @@ export function compileBlueprint(spec, origin, availableMaterials = MATERIALS) {
             replace: ['kind', 'min', 'max', 'from', 'block'], overlay: ['kind', 'min', 'max', 'block'],
             opening: ['kind', 'min', 'max'] };
         if (Object.hasOwn(fields, kind)) {
-            const unsupported = Object.keys(shape).filter(key => key !== 'part' && !fields[kind].includes(key));
-            if (unsupported.length) throw shapeError(index, unsupported[0], '蓝图形状未知字段 ' + unsupported.join(',') + '；当前不支持方块朝向、状态、隐式 hollow 或其他扩展字段',
+            const unsupported = Object.keys(shape).filter(key => key !== 'part' && !(key === 'state' && kind !== 'opening') && !fields[kind].includes(key));
+            if (unsupported.length) throw shapeError(index, unsupported[0], '蓝图形状未知字段 ' + unsupported.join(',') + '；请通过 state 指定支持的方块属性，不支持隐式 hollow 或其他扩展字段',
                 { unknownFields: unsupported });
         }
         if (kind === 'opening') {
@@ -94,6 +94,13 @@ export function compileBlueprint(spec, origin, availableMaterials = MATERIALS) {
         }
         try {assertMaterial(shape?.block, availableMaterials);}
         catch(error){materialIssues.set(index,shapeError(index,'block',error.message));continue;}
+        if (shape.state !== undefined) {
+            const allowed = supportedState(shape.block);
+            if (!shape.state || typeof shape.state !== 'object' || Array.isArray(shape.state) ||
+                !Object.keys(shape.state).length || Object.entries(shape.state).some(([key,value]) =>
+                    !Object.hasOwn(allowed,key) || !allowed[key].includes(value)))
+                throw shapeError(index, 'state', '不支持该方块状态', { allowed });
+        }
         if (shape.part != null && (typeof shape.part !== 'string' || !shape.part.trim() || shape.part.length > 80)) throw new Error('part 必须为 1–80 字的部件名称');
         const title = shape.part?.trim() ?? `形状 ${index + 1} (${kind})`;
         currentTitle=title;
@@ -143,7 +150,20 @@ export function compileBlueprint(spec, origin, availableMaterials = MATERIALS) {
         }
     }
     const solids = [...local.values()].filter(cell => cell.block !== 'air');
-    const blocks = solids.map(({ pos, block }) => ({ pos: pos.map((n, i) => n + base[i]), block }));
+    // Check final geometry after overlays and openings. Each vertical run
+    // must consist of complete pairs. Beds need a same-material neighbor.
+    for (const { pos: [x,y,z], block, index } of solids) {
+        const same = (a,b,c) => local.get([a,b,c].join(','))?.block === block;
+        if (verticalPair(block) && !same(x,y-1,z)) {
+            let count = 1;
+            while (same(x,y+count,z)) count++;
+            if (count % 2) throw shapeError(index, 'block', block + ' 需要成对的上下两格', { position:[x,y,z], block });
+        }
+        if (block.endsWith('_bed') && !same(x+1,y,z) && !same(x-1,y,z) && !same(x,y,z+1) && !same(x,y,z-1))
+            throw shapeError(index, 'block', block + ' 需要同色水平相邻两格', { position:[x,y,z], block });
+    }
+    const blocks = solids.map(({ pos, block, index }) => ({ pos: pos.map((n, i) => n + base[i]), block,
+        ...(spec.shapes[index].state && { state: { ...spec.shapes[index].state } }) }));
     if (!blocks.length) throw new Error('蓝图没有待建方块');
     const min = [...blocks[0].pos];
     const max = [...min];
@@ -190,7 +210,7 @@ export function prepareAssignment(assignment) {
             if (!includes(whole, pos) || blockByPosition.has(key) || airKeys.has(key)) throw new Error('蓝图空位越界、重复或与实体冲突');
             airKeys.add(key);
         }
-        expected = [...blueprint.blocks.map(cell => ({ pos: [...cell.pos], block: cell.block })),
+        expected = [...blueprint.blocks.map(cell => ({ pos: [...cell.pos], block: cell.block, ...(cell.state && { state: cell.state }) })),
             ...blueprint.clearance.map(pos => ({ pos: [...pos], block: 'air' }))].filter(cell => includes(region, cell.pos));
     } else {
         // Saved assignments keep their original verification contract.

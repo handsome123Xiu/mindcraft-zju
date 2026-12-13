@@ -30,6 +30,8 @@ export function compilePlacement(name, args) {
     if (!PLACEMENT_ACTIONS.includes(name)) throw new Error('未知放置动作：' + name);
     if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('放置参数必须为对象');
     assertMaterial(args.block);
+    const failurePolicy = args.failurePolicy ?? 'stop';
+    if (!['stop', 'continue'].includes(failurePolicy)) throw new Error('failurePolicy must be stop or continue');
     let region;
     let positions;
     if (name === 'place_block') {
@@ -73,11 +75,27 @@ export function compilePlacement(name, args) {
     }
     // Prefer lower attachment points; gravity materials are prohibited.
     positions.sort((a, b) => a[1] - b[1]);
-    return { name, region, cells: positions.map(pos => ({ pos, block: args.block })) };
+    return { name, region, failurePolicy, cells: positions.map(pos => ({ pos, block: args.block })) };
 }
 
-// Execute only the supplied primitive. Stop at the first unsuccessful placement;
-// observation, retry, repair and selecting the next primitive belong to the agent.
+// Continue only past known local obstacles. Authorization, cancellation,
+// unloaded terrain and unexpected adapter failures stop the entire action.
+const localFailures = new Set(['entity_in_way', 'occupied', 'unreachable', 'missing_reference',
+    'changed_during_placement', 'placement_rejected']);
+
+function summarizePlacement(primitive, result) {
+    const reasons = {};
+    for (const cell of result.differences) {
+        const key = cell.reason;
+        reasons[key] = (reasons[key] ?? 0) + 1;
+    }
+    const success = !result.differences.length;
+    return { action: primitive.name, region: primitive.region, ...result,
+        failurePolicy: primitive.failurePolicy, status: success ? 'completed' : 'blocked',
+        ...(success ? {} : { failureSummary: { reasons, remaining: result.differences.length,
+            partial: result.verified > 0, attempts: result.attempts } }) };
+}
+
 export async function executePlacement(primitive, world, { dimension, signal, onProgress } = {}) {
     signal?.throwIfAborted();
     for (const cell of primitive.cells) assertMaterial(cell.block);
@@ -85,34 +103,27 @@ export async function executePlacement(primitive, world, { dimension, signal, on
     signal?.throwIfAborted();
     let attempts = 0;
     const initial = inspectCells(primitive.cells, world);
-    const describe = result => ({ action: primitive.name, region: primitive.region, ...result,
-        status: result.differences.length ? 'blocked' : 'completed' });
-    if (initial.differences.some(cell => cell.reason !== 'missing')) return describe(initial);
-    let failed;
-    const pending = primitive.cells.filter(cell => world.read(cell.pos) !== cell.block);
-    let verified = primitive.cells.length - pending.length;
+    const continuing = primitive.failurePolicy === 'continue';
+    if (initial.differences.some(c => c.reason !== 'missing' && !(continuing && c.reason === 'occupied')))
+        return summarizePlacement(primitive, initial);
+    const failures = new Map();
+    const pending = initial.differences.filter(c => c.reason === 'missing').map(({actual, reason, ...cell}) => cell);
+    let verified = initial.verified;
     let reportedAt = Date.now();
     if (pending.length) await onProgress?.({ attempts, verified, total: primitive.cells.length });
     while (pending.length) {
         signal?.throwIfAborted();
         // Pick an attachable cell inside THIS primitive only. This permits an
         // overhang to grow outward from its supported middle, without scaffolds.
-        let closing, unfinishedFloor;
         const index = pending.findIndex(cell => {
             if (world.read(cell.pos) === cell.block) return true;
-            const below = world.pendingFloor?.(cell.pos);
-            if (below) {
-                unfinishedFloor ??= { pos: cell.pos, reason: 'lower_cell_pending', support: below };
-                return false;
-            }
-            if (attachmentFailure(cell,world)) return false;
-            const trapped = world.enclosedByPlacement?.(cell.pos);
-            if (!trapped) return true;
-            closing ??= {pos:cell.pos,reason:'would_enclose_target',trapped};
-            return false;
+            return !attachmentFailure(cell, world);
         });
         if (index < 0) {
-            failed = unfinishedFloor ?? closing ?? { pos: pending[0].pos, reason: attachmentFailure(pending[0], world) };
+            for (const cell of pending) {
+                failures.set(cell.pos.join(','), { reason: attachmentFailure(cell, world) });
+                if (!continuing) break;
+            }
             break;
         }
         const [cell] = pending.splice(index, 1);
@@ -121,16 +132,18 @@ export async function executePlacement(primitive, world, { dimension, signal, on
             continue;
         }
         attempts++;
-        let reason;
+        let reason, detail;
         try { reason = await world.place(cell, signal); }
         catch (error) {
             signal?.throwIfAborted();
             reason = 'placement_error';
-            failed = { pos: cell.pos, reason, detail: error.message };
+            detail = error.message;
         }
         signal?.throwIfAborted();
-        if (world.read(cell.pos) !== cell.block) {
-            failed ??= { pos: cell.pos, reason: ['placed', 'already_present', null, undefined].includes(reason) ? 'placement_unconfirmed' : reason };
+        if (world.read(cell.pos) !== cell.block || reason === 'multiblock_unconfirmed') {
+            if (['placed', 'already_present', null, undefined].includes(reason)) reason = 'placement_unconfirmed';
+            failures.set(cell.pos.join(','), { reason, ...(detail ? { detail } : {}) });
+            if (continuing && localFailures.has(reason)) continue;
             break;
         }
         verified++;
@@ -138,21 +151,25 @@ export async function executePlacement(primitive, world, { dimension, signal, on
             reportedAt = Date.now();
             await onProgress({ attempts, verified, total: primitive.cells.length });
         }
-        failed = null;
     }
     const result = inspectCells(primitive.cells, world, attempts);
+    for (const [key, failure] of failures) {
+        if (failure.reason !== 'multiblock_unconfirmed') continue;
+        const cell = primitive.cells.find(item => item.pos.join(',') === key);
+        if (world.read(cell.pos) === cell.block) {
+            result.verified--;
+            result.differences.push({ ...cell, actual: cell.block, reason: 'multiblock_unconfirmed' });
+        }
+    }
     for (const cell of result.differences) {
-        if (cell.reason !== 'missing') continue;
-        if (failed && cell.pos.every((n, i) => n === failed.pos[i])) {
-            cell.reason = failed.reason;
-            if (failed.detail) cell.detail = failed.detail;
-            if (failed.trapped) cell.trapped = failed.trapped;
-            if (failed.support) cell.support = failed.support;
-            if (failed.reason === 'entity_in_way') {
+        const failure = failures.get(cell.pos.join(','));
+        if (failure) {
+            Object.assign(cell, failure);
+            if (failure.reason === 'entity_in_way') {
                 cell.blockers = world.blockingEntities?.(cell.pos) ?? [];
                 cell.recovery = 'Move yourself clear, or ask the named player/teammate to move; then inspect and retry. Do not repeatedly redesign or poll unchanged cells.';
             }
-        } else if (failed) cell.reason = 'not_attempted';
+        } else if (cell.reason === 'missing' && failures.size) cell.reason = 'not_attempted';
     }
-    return describe(result);
+    return summarizePlacement(primitive, result);
 }

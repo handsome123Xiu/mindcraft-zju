@@ -102,7 +102,6 @@ export async function startBuildingAgent() {
                 world.validateBlueprint = (blueprint, origin, region, options) => validateBenchmarkBlueprint(blueprint, world, trialSite, origin, region, options);
                 world.benchmarkDesignFrame = (origin, region) => benchmarkDesignFrame(trialSite, origin, region);
                 world.benchmarkFinishRequirements = trialSite.task?.criteria;
-                if (trialSite.preset === 'parallel') world.benchmarkParallel = true;
                 if (trialSite.taskId === 'T05' && trialSite.preset === 'debating') {
                     const { siteLayout, toWorld } = await import('../../benchmark/tasks.js');
                     world.benchmarkReviewDistricts = siteLayout(trialSite.task,trialSite.preset)[0].districts.map(({min,max})=>({

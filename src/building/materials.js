@@ -44,9 +44,16 @@ export function materialSummary(names) {
         policy: 'All registry blocks with an obtainable block item. Gravity/falling and special-placement blocks (cake, doors, beds) are allowed but carry placement notes; on failure analyze the note and substitute an equivalent block yourself before reporting upward.',
         commonExamples: COMMON_MATERIALS.filter(name => names.includes(name)),
         lookup: 'list_materials',
-        statePlacement: 'Default game placement state; exact facing/half/axis is not currently selectable. Doors/tall plants need two planned vertical cells; beds need two planned horizontal cells. Special blocks like cake may be rejected by the game via the adapter; switch to an equivalent block when that happens.' };
+        statePlacement: 'Default game placement state; optional blueprint state for stairs (facing/half), slabs (type), logs (axis). Doors/tall plants need two planned vertical cells; beds need two planned horizontal cells. Special blocks like cake may be rejected by the game via the adapter; switch to an equivalent block when that happens.' };
+}
+
+export function supportedState(block) {
+    if (block.endsWith('_stairs')) return { facing: ['north','south','east','west'], half: ['top','bottom'] };
+    if (block.endsWith('_slab')) return { type: ['top','bottom'] };
+    if (block.endsWith('_log')) return { axis: ['x','y','z'] };
+    return {};
 }
 
 export function verticalPair(name) {
-    return name.endsWith('_door') || ['sunflower', 'lilac', 'rose_bush', 'peony', 'tall_grass', 'large_fern', 'pitcher_plant'].includes(name);
+    return name.endsWith('_door') || ['sunflower', 'lilac', 'rose_bush', 'peony', 'tall_grass', 'large_fern', 'pitcher_plant', 'small_dripleaf'].includes(name);
 }

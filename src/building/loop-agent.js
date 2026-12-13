@@ -640,8 +640,8 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             output = result;
                         }
                         if (current.action === 'finish') {
-                            // 判断式验收：机器差异只是证据，不再阻断提交；是否结束由验收者判断。
-                            // 单人任务（无团队）保持原有严格闸门，行为零变化。
+                            // Benchmark submission retains evidence even for unfinished work.
+                            const benchmark = Boolean(world.benchmarkFinishRequirements);
                             const gate = team?.spec() ? roleOf(team.spec(), team.self).finishGate : false;
                             if (job.teamTask && !gate) throw new Error('请用 complete_task 完成自己的委托部件');
                             if (team?.spec() && !gate) throw new Error('缺少全局验收权限，请向团队入口汇报完成情况');
@@ -649,7 +649,7 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                             const handoff = Boolean(job.teamContext?.handoff);
                             if (handoff && job.teamTask) throw new Error('接力成员用 complete_task 交付本棒，入口负责整体验收');
                             const inspection = tools.inspect({project:judged});
-                            if (!judged) {
+                            if (!judged && !benchmark) {
                                 if (inspection.differences.length) throw Object.assign(
                                     new Error('现场验收尚未通过：' + JSON.stringify(compactResult(inspection))),
                                     { code: 'SITE_DIFFERENCES', recovery: 'Read differences: missing cells -> place via inspect_part suggestions; occupied/wrong-material cells -> dig_block(expectedBlock=observed) then place. Re-run inspect_build before finishing.' });
@@ -657,20 +657,20 @@ export function createBuildingLoop({ world, model, save, sendMessage, peers = nu
                                     new Error('部件验收尚未全部通过，请查看施工清单'),
                                     { code: 'PARTS_UNVERIFIED', recovery: 'get_build_checklist -> inspect_part(nextPartId) -> execute suggestions; every part reaches verified before finish.' });
                             }
-                            if ((!judged || handoff || roleOf(team.spec(), team.self).name === 'router') &&
+                            if (!benchmark && (!judged || handoff || roleOf(team.spec(), team.self).name === 'router') &&
                                 (!job.plan.steps.length || job.plan.steps.some(step => step.status !== 'done'))) throw Object.assign(
                                     new Error('整体计划仍有未完成步骤：' + job.plan.steps.filter(step => step.status !== 'done').map(step => step.id).join(', ')),
                                     { code: 'PLAN_INCOMPLETE', recovery: 'Steps with observed evidence should be marked done via update_plan {patch:true, steps:[{id, status:"done", evidence:"observed fact"}]}; genuinely unfinished steps need construction or inspection first.' });
                             const review = validateFinishReview(job.plan,world.benchmarkFinishRequirements,current.requirementReview,inspection.site?.districts);
-                            if (handoff && (!inspection.blueprint || inspection.blueprint.differenceCount || inspection.site?.unloaded ||
-                                review.some(item => !item.satisfied))) {
+                            if (handoff && (!inspection.blueprint || (!benchmark && (inspection.blueprint.differenceCount ||
+                                inspection.site?.unloaded || review.some(item => !item.satisfied))))) {
                                 throw new Error('接力整体验收尚有缺项：核查汇总蓝图差异和现场对原始要求的覆盖，再安排补建');
                             }
                             const summary = requiredText(current.summary, '完成说明');
                             const finishResult = team?.runtime ? await team.finish(job, { summary,
                                 ...(handoff ? { verifiedVersion: inspection.blueprint.version } : {}) }) : null;
                             result = { ...inspection, status: 'completed', summary,
-                                structuralVerification: judged ? 'machine_reported' : 'machine_verified',
+                                structuralVerification: judged || benchmark ? 'machine_reported' : 'machine_verified',
                                 semanticVerification: 'model_reported', requirementReview: review,
                                 ...(finishResult?.status === 'finish_pending' ? { teamFinish: finishResult } : {}) };
                             output = result;

@@ -13,9 +13,10 @@ const placeRow = (start, end) => ({ action: 'tool', name: 'place_row', args: { s
 const inspect = { action: 'tool', name: 'inspect_build', args: {} };
 const finish = { action: 'finish', summary: '平台已完成', requirementReview: [{ requirementId: 'goal', satisfied: true, evidence: '三个坐标均为 stone' }] };
 
-function harness(script, { blocks = new Map(), read } = {}) {
+function harness(script, { blocks = new Map(), read, benchmarkFinishRequirements } = {}) {
     const reports = [], calls = [];
     const world = { snapshot: () => ({ dimension: 'overworld', position: [0, 0, 2], gameMode: 'creative' }),
+        benchmarkFinishRequirements,
         read: read ?? (pos => blocks.get(pos.join(',')) ?? (pos[1] < 0 ? 'stone' : 'air')),
         async prepare() {}, async digBlock(pos) { blocks.set(pos.join(','), 'air'); return 'removed'; },
         async place(cell) { blocks.set(cell.pos.join(','), cell.block); return 'placed'; } };
@@ -32,7 +33,21 @@ function harness(script, { blocks = new Map(), read } = {}) {
         item.data.name === name).map(item => item.data.output).filter(output => output.status === 'error') };
 }
 
-// 1. 现场与蓝图有差异：finish 被第一道闸拒绝；补齐并重新核验后才通过，结论是"机器核验"。
+// Benchmark submissions retain the model's negative review and observed differences.
+{
+    const partial = { ...finish, summary: '缺最后一格', requirementReview: [
+        { requirementId: 'goal', satisfied: false, evidence: '缺最后一格' }
+    ] };
+    const h = harness([plan(), skill, geometry(), placeRow(0, 1), partial],
+        { benchmarkFinishRequirements: [{ id: 'goal', text: '三格平台' }] });
+    const result = await h.agent.start(task);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.structuralVerification, 'machine_reported');
+    assert.equal(result.requirementReview[0].satisfied, false);
+    assert.equal(result.differences.length, 1);
+}
+
+// Ordinary Solo retains strict site verification.
 {
     const h = harness([plan(), skill, geometry(), placeRow(0, 1), finish,
         { action: 'tool', name: 'place_block', args: { position: [2, 0, 0], block: 'stone' } }, inspect, plan(true), finish]);

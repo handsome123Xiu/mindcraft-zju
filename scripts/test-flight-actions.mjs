@@ -298,7 +298,7 @@ function fixture(options = {}) {
         assert.equal(Math.abs(bed.bot.entity.yaw), Math.PI, 'head is placed toward the reserved south cell');
         const target = reference.position.plus(face);
         bed.blocks.set([target.x, target.y, target.z].join(','), 'red_bed');
-        bed.blocks.set([target.x, target.y, target.z + 1].join(','), 'red_bed');
+        setTimeout(() => bed.blocks.set([target.x, target.y, target.z + 1].join(','), 'red_bed'), 30);
     };
     const bedWorld = createMineflayerWorld(bed.bot, { flightOptions: { wait: bed.wait } });
     const bedJob = { ...job, placed: {}, removed: {}, assignment: { version: 1, dimension: 'overworld', blueprint: compileBlueprint({

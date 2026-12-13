@@ -1,7 +1,8 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import pathfinderModule from 'mineflayer-pathfinder';
 import vec3 from 'vec3';
 import { coordinates } from './blueprint.js';
-import { materialNames, assertMaterial, verticalPair } from './materials.js';
+import { materialNames, assertMaterial, verticalPair, supportedState } from './materials.js';
 import { installCreativeItemAdapter } from '../agent/library/creative_items.js';
 import { createBlockActions } from './block-actions.js';
 import { createFlightActions } from './flight-actions.js';
@@ -17,6 +18,18 @@ export const isSpectator = ({gamemode} = {}) => gamemode === 3 || gamemode === '
 
 export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions = {}, onNavigation = () => {} } = {}) {
     const materials = materialNames(bot.registry);
+    const placementGoal = (target, block, state) => {
+        const floor = verticalPair(block) || block.endsWith('_bed') ||
+            ['torch', 'soul_torch', 'redstone_torch'].includes(block);
+        const half = state?.type ?? state?.half;
+        const faces = [BELOW, new Vec3(0,1,0), new Vec3(1,0,0), new Vec3(-1,0,0),
+            new Vec3(0,0,1), new Vec3(0,0,-1)].filter(dir => {
+            if (floor) return dir.y === -1;
+            if (state?.axis) return Math.abs(dir[state.axis]) === 1;
+            return !half || dir.y !== (half === 'top' ? -1 : 1);
+        });
+        return new GoalPlaceBlock(target, bot.world, { range: 4.25, faces, half });
+    };
     installCreativeItemAdapter(bot);
     const movements = new Movements(bot);
     movements.canDig = false;
@@ -153,6 +166,7 @@ export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions
 
     return {
         read,
+        readState: pos => bot.blockAt(new Vec3(...pos))?.getProperties?.(),
         canReferenceMaterial: name => bot.registry.blocksByName[name]?.boundingBox === 'block',
         blockingEntities: pos => blockingEntities(new Vec3(...pos)).slice(0, 8).map(entity => ({
             name: entity.username ?? entity.name ?? entity.type, self: entity === bot.entity,
@@ -163,11 +177,11 @@ export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions
             return { name, displayName: bot.registry.blocksByName[name]?.displayName,
                 placement: verticalPair(name) ? 'two_vertical_cells' : name.endsWith('_bed') ? 'two_horizontal_cells' : 'default_game_state',
                 stateFields: bot.registry.blocksByName[name]?.states?.map(state => state.name) ?? [],
-                exactStateSelection: false };
+                exactStateSelection: Object.keys(supportedState(name)).length > 0, supportedState: supportedState(name) };
         },
-        attachmentFailure({ pos, block }) {
+        attachmentFailure({ pos, block, state }) {
             const target = new Vec3(...pos);
-            return new GoalPlaceBlock(target, bot.world, { range: 4.25 }).facesPos.length ? null : 'missing_reference';
+            return placementGoal(target, block, state).facesPos.length ? null : 'missing_reference';
         },
         moveTo,
         flyTo: (position, signal) => fly(position, signal),
@@ -200,7 +214,7 @@ export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions
             const [x, y, z] = region.min;
             if (!bot.blockAt(new Vec3(x, y, z))) await move(new GoalNear(x, y, z, 4), signal);
         },
-        async place({ pos, block: material, expectedAt, authorize }, signal) {
+        async place({ pos, block: material, state, expectedAt, authorize }, signal) {
             signal?.throwIfAborted();
             assertCreative();
             assertMaterial(material, materials);
@@ -220,8 +234,7 @@ export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions
                 extra = pos.map((n, i) => n + bedDirection[i]);
             }
             if (extra && (expectedAt?.(extra) !== material || read(extra) !== 'air')) return 'multiblock_blueprint_required';
-            const floorPlacement = !!extra || ['torch', 'soul_torch', 'redstone_torch'].includes(material);
-            const goal = new GoalPlaceBlock(target, bot.world, { range: 4.25, ...(floorPlacement ? { faces: [BELOW] } : {}) });
+            const goal = placementGoal(target, material, state);
             if (!goal.facesPos.length) return 'missing_reference';
             const initialFace = await findPlacementFace(target, goal, signal);
             if (!initialFace) return obstructed(target) ? 'entity_in_way' : 'unreachable';
@@ -238,6 +251,7 @@ export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions
             await authorize?.(extra ? [pos, extra] : [pos]);
             signal?.throwIfAborted();
             if (read(pos) !== 'air' || (extra && read(extra) !== 'air')) return 'changed_during_placement';
+            let rejected = false;
             const wasSneaking = bot.controlState?.sneak ?? false;
             try {
                 bot.setControlState?.('sneak', true);
@@ -246,14 +260,31 @@ export function createMineflayerWorld(bot, { flightOptions = {}, movementOptions
                     await bot.look(Math.atan2(-bedDirection[0], -bedDirection[2]), 0, true);
                     signal?.throwIfAborted();
                     await bot._placeBlockWithOptions(reference, face.face.scaled(-1), { forceLook: 'ignore', swingArm: 'right' });
+                } else if (state) {
+                    if (!bot._placeBlockWithOptions) return 'placement_state_unavailable';
+                    if (state.facing) {
+                        const yaw = { north: 0, south: Math.PI, west: Math.PI/2, east: -Math.PI/2 };
+                        await bot.look(yaw[state.facing], 0, true);
+                        signal?.throwIfAborted();
+                    }
+                    await bot._placeBlockWithOptions(reference, face.face.scaled(-1), {
+                        half: state.type ?? state.half, forceLook: state.facing ? 'ignore' : true, swingArm: 'right'
+                    });
                 } else await bot.placeBlock(reference, face.face.scaled(-1));
             } catch {
                 signal?.throwIfAborted();
-                return 'placement_rejected';
+                rejected = true;
             } finally {
                 bot.setControlState?.('sneak', wasSneaking);
             }
-            return 'placement_unconfirmed';
+            // Allow delayed block updates without ever sending a second click.
+            for (let tick = 0; tick <= 6; tick++) {
+                signal?.throwIfAborted();
+                if (read(pos) === material && (!extra || read(extra) === material)) return 'placed';
+                if (tick < 6) await delay(50, undefined, { signal });
+            }
+            if (extra && read(pos) === material) return 'multiblock_unconfirmed';
+            return rejected ? 'placement_rejected' : 'placement_unconfirmed';
         }
     };
 }

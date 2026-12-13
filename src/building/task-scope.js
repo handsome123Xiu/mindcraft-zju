@@ -1,3 +1,4 @@
+import { verticalPair } from './materials.js';
 import { bounds, coordinates } from './blueprint.js';
 
 export function scopedParts(parts, partIds, scope) {
@@ -28,12 +29,11 @@ export function normalizeScope(parts, partIds, scope) {
     positions = [...new Map(positions.map(pos => [pos.join(','), pos])).values()].sort((a, b) => a[1] - b[1] || a[0] - b[0] || a[2] - b[2]);
     const keys = new Set(positions.map(pos => pos.join(',')));
     if (!positions.length) throw new Error('施工范围为空：请用清单 relativeBounds 或 inspect_blueprint 核对区域及 coordinateSpace');
-    const pairedPlants = new Set(['tall_grass', 'large_fern', 'sunflower', 'lilac', 'rose_bush', 'peony', 'small_dripleaf']);
     const all = new Map(parts.flatMap(part => part.cells.map(cell => [cell.pos.join(','), cell])));
     for (const key of keys) {
         const cell = all.get(key);
         const offsets = cell.block.endsWith('_bed') ? [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]] :
-            cell.block.endsWith('_door') || pairedPlants.has(cell.block) ? [[0,1,0],[0,-1,0]] : [];
+            verticalPair(cell.block) ? [[0,1,0],[0,-1,0]] : [];
         for (const offset of offsets) {
             const neighbor = cell.pos.map((n, i) => n + offset[i]).join(',');
             if (all.get(neighbor)?.block === cell.block && !keys.has(neighbor)) throw new Error('施工范围不能拆开床、门或双格植物，请把相连方块一并分配');

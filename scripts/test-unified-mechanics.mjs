@@ -566,9 +566,11 @@ function multiFinisherTeam() {
             step(context, state) {
                 if (!context.blueprint) return;
                 state.revisionStep = (state.revisionStep ?? 0) + 1;
-                if (state.revisionStep === 1) return { action: 'tool', name: 'place_block',
-                    args: { position: [0, 0, 0], block: 'stone', partId: 'part-1', assignmentVersion: 1 } };
-                if (state.revisionStep <= 3) return { action: 'skill', name: 'design_blueprint',
+                if (state.revisionStep === 1) return { action: 'skill', name: 'design_blueprint',
+                    args: { brief: '主动修改悬空草稿' } };
+                if (state.revisionStep === 2) return { action: 'tool', name: 'place_block',
+                    args: { position: [0, 0, 0], block: 'stone', partId: 'part-1', assignmentVersion: 2 } };
+                if (state.revisionStep <= 4) return { action: 'skill', name: 'design_blueprint',
                     args: { brief: '修订门楼，保留已建方块和工位范围' } };
             }
         }),
@@ -589,7 +591,7 @@ function multiFinisherTeam() {
         h.start(overall);
         await h.until(() => h.run()?.status === 'completed', 'Router serial dispatch and project acceptance');
         assert.equal(designCalls, 4, 'repair the floating draft, reject changing a built block, then publish the valid revision');
-        assert.equal(h.taskTo('builder_1').blueprintVersion, 2, 'the same Router task delivers the revised blueprint');
+        assert.equal(h.taskTo('builder_1').blueprintVersion, 3, 'floating draft published before agent revision');
         assert.equal(h.world.read([1, 2, 0]), 'air');
         assert(h.seen.builder_1.every(context => context.ORIGINAL_GOAL === gate.description && context.TEAM_GOAL === overall));
         assert(h.seen.builder_2.every(context => context.ORIGINAL_GOAL === path.description && context.TEAM_GOAL === overall));

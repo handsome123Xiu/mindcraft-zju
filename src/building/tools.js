@@ -3,57 +3,36 @@ import { BLACKBOARD_TOOLS } from './blackboard.js';
 import { executeBlackboardTool } from './blueprint-blackboard.js';
 import { actionAllowed, roleOf, capabilities, edgeAllows, isConsensusEntry } from './team-state.js';
 import { inspectCells } from './inspection.js';
-import { compilePlacement, enclosedByPlacement, executePlacement, PLACEMENT_ACTIONS } from './placement-actions.js';
+import { attachmentFailure, compilePlacement, enclosedByPlacement, executePlacement, PLACEMENT_ACTIONS } from './placement-actions.js';
 import { ACTION_SCHEMAS, CHAT_TEXT_LIMIT, DESIGN_BRIEF_LIMIT, TOOL_SCHEMAS, validateToolArgs, delegateTaskSchema } from './action-protocol.js';
 import { DEMOLITION_ACTIONS, compileDemolition, extendDemolitionTarget, inspectDemolition } from './demolition.js';
 import { scanEnvironment, scanCells } from './observation.js';
 import { rememberObservation, rememberBlockObservation, markObservationsStale } from './observation-memory.js';
 import { assertMaterial, placementNotes } from './materials.js';
-import { checklistParts, taskChecklistParts, refreshChecklist, inspectPart, pendingParallelFloor } from './checklist.js';
+import { checklistParts, taskChecklistParts, refreshChecklist, inspectPart } from './checklist.js';
 import { containsPosition, partitionBuilding, verifyParallelSite } from './parallel-building.js';
 
-const PLACEMENT_FACES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
-const faceNeighbors = pos => PLACEMENT_FACES.map(offset => pos.map((value, axis) => value + offset[axis]));
-
-function validatePlacementSupport(blueprint, world) {
-    const planned = new Map(blueprint.blocks.map(cell => [cell.pos.join(','), cell]));
-    const clearance = new Set((blueprint.clearance ?? []).map(pos => pos.join(',')));
-    const queue = [];
-    const reached = new Set();
-    for (const [key, cell] of planned) {
-        // A differing block at a target must be dug first, so it cannot anchor that target.
-        if (world.read(cell.pos) === cell.block || faceNeighbors(cell.pos).some(pos => {
-            const neighbor = pos.join(',');
-            if (planned.has(neighbor) || clearance.has(neighbor)) return false;
-            const material = world.read(pos);
-            return material != null && material !== 'air' && (world.canReferenceMaterial?.(material) ?? true);
-        })) {
-            reached.add(key);
-            queue.push(cell);
+// Snapshot only. Never reorder, reject or simulate future placements here.
+function previewPlacement(primitive, world, targets) {
+    const report = inspectCells(primitive.cells, world);
+    const warnings = [];
+    for (const { pos, block, state, reason } of report.differences) {
+        if (reason !== 'missing') continue;
+        const below = [pos[0], pos[1] - 1, pos[2]];
+        const expected = targets.get(below.join(','));
+        const actual = expected && world.read(below);
+        if (expected && actual !== expected) {
+            warnings.push({ pos, reason: 'lower_cell_pending', below, expected, actual });
         }
+        const trapped = enclosedByPlacement(pos, p => world.read(p), p => targets.has(p.join(',')));
+        if (trapped) warnings.push({ pos, reason: 'would_enclose_target', trapped });
+        const failure = attachmentFailure({ pos, block, state }, world);
+        if (failure) warnings.push({ pos, reason: failure });
+        if (warnings.length > 8) break;
     }
-    for (let i = 0; i < queue.length; i++) {
-        const cell = queue[i];
-        if (world.canReferenceMaterial?.(cell.block) === false) continue;
-        for (const pos of faceNeighbors(cell.pos)) {
-            const key = pos.join(',');
-            if (planned.has(key) && !reached.has(key)) {
-                reached.add(key);
-                queue.push(planned.get(key));
-            }
-        }
-    }
-    if (reached.size < planned.size) {
-        const samples = [];
-        for (const [key, cell] of planned) {
-            if (!reached.has(key)) samples.push(cell.pos);
-            if (samples.length === 8) break;
-        }
-        throw Object.assign(new Error('蓝图存在无法从实体面接续施工的方块：' + samples.map(pos => pos.join(',')).join(' / ') +
-            '。在自己的委托范围内，把这些构件通过实体面连接到地基或已完成结构；不能只角接或斜接。'), {
-            code: 'INVALID_BLUEPRINT_GEOMETRY', field: 'shapes', expected: { unsupported: planned.size - reached.size, sampleWorld: samples }
-        });
-    }
+    return { ...report, status: 'preview', region: primitive.region,
+        warnings: warnings.slice(0, 8), warningsTruncated: warnings.length > 8,
+        message: '仅反映当前现场，未模拟批内变化，未执行放置。' };
 }
 
 export const TOOL_CATALOG = Object.freeze([
@@ -91,13 +70,13 @@ export const TOOL_CATALOG = Object.freeze([
         description: 'Read one loaded block, its properties, collision shape and six neighbors without moving or turning. Use this before digging to get the current exact block name.' },
     { name: 'look_at', args: '{position:[x,y,z]}',
         description: 'Turn to look at the center of this world block coordinate without moving. Returns orientation only; this does not enable vision or take a screenshot.' },
-    { name: 'place_block', args: '{position:[x,y,z],block:"stone"}',
+    { name: 'place_block', args: '{position:[x,y,z],block:"stone",preview?:boolean,failurePolicy?:stop|continue}',
         description: 'Place exactly one block matching the current blueprint. Skip a matching existing block; never replaces an occupied block. Use dig_block first when replacement is needed.' },
-    { name: 'place_row', args: '{start:[x,y,z],end:[x,y,z],block:"stone"}',
+    { name: 'place_row', args: '{start:[x,y,z],end:[x,y,z],block:"stone",preview?:boolean,failurePolicy?:stop|continue}',
         description: 'Place one solid axis-aligned row, inclusive endpoints, up to 256 blocks. Only one coordinate may vary; reversed endpoints and a single cell are allowed.' },
-    { name: 'place_rectangle', args: '{min:[x,y,z],max:[x,y,z],block:"stone"}',
+    { name: 'place_rectangle', args: '{min:[x,y,z],max:[x,y,z],block:"stone",preview?:boolean,failurePolicy?:stop|continue}',
         description: 'Fill ONE plane: min/max must have at least one equal coordinate. Blueprint box is NOT this action: a 7x2x5 box needs two XZ rectangles. A frame needs several rows, not a filled rectangle. Use inspect_part for valid suggestions. Up to 32768 cells.' },
-    { name: 'place_cube', args: '{origin:[x,y,z],size:integer 1..32,block:"stone"}',
+    { name: 'place_cube', args: '{origin:[x,y,z],size:integer 1..32,block:"stone",preview?:boolean,failurePolicy?:stop|continue}',
         description: 'Fill one solid equal-sided cube. origin is its minimum world coordinate; size is the number of blocks on EACH axis. No hollow/shell option. At most 32768 cells.' },
     { name: 'inspect_build', args: '{}',
         description: 'Verify all blueprint cells, or all registered demolition targets are air. Team members holding the acceptance gate also receive whole-site evidence (blueprint differences, site measurements, overwrite log) to judge the build before finish. Does not certify semantic goal satisfaction.' },
@@ -524,7 +503,6 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                     });
                 }
                 await world.validateBlueprint?.(blueprint, origin, assignedSite?.region, validationOptions);
-                if (routerTask || handoffTask) validatePlacementSupport(blueprint, world);
             };
             const proposed = await design({ request: args.brief == null ? job.request : requiredText(args.brief, '设计要求', DESIGN_BRIEF_LIMIT),
                 validate: routerTask || handoffTask || (world.benchmarkDesignFrame && world.validateBlueprint) ? validateDesign : undefined,
@@ -879,7 +857,13 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 writePart = args.partId;
                 const primitive = compilePlacement(name, args);
                 assertMaterial(args.block, supportedMaterials());
-                const planned = new Map(prepareAssignment(assignment()).targets.map(cell => [cell.pos.join(','), cell.block]));
+                const targets = prepareAssignment(assignment()).targets;
+                const planned = new Map(targets.map(cell => [cell.pos.join(','), cell.block]));
+                const states = new Map(targets.filter(cell => cell.state).map(cell => [cell.pos.join(','), cell.state]));
+                for (const cell of primitive.cells) {
+                    const state = states.get(cell.pos.join(','));
+                    if (state) cell.state = state;
+                }
                 const taskParts = args.partId ? taskChecklistParts(job) : [];
                 const selectedPart = taskParts.find(part => part.id === args.partId);
                 if (args.partId && !selectedPart) throw new Error('未知部件 ' + args.partId + '；请查看当前施工清单');
@@ -900,18 +884,15 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                     }
                 }
                 if (team?.runtime) await team.assertWrite(job, args.partId, primitive.cells.map(cell => cell.pos));
-                if (args.preview) return { ...inspectCells(primitive.cells, world), status: 'preview', region: primitive.region,
-                    message: '仅预检坐标、材料与现场占用，未执行放置；不能保证之后的移动和放置成功' };
+                if (args.preview) {
+                    const targets = job.teamTask ? new Map(taskParts.flatMap(part => part.cells
+                        .filter(cell => cell.block !== 'air').map(cell => [cell.pos.join(','), cell.block]))) : planned;
+                    return previewPlacement(primitive, world, targets);
+                }
                 const beforeParts = new Map(refreshChecklist(job, world).parts.map(part => [part.id, part.status]));
                 // Journal confirmed placements even if the user's pause arrives during place().
-                const pipelineSegment = world.benchmarkFinishRequirements && selectedPart &&
-                    team?.spec()?.agents[job.teamTask?.from]?.role==='designer';
-                const pipelineTargets = pipelineSegment ? new Map(taskParts.flatMap(part => part.cells
-                    .filter(cell => cell.block !== 'air').map(cell => [cell.pos.join(','), part.id]))) : null;
-                const trackedWorld = { ...world, pendingFloor: pendingParallelFloor(job,world), ...(pipelineTargets ? {
-                    enclosedByPlacement: pos => enclosedByPlacement(pos, sample => world.read(sample),
-                        sample => pipelineTargets.has(sample.join(','))),
-                } : {}), async place(cell, placeSignal) {
+                const confirmedWrites = new Map();
+                const trackedWorld = { ...world, async place(cell, placeSignal) {
                     job.placementAttempts++;
                     const affected = [[0, 0, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
                         .map(offset => cell.pos.map((n, i) => n + offset[i]))
@@ -925,6 +906,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                         for (const pos of affected) if (world.read(pos) === cell.block) {
                             const key = pos.join(',');
                             job.placed[key] = cell.block;
+                            confirmedWrites.set(key, { pos, block: cell.block });
                             if (job.removed) delete job.removed[key];
                         }
                     }
@@ -942,7 +924,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 const failure = result.differences.find(cell => cell.reason === 'unreachable');
                 job.lastPlacement = compactResult({ ...result, assignmentVersion: job.assignmentVersion,
                     ...(failure ? { unreachable: failure.pos } : {}) });
-                await noteWrites(primitive.cells);
+                await noteWrites([...confirmedWrites.values()]);
                 refreshChecklist(job, world);
                 result.completedParts = job.checklist.parts.filter(part => part.status === 'verified' && beforeParts.get(part.id) !== 'verified')
                     .map(({ id, title, total }) => ({ id, title, total }));
@@ -950,15 +932,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                 // 失败反馈附材料提示：agent 先自分析（换等价方块/调整站位），
                 // 自行重试仍不行才上报队友或用户。
                 if (result.status === 'blocked') {
-                    const closure = result.differences.find(cell=>cell.reason==='would_enclose_target');
-                    if (closure) {
-                        const key = closure.trapped.join(',');
-                        result.suggestions = { actions: [{ action: 'tool', name: 'place_block', args: {
-                            position: closure.trapped, coordinateSpace: 'world', block: planned.get(key),
-                            partId: pipelineTargets.get(key), assignmentVersion: job.assignmentVersion,
-                        } }] };
-                        result.movementRecovery = '先按建议放下即将被包住的内部格，再封闭外壳。保留所有预留空位。';
-                    } else if (selectedPart && result.differences.some(cell => ['missing_reference', 'unreachable', 'entity_in_way', 'lower_cell_pending'].includes(cell.reason))) {
+                    if (selectedPart && result.differences.some(cell => ['missing_reference', 'unreachable', 'entity_in_way'].includes(cell.reason))) {
                         const inspection = inspectPart(job, world, selectedPart.id, { limit: 1 });
                         const {suggestions,supportingParts,outsideSupport,recovery,movementRecovery} = inspection;
                         Object.assign(result,{suggestions,supportingParts,outsideSupport,recovery,movementRecovery,
@@ -967,8 +941,7 @@ export function createBuildingTools({ world, job, design, blackboardDesign, chec
                     const hints = [...new Set(result.differences?.map(cell => cell.block) ?? [])]
                         .flatMap(block => placementNotes(block)).filter(Boolean);
                     if (hints.length) result.hints = [...new Set(hints)];
-                    result.selfHelp = closure ? result.movementRecovery
-                        : '按当前蓝图和 hints 调整顺序或站位。重复失败时，向分派者报告精确坐标、原因及缺少的支撑部件。';
+                    result.selfHelp = '按当前蓝图和 hints 调整顺序或站位。重复失败时，向分派者报告精确坐标、原因及缺少的支撑部件。';
                 }
                 return result;
             }

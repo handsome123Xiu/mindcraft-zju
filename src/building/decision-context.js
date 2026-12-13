@@ -21,7 +21,7 @@ Observation: Reuse observation and blockObservations when sufficient for the tas
 Plan: new steps need id,title,success and patch=false (supply the complete step list); depends_on references earlier step IDs. patch=true merges changes into existing steps by ID and appends any submitted new IDs in order (new IDs still need title+success). Omit requirements on progress updates; do not restate unchanged requirements. done needs observed evidence. Never repeatedly rewrite unchanged plans.
 Team lifecycle state lives in team.tasks and team.feed; the chat window holds real conversation only. task views are compact — use list_tasks for full descriptions/results, inspect_part for paged differences.
 ConstructionChecklist is current world truth. All parts count, including small decorations and air clearances. Start with inspect_part(nextPartId) for exact differences and executable suggestions. Multiple tool calls and plan updates execute in returned order, stop at first failure, max32. Design/wait/finish functions must be called alone after reading prior results. Recheck after changes. Large details/history are retrieved on demand, never assumed absent.
-Use only final blueprint cells/materials. Prefer coordinateSpace=blueprint (relative to design.origin); default is absolute world. Pass partId and assignmentVersion for construction. No implicit replacement: inspect -> dig exact observed expectedBlock -> confirm air -> place. Unknown/unloaded cells are not air. Every placement requires an existing solid adjacent face; flight cannot support floating blocks. place_row varies one axis; place_rectangle is a filled plane; place_cube has equal size1..32. Frames need rows, not filled rectangles. No scaffolding or orientation/state controls. Movement targets must be observed; move_to/land_at need support, fly_to needs clear body space. Placement tools approach automatically.
+Use only final blueprint cells/materials. Prefer coordinateSpace=blueprint (relative to design.origin); default is absolute world. Pass partId and assignmentVersion for construction. No implicit replacement: inspect -> dig exact observed expectedBlock -> confirm air -> place. Unknown/unloaded cells are not air. Every placement requires an existing solid adjacent face; flight cannot support floating blocks. place_row varies one axis; place_rectangle is a filled plane; place_cube has equal size1..32. Frames need rows, not filled rectangles. Use blueprint state. Movement targets must be observed; move_to/land_at need support, fly_to needs clear body space. Placement tools approach automatically. Placement preview:true checks risks. failurePolicy:stop (default) or continue past local obstacles.
 Materials: list_materials searches obtainable registry items; gravity blocks prohibited. Doors/tall plants/beds need both cells planned. Standalone demolition: observe the full intended region, set_demolition_target, dig, verify. Truncated scans are not the whole structure; follow nextOffset/filter. ${SOLO_RULES.preserve}
 Finish: ${SOLO_RULES.finish} Blocked: report specific observed obstacle, not repeated guesses. A failed action changes no obligations. Correct the named error field before retrying.
 Coordinator: after dispatch, use wait_for_team while workers execute. Repeated list_tasks/inspect calls are not supervision progress. Lack of new coordinator facts is not worker failure; runtime will suspend repeated polling until task events arrive.`;
@@ -196,7 +196,15 @@ export function decisionInstructions(job, team, agentName) {
         instructions: core + '\n' + role + '\nACTIONS (fields with ? optional): ' + JSON.stringify(signatures) +
             '\nTOOLS (exact argument fields; full list of allowed tools follows): ' +
             JSON.stringify(Object.fromEntries(toolNames.filter(name => focus.has(name))
-                .map(name => [name, describeSchema(toolSchemas[name])]))) +
+                .map(name => {
+                    const fields = describeSchema(toolSchemas[name]);
+                    // Shared optional placement settings are described once in core.
+                    if (name.startsWith('place_')) {
+                        delete fields['failurePolicy?'];
+                        delete fields['preview?'];
+                    }
+                    return [name, fields];
+                }))) +
             '\nOther allowed tools (get exact fields via get_tool_help first): ' +
             toolNames.filter(name => !focus.has(name)).join(', '),
         nativeInstructions: core.replace(/Choose exactly ONE JSON action[^\n]*/, 'Call the provided native functions directly with their documented arguments. Only call names present in this request\'s function catalog. There is no submit_action, tool or batch function. Do not emit action JSON as text. Multiple tool/update_plan calls execute in returned order after complete validation.') + '\n' + role.replace('a batch can enqueue both', 'multiple delegate_task function calls can enqueue them together') +

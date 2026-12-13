@@ -58,7 +58,9 @@ assert.throws(() => parseAction('{"action":"place_block","args":{"position":[1,2
     assert(names.length > 900);
     for (const name of ['oak_stairs', 'oak_slab', 'oak_log', 'oak_door', 'red_bed', 'torch', 'lantern', 'chest', 'tnt', 'bedrock', 'sand', 'cake']) {
         assert(names.includes(name), name);
-        assert.doesNotThrow(() => compileBlueprint({ shapes: [{ kind: 'point', at: [0, 0, 0], block: name }] }, origin));
+        const single = () => compileBlueprint({ shapes: [{ kind: 'point', at: [0, 0, 0], block: name }] }, origin);
+        if (['oak_door','red_bed'].includes(name)) assert.throws(single, /两格/);
+        else assert.doesNotThrow(single);
     }
     assert(!MATERIALS.includes('water'), 'fluid/internal states without inventory items are not standalone materials');
     const f = fixture([{ kind: 'point', at: [0, 0, 0], block: 'stone' }]);
@@ -78,25 +80,55 @@ const base = [
     { kind: 'box', part: '底部两侧', min: [-1, 0, 3], max: [1, 1, 3], block: 'white_wool' }
 ];
 
-// Parallel can cover finished columns independently, while a side attachment
-// cannot hide a planned but missing cell directly below it.
+// The audit fixture has two empty cells surrounded by stone.
+{
+    const f = fixture([{ kind: 'box', min: [0,0,0], max: [0,1,0], block: 'stone' }]);
+    const [x,y,z] = origin;
+    for (const dy of [0,1]) for (const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+        f.blocks.set([x+dx,y+dy,z+dz].join(','), 'stone');
+    }
+    f.blocks.set([x,y+2,z].join(','), 'stone');
+    const args = { position: [x,y+1,z], block: 'stone', partId: 'part-1', assignmentVersion: 1 };
+    const preview = await f.tools.call('place_block', { ...args, preview: true });
+    assert.deepEqual(preview.warnings.map(w => w.reason), ['lower_cell_pending','would_enclose_target']);
+    assert.deepEqual(f.writes, []);
+    assert.equal((await f.tools.call('place_block', args)).status, 'completed');
+    assert.deepEqual(f.writes, [args.position]);
+}
+// Only requested properties count for verification.
+{
+    const state = { facing: 'east', half: 'bottom' };
+    const shape = {kind:'point', at:[0,0,0], block:'oak_stairs', state};
+    const f = fixture([shape]);
+    f.world.readState = () => ({facing:'west', half:'bottom'});
+    const args = {position:origin, block:shape.block};
+    const placed = await f.tools.call('place_block', args);
+    assert.equal(placed.differences[0].reason, 'state_mismatch');
+    assert.equal(f.job.checklist.parts[0].verified, 0);
+    f.world.readState = () => ({...state, waterlogged:false});
+    assert.equal((await f.tools.call('place_block', args)).status, 'completed');
+    assert.equal(f.writes.length, 1);
+    assert.throws(() => fixture([{...shape, state:{axis:'x'}}]), /不支持/);
+    for (const block of ['pitcher_plant','small_dripleaf']) {
+        assert.throws(() => fixture([{kind:'point',at:[0,0,0],block}]), /两格/);
+    }
+}
+
+// A pending lower cell is visible in preview but never vetoes a supported placement.
 {
     const f = fixture([
         { kind: 'box', part: 'floor', min: [0,0,0], max: [1,0,0], block: 'stone' },
         { kind: 'box', part: 'next level', min: [0,1,0], max: [2,1,0], block: 'stone' },
     ]);
-    f.world.benchmarkParallel = true;
     const [x,y,z] = origin;
     f.blocks.set([x,y,z].join(','),'stone');
     const args = { start: [0,1,0], end: [2,1,0], block: 'stone',
         coordinateSpace: 'blueprint', partId: 'part-2', assignmentVersion: 1 };
-    const first = await f.tools.call('inspect_part', { partId: 'part-2' });
-    assert.deepEqual(first.suggestions.pendingFloor, [{ pos: [x+1,y,z], block: 'stone' }]);
-    assert.deepEqual(first.suggestions.actions[0].args.position, [0,1,0]);
-    const partial = await f.tools.call('place_row', args);
-    assert.equal(f.world.read([x,y+1,z]), 'stone');
-    assert.equal(f.world.read([x+1,y+1,z]), 'air');
-    assert.equal(partial.differences[0].reason, 'lower_cell_pending');
+    const preview = await f.tools.call('place_row', { ...args, preview: true });
+    assert(preview.warnings.some(w => w.reason === 'lower_cell_pending' && w.below[0] === x+1));
+    assert.equal(f.world.read([x,y+1,z]), 'air');
+    assert.equal((await f.tools.call('place_row', args)).status, 'completed');
+    assert.equal(f.world.read([x+1,y+1,z]), 'stone');
     f.blocks.set([x+1,y,z].join(','),'stone');
     assert.equal((await f.tools.call('place_row', args)).status, 'completed');
     assert.equal(f.world.read([x+2,y,z]), 'air', 'planned air remains open under the overhang');
@@ -110,7 +142,6 @@ const base = [
         { kind: 'point', at: [0,1,0], part: 'anchor', block: 'stone' },
     ]);
     const [x,y,z] = origin;
-    f.world.benchmarkParallel = true;
     f.world.read = pos => f.blocks.get(pos.join(',')) ?? 'air';
     f.blocks.set([x+1,y+1,z].join(','),'stone');
     const options = { coordinateSpace: 'blueprint', assignmentVersion: 1, block: 'stone' };

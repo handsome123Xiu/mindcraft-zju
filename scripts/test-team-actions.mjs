@@ -170,7 +170,7 @@ function fixture({ role = 'builder', othersHeld = {} } = {}) {
     await receive({ id: 'msg1', runId: 'feed-run', kind: 'message', from: 'beta', payload: { text: '你好，这里能施工吗？'.repeat(40) } });
     const after = controller.snapshot();
     assert.equal(after.messages.length, 2, '队友消息仍进聊天窗口');
-    assert(after.messages.at(-1).content.length <= 300, '队友消息截断到 300 字符');
+    assert.equal(after.messages.at(-1).content, '你好，这里能施工吗？'.repeat(40), '合法长消息完整送达');
     assert.equal(after.teamFeed.length, 12, '真人消息不进 feed');
 }
 
