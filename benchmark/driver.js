@@ -10,7 +10,7 @@ import { AIR, assertParkSurface, connectObserver, inPlot, isSpectator, observerC
 import { addWalking, evaluateWorld } from './rules.js';
 import { renderEvidence } from './render.js';
 import { renderMinecraftFrames } from './minecraft-views.js';
-import { AESTHETICS_VERSION, completionMeasurements, judgeAesthetics, judgeCompletion, judgeCompletionItems, loadJudgeConfig } from './judge.js';
+import { AESTHETICS_VERSION, completionMeasurements, judgeAesthetics, judgeCompletion, planCompletion, loadJudgeConfig } from './judge.js';
 import { saveJson, readJson, readUsage } from './files.js';
 import { DEFAULT_PRICE, usageFromRecords } from './scoring.js';
 import { buildArchitectureMetrics } from './architecture-metrics.js';
@@ -544,7 +544,7 @@ export function createMinecraftDriver({
                 const ruleResult = evaluateWorld(task, job.preset, baseline, world, official);
                 if (constructionStatus==='completed' && (!ruleResult.artifact || ruleResult.submissionMissing))
                     constructionStatus='construction_failed';
-                // 蓝图保真度不再计分：局部蓝图允许相互覆盖，成品以现场为准。机器规则分只作参考。
+                // 客观项按冻结现场验收，造型和主题另交视觉模型。
                 const walking = await observer.walkRoutes(ruleResult.routes, origin).catch((error) =>
                     ({ checks: {}, details: [], error: error.message }));
                 addWalking(ruleResult, walking);
@@ -591,24 +591,6 @@ export function createMinecraftDriver({
         async judge({ job, config, path, signal }) {
             const evidence = await readJson(join(path, 'evidence.json'));
             const task = await readJson(join(path, 'task.json'));
-            const supplemental = await readJson(join(path, 'walking.json')).catch((error) => {
-                if (error.code === 'ENOENT') return null;
-                throw error;
-            });
-            if (supplemental?.worldSignature === evidence.rules.worldSignature) addWalking(evidence.rules, supplemental);
-            // 裁判 agent 判分是唯一计分来源；机器规则分保留在 referenceChecks 中仅作参考。
-            const judgment = {
-                noArtifact: !evidence.rules.artifact || Boolean(evidence.rules.submissionMissing),
-                referenceChecks: { ...evidence.rules.checks },
-                checks: {},
-            };
-            if (judgment.noArtifact) {
-                return { task, judgment, error: evidence.rules.submissionMissing ? '缺少负责人选定的正式作品' : undefined };
-            }
-            if (!evidence.images?.length) return {task,judgment,error:evidence.imageError??'没有冻结视角可供评审'};
-            if (config.deferJudge || !config.judgeProfile)
-                return { task, judgment, error: '等待配置多模态 Judge Profile' };
-
             let assignment;
             const optional=async name=>readJson(join(path,name)).catch(error=>{
                 if(error.code==='ENOENT') return null;
@@ -620,24 +602,22 @@ export function createMinecraftDriver({
                     ?published?.sites?.find(site=>site.to===evidence.submittedBy)?.assignment??published?.shared
                     :published?.shared;
             }
-            const replaySite=!evidence.rules.siteIntegrity && task.criteria.some(item=>['E1','P4'].includes(item.id));
-            const replayPlatform=task.id==='T06' && !evidence.rules.platformGeometry;
-            const replayRoute=task.id==='T02' && !evidence.rules.beastRouteGeometry;
-            const replayLight=task.id==='T03' && !evidence.rules.lightGeometry;
-            if (replaySite || replayPlatform || replayRoute || replayLight) {
-                const baseline=await optional('baseline.json');
-                if (baseline) {
-                    const replay=evaluateWorld(task,job.preset,baseline,evidence.world,evidence.officialGroup);
-                    if (replaySite) evidence.rules.siteIntegrity=replay.siteIntegrity;
-                    if (replayPlatform) {
-                        evidence.rules.platformGeometry=replay.platformGeometry;
-                        judgment.referenceChecks.S4=replay.checks.S4;
-                    }
-                    if (replayRoute) evidence.rules.beastRouteGeometry=replay.beastRouteGeometry;
-                    if (replayLight) evidence.rules.lightGeometry=replay.lightGeometry;
-                }
-            }
-            const measured=completionMeasurements(evidence,supplemental,assignment);
+            // Regrade from frozen blocks, never from the previous model's objective scores.
+            const [baseline,supplemental] = await Promise.all([optional('baseline.json'),optional('walking.json')]);
+            const frozen = evidence.rules;
+            if (baseline) evidence.rules = evaluateWorld(task,job.preset,baseline,evidence.world,evidence.officialGroup);
+            const signature = baseline ? evidence.rules.worldSignature : worldSignature(evidence.world);
+            if (frozen.worldSignature !== signature) throw new Error('冻结现场与验收数据签名不一致');
+            const walking = supplemental?.worldSignature === signature ? supplemental : frozen.walking;
+            if (walking) addWalking(evidence.rules,walking);
+            const measured = completionMeasurements(evidence,walking && {...walking,worldSignature:signature},assignment);
+            const previous = config.onlyMissing ? job.judgment : undefined;
+            const { judgment, items } = planCompletion(task,evidence.rules,measured,previous);
+            if (judgment.noArtifact)
+                return {task,judgment,error:evidence.rules.submissionMissing ? '缺少负责人选定的正式作品' : undefined};
+            if (!evidence.images?.length) return {task,judgment,error:evidence.imageError??'没有冻结视角可供评审'};
+            if (config.deferJudge || !config.judgeProfile)
+                return {task,judgment,error:'等待配置多模态 Judge Profile'};
             let judge, error;
             const attempts = [];
             const runJudge = async (kind, execute) => {
@@ -667,24 +647,16 @@ export function createMinecraftDriver({
                 });
                 const options = { signal, key: process.env[judge.keyName] ?? keyFile[judge.keyName], measured };
                 job.judgeModel = judge.model;
-                if(config.onlyMissing) {
-                    for(const [id,value] of Object.entries(job.judgment?.completion??{})) {
-                        if(judgment.checks[id]==null&&value.rating!=null) {
-                            (judgment.completion??={})[id]=value;
-                            judgment.checks[id]=value.rating;
-                        }
-                    }
-                    if(job.judgment?.aesthetics?.status==='ok') {
-                        judgment.aesthetics=job.judgment.aesthetics;
-                        judgment.promptVersion=job.judgment.promptVersion;
-                    }
+                if (previous?.worldSignature === signature && previous.promptVersion === AESTHETICS_VERSION &&
+                    previous.aesthetics?.status === 'ok') {
+                    judgment.aesthetics=previous.aesthetics;
                 }
-                const items = judgeCompletionItems(task,judgment.checks,judgment.referenceChecks,measured);
                 if (items.length) {
                     const completion=await runJudge('completion',()=>judgeCompletion(judge,task,items,photos,options));
-                    if(completion) {
-                        judgment.completion={...judgment.completion,...completion};
-                        for(const [id,value] of Object.entries(completion)) judgment.checks[id]=value.rating;
+                    for (const {id} of items) {
+                        if (!completion?.[id]) continue;
+                        judgment.completion[id]={...completion[id],source:'vision'};
+                        judgment.checks[id]=completion[id].rating;
                     }
                 }
                 if (!judgment.aesthetics&&!attempts.some((attempt)=>/Judge HTTP |鉴权/.test(attempt.error??'')))

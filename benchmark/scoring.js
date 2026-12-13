@@ -73,11 +73,14 @@ export function score(task, judgment, metrics = {}) {
 export function scoreBreakdown(task, judgment, metrics) {
     return {
         version: FORMULA_VERSION,
+        completionVersion: judgment.completionVersion ?? null,
         ...score(task, judgment, metrics),
         criteria: task.criteria.map((check) => {
             const rating = judgment.noArtifact ? 0 : judgment.checks?.[check.id] ?? null;
             return { ...check, rating, points: rating == null ? null : round(check.weight * rating),
                 reference: judgment.referenceChecks?.[check.id] ?? null,
+                source: judgment.completion?.[check.id]?.source ?? null,
+                evidence_ids: judgment.completion?.[check.id]?.evidence_ids ?? [],
                 reason: judgment.completion?.[check.id]?.reason ?? null };
         }),
         aestheticAnalyses: judgment.aesthetics?.analyses ?? null,

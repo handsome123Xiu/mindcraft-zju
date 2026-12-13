@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { CHAT_TEXT_LIMIT } from '../src/building/action-protocol.js';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { oldParkRemoval, parkLayout, parkSignLines, compactParkLayout } from '..
 import { saveJson } from '../benchmark/files.js';
 import { score, usageFromRecords } from '../benchmark/scoring.js';
 import { evaluateWorld, addWalking, contains } from '../benchmark/rules.js';
-import { AESTHETICS, validateAesthetics, requestJudge, judgeAesthetics, judgeCompletion, completionMeasurements, judgeCompletionItems } from '../benchmark/judge.js';
+import { AESTHETICS, validateAesthetics, requestJudge, judgeAesthetics, judgeCompletion, completionMeasurements, judgeCompletionItems, planCompletion } from '../benchmark/judge.js';
 import { assertParkSurface, detectSandHeight, foundationCommands, observerColumns, parkBaselineConflict, planClearance } from '../benchmark/world.js';
 import { playerWarnings } from '../benchmark/monitor.js';
 import { benchmarkDesignFrame, benchmarkWriteGuard, validateBenchmarkBlueprint } from '../benchmark/design-validation.js';
@@ -204,10 +205,10 @@ const measured=completionMeasurements({
     rules:{group:{min:[-16,1,-16],max:[16,40,16]},builtBlocks:2},
 });
 assert.deepEqual(measured.dimensionsXYZ,[31,13,13]);
-// 裁判 agent 对全部"尚未评分"的评审项独立判分；机器规则分只作为 reference 随项下发，不构成结论。
+// Evidence preparation includes all criteria. Only the visual subset goes to the model.
 const reference={P1:1,P2:0.5,P3:0,P4:1};
 const everyItem=judgeCompletionItems(abstractTask,{},reference,measured);
-assert.deepEqual(everyItem.map(item=>item.id),abstractTask.criteria.map(({id})=>id),'every criterion is sent to the judge');
+assert.deepEqual(everyItem.map(item=>item.id),abstractTask.criteria.map(({id})=>id));
 assert(everyItem.every(item=>item.reference===reference[item.id]&&typeof item.text==='string'),'each item carries its machine reference score');
 const abstractItems=judgeCompletionItems(abstractTask,abstractChecks,reference,measured);
 assert.deepEqual(abstractItems.map(item=>item.id),['P1'],'already rated criteria are not asked again');
@@ -226,6 +227,32 @@ const correctedAbstract=await judgeCompletion(judgeConfig,abstractTask,abstractI
 });
 assert.equal(correctedAbstract.value.P1.rating,0.75);
 assert.equal(correctedAbstract.error,undefined);
+{
+    const visualIds = [[],['S1','S2','S4'],['S2','S4','F1'],['P1','P2'],['R1S1','R2S1','R3S1'],[]];
+    for(const [i,card] of TASKS.entries()) {
+        const pending = Object.fromEntries(card.criteria.map(({id})=>[id,null]));
+        const rules = {artifact:true,checks:pending,worldSignature:'current'};
+        const {items,judgment} = planCompletion(card,rules);
+        assert.deepEqual(items.map(c=>c.id),visualIds[i]);
+        assert(items.every(c=>!('reference' in c)));
+        assert(Object.values(judgment.checks).every(value=>value===null));
+        const failed = Object.fromEntries(card.criteria.map(({id})=>[id,0]));
+        const blocked = planCompletion(card,{...rules,checks:failed});
+        assert.deepEqual(blocked.items,[]);
+        assert.deepEqual(blocked.judgment.checks,failed);
+    }
+    const measuredRules={artifact:true,worldSignature:'current',checks:{P1:null,P2:null,P3:null,P4:0}};
+    const initial=planCompletion(abstractTask,measuredRules,measured).judgment;
+    const cached={...initial,completion:{P1:{source:'vision',rating:0.75},P3:{source:'vision',rating:1},P4:{source:'vision',rating:1}}};
+    const resumed=planCompletion(abstractTask,measuredRules,measured,cached);
+    assert.deepEqual(resumed.items.map(c=>c.id),['P2']);
+    assert.deepEqual(resumed.judgment.checks,{P1:0.75,P3:null,P4:0});
+    assert.equal(planCompletion(abstractTask,measuredRules,measured,{...cached,worldSignature:'stale'}).items.length,2);
+    const model=await judgeCompletion(judgeConfig,abstractTask,resumed.items,pictures,{
+        key:'mock',measured,fetcher:async()=>completionResponse({P2:completionItem(1),P4:completionItem(1)}),
+    });
+    assert.deepEqual(Object.keys(model.value),['P2'],'ignore model answers for program-owned criteria');
+}
 const limitedResult=score(abstractTask,{checks:abstractChecks,aesthetics:visual});
 assert.equal(limitedResult.score,null);
 assert.deepEqual(limitedResult.scoreRange,{min:77.5,max:90});
@@ -544,6 +571,16 @@ const platformWorld=siteWorld(openPlatform);
 const platformRules=evaluateWorld(compactT06,'pipeline',baseline,platformWorld,0);
 assert.equal(platformRules.checks.S3,0,'a standing platform need not have four independent access paths');
 assert.equal(platformRules.checks.S4,1);
+{
+    // A visible roof and an unrelated walk cannot establish access from four sides.
+    const fakeWalk={checks:{F1:1,F2:1,side0:1,side1:1,side2:1,side3:1}};
+    const locked=planCompletion(compactT06,addWalking(structuredClone(platformRules),fakeWalk));
+    assert.deepEqual(locked.items,[]);
+    assert.equal(locked.judgment.checks.F1,0);
+    assert.equal(locked.judgment.checks.F2,0);
+    assert.equal(locked.judgment.checks.S4,1);
+    assert.equal(locked.judgment.completion.S4.source,'rules');
+}
 assert.equal(platformRules.platformGeometry.heightAboveGround,10);
 const platformMeasured=completionMeasurements({world:platformWorld,rules:platformRules});
 const platformItem=judgeCompletionItems(compactT06,{},{},platformMeasured).find(item=>item.id==='S4');
@@ -708,12 +745,12 @@ for (const mode of ['swarm','competitive']) {
         const sessions=Object.fromEntries([root,...members].map(name=>[name,runtime.connect(name)]));
         const runId='shared-work';
         const call=(name,method,args={})=>runtime.request(name,sessions[name],method,{runId,...args});
-        const request=mode==='competitive' ? '题'.repeat(4000) : 'One sculpture';
+        const request=mode==='competitive' ? '题'.repeat(CHAT_TEXT_LIMIT) : 'One sculpture';
         call(root,'open_run',{id:runId,request,owner:'tester',dimension:'overworld',origin:testOrigin});
         call(root,'open_run',{id:runId,request,owner:'tester',dimension:'overworld',origin:testOrigin});
         if (mode==='competitive') {
             assert.equal(runtime.snapshot().runs[0].request,request);
-            const text='信'.repeat(4000);
+            const text='信'.repeat(CHAT_TEXT_LIMIT);
             call(root,'message',{recipient:members[0],text});
             assert.equal(call(members[0],'inbox').at(-1).payload.text,text);
             assert.throws(()=>call(root,'message',{recipient:members[0],text:text+'。'}),/消息 无效/);

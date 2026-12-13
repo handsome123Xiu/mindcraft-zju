@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseAction } from '../src/building/action-protocol.js';
+import { CHAT_TEXT_LIMIT, parseAction } from '../src/building/action-protocol.js';
 import { createBuildingTools, TOOL_CATALOG } from '../src/building/tools.js';
 import { compileBlueprint } from '../src/building/blueprint.js';
 import { validateTeamSpec, TEAM_PRESETS, actionAllowed, roleOf,
@@ -167,10 +167,16 @@ function fixture({ role = 'builder', othersHeld = {} } = {}) {
     assert.equal(snapshot.teamFeed.length, 12, 'feed 保留最近 12 条');
     assert(snapshot.teamFeed.at(-1).text.length <= 160);
     assert(snapshot.teamFeed.at(-1).text.includes('task_status'), 'feed 文本保留事件 kind 标识');
-    await receive({ id: 'msg1', runId: 'feed-run', kind: 'message', from: 'beta', payload: { text: '你好，这里能施工吗？'.repeat(40) } });
+    const text = '信'.repeat(CHAT_TEXT_LIMIT - 1) + '末';
+    for (const name of ['send_message', 'broadcast']) {
+        const action = value => JSON.stringify({ action: 'tool', name, args: { text: value } });
+        assert.equal(parseAction(action(text)).args.text, text);
+        assert.throws(() => parseAction(action(text + '。')));
+    }
+    await receive({ id: 'msg1', runId: 'feed-run', kind: 'message', from: 'beta', payload: { text } });
     const after = controller.snapshot();
     assert.equal(after.messages.length, 2, '队友消息仍进聊天窗口');
-    assert.equal(after.messages.at(-1).content, '你好，这里能施工吗？'.repeat(40), '合法长消息完整送达');
+    assert.equal(after.messages.at(-1).content, text, '保留完整的队友消息');
     assert.equal(after.teamFeed.length, 12, '真人消息不进 feed');
 }
 

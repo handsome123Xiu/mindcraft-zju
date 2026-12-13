@@ -20,14 +20,16 @@ try {
     const jobs = batch.jobs.filter(
         (job) =>
             job.metrics &&
-            (jobId ? job.id === jobId : job.status === 'judge_pending'),
+            (jobId ? job.id === jobId : job.status === 'judge_pending' ||
+                (job.status === 'graded_with_gaps' &&
+                 job.calculation?.criteria?.some(c=>c.source==='rules' && c.rating==null))),
     );
     if (!jobs.length) throw new Error('没有可补验的冻结现场');
     observer = await connectObserver(settings, batch.config.port);
     for (const job of jobs) {
         const path = join(directory, batchId, job.id);
         const task = await readJson(join(path, 'task.json'));
-        const result = await recheckWalking(observer, task, path);
+        const result = await recheckWalking(observer, task, path, job.preset);
         console.log(job.taskId, job.preset, job.id, JSON.stringify(result));
     }
 } finally {

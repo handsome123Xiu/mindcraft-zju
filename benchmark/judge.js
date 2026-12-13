@@ -5,6 +5,7 @@ import { completionRatings } from './scoring.js';
 import { contains } from './rules.js';
 
 export const AESTHETICS_VERSION = 'artimuse-minecraft-v2';
+export const COMPLETION_VERSION = 'hybrid-completion-v1';
 export const AESTHETICS = {
     composition_design: '体量布局、主次、平衡、节奏和焦点',
     visual_elements_structure: '轮廓、空间层次、留白、配色与可见材料',
@@ -118,7 +119,7 @@ export function validateAesthetics(value, imageIds) {
     return value;
 }
 
-// 裁判 agent 对全部评审项判分。机器规则分只作为参考证据随项下发，不作为结论。
+// Attach evidence before assigning each criterion to the program or the visual judge.
 export function judgeCompletionItems(task, rated = {}, reference = {}, measured) {
     return task.criteria.filter(({id}) => rated[id] == null).map(item=>{
         const withReference = { ...item, reference: reference[item.id] ?? null };
@@ -130,6 +131,8 @@ export function judgeCompletionItems(task, rated = {}, reference = {}, measured)
             return {...withReference,platform:measured.platformGeometry};
         if(task.id==='T03' && item.id==='S4' && measured?.lightGeometry)
             return {...withReference,lighting:measured.lightGeometry};
+        if(task.id==='T03' && item.id==='F1')
+            return {...withReference,text:'南侧观赏点已确认可站立，只判断从南侧能否看到雕塑正面。'};
         if(task.id==='T04'&&item.id==='P1'&&Math.max(...(measured?.dimensionsXYZ??[]))>=28)
             return {...withReference,text:'程序已按现场方块确认主体至少一个轴跨度达到 28 格。只评可见造型是否是抽象雕塑、是否表达沙漠遗址主题。'
                 +'按表达程度给 0、0.25、0.5、0.75 或 1。图中没有标尺或设计说明不影响此项判断。'};
@@ -153,6 +156,51 @@ export function judgeCompletionItems(task, rated = {}, reference = {}, measured)
         }
         return withReference;
     });
+}
+
+// A null check can mean either "needs a visual decision" or "walk not measured".
+// Only these visual questions may go to the model, after all physical gates pass.
+const visualCriteria = {
+    T02: ['S1','S2','S4'],
+    T03: ['S2','S4','F1'],
+    T04: ['P1','P2'],
+    T05: ['R1S1','R2S1','R3S1'],
+};
+
+export function planCompletion(task, rules, measured, previous) {
+    const judgment = {
+        completionVersion: COMPLETION_VERSION, worldSignature: rules.worldSignature,
+        noArtifact: !rules.artifact || Boolean(rules.submissionMissing),
+        referenceChecks: {...rules.checks}, checks: {}, completion: {},
+    };
+    const items = [];
+    if (judgment.noArtifact) return { judgment, items };
+    const reuse = previous?.completionVersion === COMPLETION_VERSION && rules.worldSignature &&
+        previous.worldSignature === rules.worldSignature;
+    for (const item of judgeCompletionItems(task, {}, rules.checks, measured)) {
+        const {id, reference:rating, ...criterion} = item;
+        if (rating == null && visualCriteria[task.id]?.includes(id) && Object.hasOwn(rules.checks,id)) {
+            const prior = reuse && previous.completion?.[id];
+            if (prior?.source === 'vision' && completionRatings(task,id).includes(prior.rating)) {
+                judgment.completion[id] = prior;
+                judgment.checks[id] = prior.rating;
+            } else {
+                items.push({id,...criterion});
+            }
+            continue;
+        }
+        const walking = item.walking;
+        const source = walking ? 'walking' : 'rules';
+        const evidenceId = walking?.evidenceId ?? item.siteIntegrity?.evidenceId ??
+            item.platform?.evidenceId ?? item.routeGeometry?.evidenceId ?? 'rules.checks.'+id;
+        judgment.checks[id] = rating;
+        judgment.completion[id] = {
+            rating, source, evidence_ids:[evidenceId],
+            reason: rating == null ? '缺少有效实测证据，待补验' :
+                (walking ? '现场实走' : '方块及几何验收') + (rating ? '通过' : '未通过') + '（' + item.text + '）',
+        };
+    }
+    return { judgment, items };
 }
 
 export function completionMeasurements(evidence, observedWalking, assignment) {
@@ -199,30 +247,18 @@ export function completionMeasurements(evidence, observedWalking, assignment) {
 }
 
 export async function judgeCompletion(config, task, items, photos, options) {
-    const prompt='你是本次作品的裁判 agent。结合作品截图和 measured 中的现场方块实测数据，对本次列出的全部评审项独立给分。'
-        +'已实测的尺寸以程序数据为准。每项附带的 reference 是机器规则对同一项的参考分，仅供对照，不构成结论：'
-        +'你认可它就直接采用，不认可就按截图和实测数据给出自己的判断，并在 reason 中说明分歧。'
+    const prompt='你负责 Minecraft 建筑的视觉验收。只评价列出的造型、可辨识性、主题和构件表达。'
+        +'客观条件由程序单独判定，不得通过截图估算尺寸、材料数量、净空或通行性，也不得推翻实测结果。'
+        +'dimensionsXYZ 依次为 X 东西宽度、Y 垂直高度、Z 南北纵深。仅按列出的 ID 作答。'
         +'评审项若只要求判断外观，依据可见形体、材料和构件判断；主题表达弱可给低分。'
         +(task.subject==='standing_guardian'
             ?'guardianGeometry 是南向正投影和实体连通的几何线索。结合截图确认实际的退台、双腿、躯干、肩颈和盔冠；材料自由选用。'
             :'')
         +(task.id==='T05'
-            ?'带 geometry 的子区已有逐区方块测量。hasContinuousBase 表示达到了题卡规定的连续贴地基座尺寸，heightAboveGround 是最高点距地表的格数，grounded 表示有六面连通到地面的支承。直接用这些实测判断尺寸和支承。观赏项要求可走到并看见雕像；emptyDistrict=true 表示该区没有建造方块，已有证据判断该项不满足，即使没进行实走也可引用该项 geometry.evidenceId。'
-            :'')
-        +(items.some(item=>item.walking)
-            ?'评审项的 walking 来自与截图同版本的现场实走。reached=true 表示已通过该项路线的全部检查点；E2 仅核对南口通行。对只要求通行的条目，可直接引用该项 walking.evidenceId。其他项的实走不得用于当前项。'
-            :'')
-        +(items.some(item=>item.routeGeometry)
-            ?'T02 的 F1 核对南口到背部观景台的内部路线。该项 routeGeometry 来自冻结世界的方块路线搜索，platformCandidates 是符合高度、面积和净空的台面候选数，qualifyingRouteFound 表示搜索是否找到了符合内部折返要求的路线。引用该项 routeGeometry.evidenceId，结合截图判分。路线搜索记录不代表实走成功。'
+            ?'view_01 是总览。view_02、view_03、view_04 分别以第 1、2、3 子区为中心，只按对应子区评价各座雕像。'
             :'')
         +(task.id==='T04'
             ?'formalBlueprint 来自施工成员提交的正式设计。planned 与 matched 是同一冻结现场中核对过的实体格数，parts 列出设计中的主要构件和对应格数。可直接引用对应 evidenceId。'
-            :'')
-        +(items.some(item=>item.siteIntegrity)
-            ?'该项的 siteIntegrity 来自原场地与冻结成品的方块核对。siteIntact 表示授权区外无施工且地表保持完好。P4 还要求 entryClear 和 hasGroundRoute；E1 不要求截图出现地块边界。可直接引用此项的 siteIntegrity.evidenceId。'
-            :'')
-        +(items.some(item=>item.platform)
-            ?'S4 的 platform 是对冻结现场逐格测量的结果。found 表示是否存在达到 minimumHeight、连续边长 requiredSide 且具有 requiredHeadroom 净空的可站平台。顶台几何与登顶路线分开判定，优先引用 platform.evidenceId。'
             :'')
         +(items.some(item=>item.lighting)
             ?'T03 的 S4 附带冻结现场灯材实测 lighting。materials 是灯材名称和格数，levels 是每层灯材格数和水平分布范围，hasAdjacentLights 表示至少一对灯材有共用的方块面。白天的截图可能看不出发光，灯材存在以现场测量为准；结合截图判断灯材是否组成沿雕像轮廓的连续发光带，可引用 lighting.evidenceId。'

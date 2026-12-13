@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createBuildingLoop } from '../src/building/loop-agent.js';
 import { createBuildingTools } from '../src/building/tools.js';
 import { createMessageSender } from '../src/building/message-actions.js';
+import { CHAT_TEXT_LIMIT } from '../src/building/action-protocol.js';
 import { chooseMessageSite } from '../src/building/chat-site.js';
 
 const task = { request: '你好！', owner: 'tester', origin: [0, 0, 0], dimension: 'overworld' };
@@ -238,12 +239,13 @@ function fixture(script, options = {}) {
     const send = createMessageSender(bot, { log() {} });
     await send('tester', '/kill @a');
     assert.deepEqual(whispers.shift(), ['tester', '/kill @a']);
-    const text = '飞行🦅'.repeat(1000);
+    const text = '飞行🦅'.repeat(2000);
+    assert.equal(text.length, CHAT_TEXT_LIMIT);
     const sent = await send('tester', text);
     assert.equal(sent.parts, whispers.length);
     assert.equal(whispers.map(item => item[1]).join(''), text);
     assert(whispers.every(item => item[1].length <= 120 && item[1].isWellFormed()));
-    await assert.rejects(send('tester', text+'。'), /4000/);
+    await assert.rejects(send('tester', text+'。'), new RegExp(String(CHAT_TEXT_LIMIT)));
     await assert.rejects(send('tester /op', 'hi'), /接收者/);
     await assert.rejects(send('tester', 'a\n/kill @a'), /控制字符/);
     const abort = new AbortController(); abort.abort();

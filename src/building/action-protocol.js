@@ -2,7 +2,7 @@
 // unambiguous envelopes; it never invents coordinates, materials or operations.
 const string = { type: 'string', minLength: 1, maxLength: 1000 };
 export const DESIGN_BRIEF_LIMIT = 4000;
-export const CHAT_TEXT_LIMIT = 4000;
+export const CHAT_TEXT_LIMIT = 8000;
 const chatText = { ...string, maxLength: CHAT_TEXT_LIMIT };
 const integer = { type: 'integer' };
 const vector = { type: 'array', items: integer, minItems: 3, maxItems: 3 };

@@ -384,7 +384,7 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
         }
         if (task.id === 'T02') {
             checks.S3 = 0;
-            checks.S4 = null;
+            checks.S4 = tops.length ? null : 0;
             checks.F1 = 0;
             checks.F2 = 0;
             let reachedPlatformBySearch = false;
@@ -466,12 +466,13 @@ export function evaluateWorld(task, preset, baseline, world, submittedGroup, run
 }
 
 export function addWalking(rules, walking) {
+    const planned = new Set(rules.routes.map(route=>route.id));
     for (const [id,status] of Object.entries(walking.checks)) {
-        if (id.startsWith('side')) continue;
+        if (!planned.has(id) || id.startsWith('side') || ![0,1,null].includes(status)) continue;
         if (id in rules.checks) rules.checks[id] = status;
     }
     const combined = (a,b) => a===0 || b===0 ? 0 : a===1 && b===1 ? 1 : null;
-    if (rules.routes.some((route) => route.id === 'side0')) {
+    if (planned.has('side0')) {
         rules.checks.F1=combined(walking.checks.side0,walking.checks.side2);
         rules.checks.F2=combined(walking.checks.side1,walking.checks.side3);
     }
