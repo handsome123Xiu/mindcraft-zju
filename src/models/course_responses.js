@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const RETRYABLE_STATUS = Object.freeze(new Set([429, 500, 502, 503, 504]));
 const RETRY_DELAYS_MS = Object.freeze([2000, 4000, 8000]);
 const MAX_RETRY_AFTER_MS = 30000;
+const NATIVE_TRUNCATION_RETRY_TOKENS = 8192;
 
 export function extractFinalText(response, stop = '***') {
     if (response.status && response.status !== 'completed') throw new Error('Incomplete model response');
@@ -56,21 +57,29 @@ export class CourseResponses {
         this.decisionProtocol = provider === 'DeepSeek' ? 'native_functions' : 'json_action';
     }
     async sendRequest(turns, systemMessage, stop = '***', options = {}) {
-        const { signal, retry = true } = options;
+        const { signal, retry = true, retryNetwork = false } = options;
         const provider = this.provider ?? 'Course';
-        let attempt = 0;
+        let attempt = 0, requestOptions = options;
         for (;;) {
             try {
-                return await this.requestOnce(turns, systemMessage, stop, options, attempt);
+                return await this.requestOnce(turns, systemMessage, stop, requestOptions, attempt);
             } catch (error) {
-                // Only an explicit transient status from the gateway qualifies.
-                // Timeouts, disconnects and malformed replies keep their meaning.
+                if (retry !== false && !signal?.aborted && provider === 'DeepSeek' && options.purpose === 'decision' &&
+                    options.nativeFunctions?.length && requestOptions === options && error.code === 'API_INCOMPLETE' &&
+                    error.outputBudget > 0 && error.outputBudget < NATIVE_TRUNCATION_RETRY_TOKENS &&
+                    (error.incompleteReason === 'max_output_tokens' || error.outputTokens >= error.outputBudget)) {
+                    requestOptions = { ...options, nativeOutputBudget: NATIVE_TRUNCATION_RETRY_TOKENS };
+                    continue;
+                }
                 const status = error?.httpStatus;
-                if (retry === false || signal?.aborted || error?.code !== 'API_HTTP_ERROR' || !RETRYABLE_STATUS.has(status)) throw error;
+                const retryableHttp = error?.code === 'API_HTTP_ERROR' && RETRYABLE_STATUS.has(status);
+                const retryableNetwork = retryNetwork && error?.code === 'API_NETWORK_ERROR';
+                if (retry === false || signal?.aborted || !(retryableHttp || retryableNetwork)) throw error;
                 if (attempt >= RETRY_DELAYS_MS.length) throw Object.assign(error, { retries: attempt });
                 const waitMs = retryDelay(status, error.retryAfterMs, attempt);
                 attempt++;
-                console.warn(`[${provider} API] ${this.modelName}: HTTP ${status}，${waitMs / 1000} 秒后自动重试（${attempt}/${RETRY_DELAYS_MS.length}）`);
+                const failure = retryableNetwork ? '网络连接中断' : 'HTTP ' + status;
+                console.warn(`[${provider} API] ${this.modelName}: ${failure}，${waitMs / 1000} 秒后自动重试（${attempt}/${RETRY_DELAYS_MS.length}）`);
                 await this.pauseBeforeRetry(waitMs, signal);
             }
         }
@@ -106,6 +115,10 @@ export class CourseResponses {
         if (nativeAction) {
             params.tools = nativeFunctions;
             params.tool_choice = 'required';
+            if (options.nativeOutputBudget) {
+                params.max_output_tokens = options.nativeOutputBudget;
+                record.retry_reason = 'native_output_truncated';
+            }
             // DeepSeek rejects forced tool_choice in thinking mode. Keep deep
             // reasoning for the separate blueprint skill, not routine actions.
             params.reasoning = { effort: 'none' };

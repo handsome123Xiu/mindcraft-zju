@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createBuildingLoop } from '../src/building/loop-agent.js';
+import { createBlueprintSkill } from '../src/building/planner.js';
 import { parseBuildMessage } from '../src/building/chat-input.js';
 import { formatTokenUsage } from '../src/building/token-usage.js';
 
@@ -60,6 +61,17 @@ function harness(script, options = {}) {
     return { agent, world, blocks, files, reports, calls, model };
 }
 
+{
+    const request = '长题卡'.repeat(1333) + '。';
+    const first = harness([plan()], { limits:{maxModelRequests:1} });
+    assert.equal((await first.agent.receiveMessage({...task,request})).status,'paused');
+    const state = first.files.get('state');
+    assert.equal(state.request,request);
+    assert.equal(state.messages[0].content,request);
+    assert.doesNotThrow(()=>harness([]).agent.restore(state));
+    await assert.rejects(harness([]).agent.receiveMessage({...task,request:request+'。'}),/超出长度/);
+}
+
 // The blueprint skill repairs the rejected draft before returning to the main loop.
 // The agent still chooses separate primitives, and an early finish is rejected.
 {
@@ -88,6 +100,23 @@ function harness(script, options = {}) {
     assert(h.calls.filter(call => call.isSkill).every(call => JSON.parse(call.turns[0].content).originalGoal));
     assert(h.calls.at(-1).context.runId === result.runId);
     assert.equal(h.files.get('state').status, 'completed');
+}
+
+// Repair feedback identifies the exact authored shape and preserves its geometry.
+{
+    const shape = { kind: 'box', min: [0, 0, 0], max: [1, 0, 0], block: 'stone' };
+    const design = createBlueprintSkill({
+        async sendRequest(turns) {
+            if (turns.length === 1) return JSON.stringify(geometry([{ ...shape, note: 'grounded' }]));
+            const { blueprintRepair } = JSON.parse(turns[1].content);
+            assert.equal(blueprintRepair.field, 'shapes[0].note');
+            assert.deepEqual(blueprintRepair.suggestedEdit, { index: 0, shapes: [shape] });
+            return JSON.stringify({ edits: [blueprintRepair.suggestedEdit] });
+        },
+    });
+    const result = await design({ request, origin: [0, 0, 0], context: { benchmarkFrame: {} } });
+    assert.deepEqual(result.shapes, [shape]);
+    assert.equal(result.blueprint.blocks.length, 2);
 }
 
 // Revision cannot discard completed geometry. The main model receives the rejection
@@ -519,6 +548,18 @@ assert.equal(parseBuildMessage('我想要一座石砖小屋', 'andy').action, 'm
     const completed = await h.agent.resume();
     assert.equal(completed.status, 'completed');
     assert.equal(completed.runId, paused.runId);
+}
+
+// A Benchmark provider outage preserves a resumable run instead of a construction failure.
+{
+    const h = harness([() => { throw Object.assign(new Error('DeepSeek API: HTTP 402'),
+        { code: 'API_HTTP_ERROR', httpStatus: 402 }); }], { world: { benchmarkFinishRequirements: [] } });
+    const paused = await h.agent.start(task);
+    assert.equal(paused.status, 'paused');
+    assert.equal(paused.infrastructurePause, true);
+    assert.equal(paused.infrastructureRetryable, false);
+    assert.equal(h.files.get('state').result.infrastructurePause, true);
+    assert.match(paused.reason, /HTTP 402/);
 }
 
 // Formatting failures with different parser offsets still hit a bounded limit.

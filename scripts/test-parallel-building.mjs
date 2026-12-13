@@ -61,6 +61,24 @@ try {
     assert(call('beta', 'inbox').some(event => event.payload.text === 'Please move aside'));
 } finally { runtime.close(); }
 
+// Parallel scopes remain mutually exclusive when the lead registers them by hand.
+{
+    const parallel = TEAM_PRESETS.parallel();
+    const guarded = createTeamRuntime({ spec: parallel });
+    try {
+        const session = guarded.connect('lead');
+        const call = (method, args) => guarded.request('lead', session, method, { runId:'scoped', ...args });
+        call('open_run', { id:'scoped', owner:'tester', request:'Build cake', dimension:'overworld', origin:[0,0,0] });
+        call('publish', { previousVersion:0, assignment, design:{origin:[0,0,0]} });
+        const first = { key:'bottom', recipient:'builder1', partIds:['part-1'], blueprintVersion:1,
+            description:'Build the bottom', success:'Verify the bottom' };
+        const saved = call('delegate', first);
+        assert.equal(call('delegate', first).taskId,saved.taskId);
+        assert.throws(()=>call('delegate',{...first,key:'repeat',recipient:'builder2'}),/并行施工范围与未结束工单重叠/);
+        assert.equal(call('delegate',{...first,key:'side',recipient:'builder3',partIds:['part-2']}).status,'queued');
+    } finally { guarded.close(); }
+}
+
 // An idle worker can move/respond, but cannot revive its completed task or
 // mutate construction. A duplicate inbox delivery must not trigger a new turn.
 {

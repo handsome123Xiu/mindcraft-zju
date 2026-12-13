@@ -53,6 +53,45 @@ try {
         { purpose: 'decision', nativeFunctions: functions })), action);
     assert.equal(model.params.reasoning.effort, 'high', 'blueprint/startup parameters remain independent');
     assert.equal(model.params.text.format.type, 'json_object');
+    {
+        const healthyFetch = globalThis.fetch;
+        const bodies = [], billed = [];
+        globalThis.fetch = async (_url, options) => {
+            const body = JSON.parse(options.body);
+            bodies.push(body);
+            const response = bodies.length === 1 ? {
+                status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+                output: [call], usage: { output_tokens: 4096 }
+            } : { status: 'completed', output: [call], usage };
+            return { ok: true, status: 200, json: async () => response };
+        };
+        const decision = await model.sendRequest([], 'same decision', null, {
+            purpose:'decision',nativeFunctions:functions,onUsage:value=>billed.push(value),
+        });
+        assert.deepEqual(parseAction(decision),action);
+        assert.deepEqual(bodies.map(body=>body.max_output_tokens),[4096,8192]);
+        assert.deepEqual(bodies[1],{...bodies[0],max_output_tokens:8192});
+        assert.equal(billed.length,2,'truncated and complete responses are both accounted for');
+        assert.equal(model.params.max_output_tokens,4096);
+        globalThis.fetch = healthyFetch;
+    }
+    {
+        const healthyFetch = globalThis.fetch;
+        const calls = [];
+        const retryingModel = Object.assign(Object.create(model), {
+            async pauseBeforeRetry(ms) { assert(ms > 0); },
+        });
+        globalThis.fetch = async (...args) => {
+            calls.push(args[1].body);
+            if (calls.length === 1) throw new TypeError('connection reset');
+            return healthyFetch(...args);
+        };
+        assert.deepEqual(parseAction(await retryingModel.sendRequest([], 'retry benchmark decision', null,
+            { purpose:'decision',nativeFunctions:functions,retryNetwork:true })),action);
+        assert.equal(calls.length,2);
+        assert.equal(calls[0],calls[1],'retry the same read-only decision before executing tools');
+        globalThis.fetch = healthyFetch;
+    }
     // 共享黑板草稿与 design_blueprint 同样处理：预留推理+几何的输出预算、走 JSON 模式；
     // 截断恢复请求把 reasoning 关掉（run 75840a17 的根因就是这里只有 4096）。
     {

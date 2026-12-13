@@ -82,7 +82,8 @@ export function compileBlueprint(spec, origin, availableMaterials = MATERIALS) {
             opening: ['kind', 'min', 'max'] };
         if (Object.hasOwn(fields, kind)) {
             const unsupported = Object.keys(shape).filter(key => key !== 'part' && !fields[kind].includes(key));
-            if (unsupported.length) throw shapeError(index, unsupported[0], '蓝图形状未知字段 ' + unsupported.join(',') + '；当前不支持方块朝向、状态、隐式 hollow 或其他扩展字段');
+            if (unsupported.length) throw shapeError(index, unsupported[0], '蓝图形状未知字段 ' + unsupported.join(',') + '；当前不支持方块朝向、状态、隐式 hollow 或其他扩展字段',
+                { unknownFields: unsupported });
         }
         if (kind === 'opening') {
             const region = bounds(shape, kind);
@@ -107,8 +108,11 @@ export function compileBlueprint(spec, origin, availableMaterials = MATERIALS) {
             validateOffset(region.min, index, 'min');
             validateOffset(region.max, index, 'max');
             const axes = region.min.map((n, i) => n === region.max[i] ? -1 : i).filter(i => i !== -1);
-            if (kind === 'shell' && axes.length !== 3) throw new Error('shell 表示含底和顶的三维外壳，各轴至少 2 格；平面边框请用 frame，实心平面请用 box');
-            if (kind === 'frame' && axes.length !== 2) throw new Error('frame 必须是有两个非零跨度的平面边框');
+            if (kind === 'shell' && axes.length !== 3)
+                throw shapeError(index, 'kind', 'shell 表示含底和顶的三维外壳，各轴至少 2 格；平面边框请用 frame，实心平面请用 box');
+            if (kind === 'frame' && axes.length !== 2)
+                throw shapeError(index, 'kind', 'frame 必须是有两个非零跨度的平面边框，三轴中恰好一轴的 min 和 max 相等',
+                    { min:region.min, max:region.max });
             if (kind === 'replace') {
                 try {assertMaterial(shape.from, availableMaterials);}
                 catch(error){materialIssues.set(index,shapeError(index,'from',error.message));continue;}
@@ -138,18 +142,20 @@ export function compileBlueprint(spec, origin, availableMaterials = MATERIALS) {
             local.delete(pos.join(','));
         }
     }
-    const blocks = [...local.values()].map(({ pos, block }) => ({ pos: pos.map((n, i) => n + base[i]), block }));
+    const solids = [...local.values()].filter(cell => cell.block !== 'air');
+    const blocks = solids.map(({ pos, block }) => ({ pos: pos.map((n, i) => n + base[i]), block }));
     if (!blocks.length) throw new Error('蓝图没有待建方块');
     const min = [...blocks[0].pos];
     const max = [...min];
-    const clearance = [...domain].filter(([key]) => !local.has(key)).map(([, pos]) => pos.map((n, i) => n + base[i]));
+    const clearance = [...domain].filter(([key]) => !local.has(key) || local.get(key).block === 'air')
+        .map(([, pos]) => pos.map((n, i) => n + base[i]));
     for (const pos of [...blocks.map(cell => cell.pos), ...clearance]) {
         pos.forEach((n, i) => {
             min[i] = Math.min(min[i], n);
             max[i] = Math.max(max[i], n);
         });
     }
-    const grouped = [...parts.values()].map(part => ({ ...part, positions: [...local.values()]
+    const grouped = [...parts.values()].map(part => ({ ...part, positions: solids
         .filter(cell => cell.part === part.id).map(cell => cell.pos.map((n, i) => n + base[i])) })).filter(part => part.positions.length);
     return { version: 1, bounds: bounds({ min, max }, 'blueprint.bounds'), blocks, clearance, parts: grouped };
 }

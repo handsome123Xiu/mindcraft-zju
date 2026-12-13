@@ -102,6 +102,13 @@ export async function startBuildingAgent() {
                 world.validateBlueprint = (blueprint, origin, region, options) => validateBenchmarkBlueprint(blueprint, world, trialSite, origin, region, options);
                 world.benchmarkDesignFrame = (origin, region) => benchmarkDesignFrame(trialSite, origin, region);
                 world.benchmarkFinishRequirements = trialSite.task?.criteria;
+                if (trialSite.preset === 'parallel') world.benchmarkParallel = true;
+                if (trialSite.taskId === 'T05' && trialSite.preset === 'debating') {
+                    const { siteLayout, toWorld } = await import('../../benchmark/tasks.js');
+                    world.benchmarkReviewDistricts = siteLayout(trialSite.task,trialSite.preset)[0].districts.map(({min,max})=>({
+                        min:toWorld(min,trialSite.origin), max:toWorld(max,trialSite.origin),
+                    }));
+                }
                 world.assertBenchmarkWrite=benchmarkWriteGuard(trialSite);
             }
             // 队友通信：直投优先，离线队友写入其文件信箱，由对方决策间隙取信。
@@ -112,7 +119,7 @@ export async function startBuildingAgent() {
             const botsDir = join('bots');
             const unregister = registerPeer(name, async message => {
                 console.log('[Peer <- ' + message.from + ']', message.text);
-                await controller.receiveMessage({ request: '[来自队友 ' + message.from + '] ' + message.text,
+                await controller.receiveMessage({ request: message.text,
                     origin: null, owner: message.from, peerMessage: true });
             });
             bot.once('end', unregister);
@@ -147,7 +154,7 @@ export async function startBuildingAgent() {
                     for (const message of incoming) {
                         drainMailboxCache.add(message.from);
                         console.log('[Mailbox <- ' + message.from + ']', message.text);
-                        await controller.receiveMessage({ request: '[来自队友 ' + message.from + '] ' + message.text,
+                        await controller.receiveMessage({ request: message.text,
                             origin: null, owner: message.from, peerMessage: true });
                     }
                 } catch { /* 信箱不存在或正在轮转 */ }
@@ -243,6 +250,9 @@ export async function startBuildingAgent() {
                         else console.log('[Build] 尝试拆除 ' + data.attempts + ' 次，目标 ' + data.total + ' 格');
                         return;
                     }
+                    if (event === 'result' && data.infrastructurePause && process.connected)
+                        process.send({type:'benchmark_error',kind:'model_service',error:data.reason,
+                            retryable:data.infrastructureRetryable === true});
                     const first = data.differences?.[0];
                     const progress = data.total == null ? '' : ' ' + data.verified + '/' + data.total + ' 格核验通过';
                     const reasons = {
@@ -293,7 +303,8 @@ export async function startBuildingAgent() {
                 process.on('message', onBenchmarkTask);
                 bot.once('end', () => process.off('message', onBenchmarkTask));
                 if (checked.ok) process.send({ type: 'benchmark_ready' });
-                else process.send({ type: 'benchmark_error', error: '启动API检测未通过' });
+                else process.send({ type: 'benchmark_error', kind:'startup', error: '启动API检测未通过：' + checked.reason,
+                    retryable: checked.retryable === true });
             }
             if (checked.ok) tell(name + ' 已就绪，可直接聊天、提问或描述任务；私聊可用 /msg ' + name + ' 你好');
             else tell('机器人仍在线；请检查 API 配置和服务状态，后续消息会再次尝试调用 API。');

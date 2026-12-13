@@ -1,11 +1,12 @@
 import { mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { getTask, isParkLayout, PARK_LAYOUT_VERSION, PRESETS, TASKS, toWorld } from './tasks.js';
 import { saveJson, readJson, readUsage } from './files.js';
 import { scoreBreakdown, usageFromRecords } from './scoring.js';
 import { acquireBatchLock } from './lock.js';
-import { reservePlots, validateOrigin } from './plots.js';
+import { compactPlot, reservePlots, validateOrigin } from './plots.js';
 import { compactParkLayout } from './park.js';
 import { contains } from './rules.js';
 import { worldSignature } from './walking-evidence.js';
@@ -56,6 +57,8 @@ export function validateBatch(options) {
         throw new Error('请确认分配区域可用于独立工地布场');
     validateOrigin(c.origin ?? [128, -61, 128]);
     if (c.nearSpawn!=null && typeof c.nearSpawn!=='boolean') throw new Error('自动选址参数无效');
+    if (c.reuseMatrixFrom != null && (typeof c.reuseMatrixFrom !== 'string' || !/^batch-[a-z0-9-]+$/.test(c.reuseMatrixFrom)))
+        throw new Error('复用场地的原批次 ID 无效');
     const pricingMode = c.pricingMode ?? 'reported-cache';
     if (!['reported-cache', 'all-input-uncached'].includes(pricingMode)) throw new Error('定价口径无效');
     let price = null;
@@ -76,7 +79,8 @@ export function validateBatch(options) {
         budget: c.budget,
         port: c.port,
         origin: c.origin ?? [128, -61, 128],
-        nearSpawn: c.nearSpawn ?? (c.origin==null),
+        nearSpawn: !c.reuseMatrixFrom && (c.nearSpawn ?? (c.origin==null)),
+        ...(c.reuseMatrixFrom ? {reuseMatrixFrom:c.reuseMatrixFrom} : {}),
         profile: c.profile,
         judgeProfile: c.judgeProfile,
         confirmReset: true,
@@ -92,6 +96,7 @@ export function createBenchmarkRunner({
     driver,
     now = Date.now,
     onChange = () => {},
+    autoRecoverDelayMs = 30000,
 }) {
     let batch = null,
         active = null,
@@ -133,8 +138,10 @@ export function createBenchmarkRunner({
                     return;
                 }
             }
-            for (const job of batch.jobs.filter((j) => runnable.has(j.status))) {
+            const queue = batch.jobs.filter((job) => runnable.has(job.status));
+            for (let index = 0; index < queue.length; index++) {
                 if (signal.aborted) break;
+                const job = queue[index];
                 const path = join(directory, batch.id, job.id);
                 await mkdir(path, { recursive: true });
                 if(venues.length) {
@@ -170,6 +177,10 @@ export function createBenchmarkRunner({
                         resume: job.status==='paused_trial',
                         phase: async (status) => {
                             job.status = status;
+                            if (status === 'running') {
+                                delete job.error;
+                                if (job.constructionStatus === 'paused') delete job.constructionStatus;
+                            }
                             await persist();
                         },
                         onProgress: async (progress) => {
@@ -180,6 +191,19 @@ export function createBenchmarkRunner({
                     if (result?.paused) {
                         job.status=result.requeue?'queued':'paused_trial';
                         job.constructionStatus='paused';
+                        if (result.infrastructureError) {
+                            job.error = result.infrastructureError;
+                            if (result.retryableModelService && !job.autoRecoveredModelService && !signal.aborted) {
+                                job.autoRecoveredModelService = true;
+                                await persist();
+                                await delay(autoRecoverDelayMs, undefined, {signal}).catch(error => {
+                                    if (!signal.aborted) throw error;
+                                });
+                                index--;
+                                continue;
+                            }
+                            fatal = true;
+                        }
                         break;
                     }
                     if (result) {
@@ -328,6 +352,14 @@ export function createBenchmarkRunner({
                 jobs,
             };
             try {
+                const source=config.reuseMatrixFrom ? await load(config.reuseMatrixFrom) : null;
+                if (source) {
+                    if (source.config.layout!==config.layout || source.config.repeats<config.repeats)
+                        throw new Error('原场地的布局版本或轮数无法覆盖本次批次');
+                    validateOrigin(source.matrixOrigin);
+                    config.origin=toWorld([0,-1,0],source.matrixOrigin);
+                    if (source.worldSpawn) batch.worldSpawn=source.worldSpawn;
+                }
                 const site=config.nearSpawn ? await driver.readWorldSite(config) : undefined;
                 if (cancelRequested) throw new Error('选址已取消');
                 if (site) {
@@ -341,14 +373,26 @@ export function createBenchmarkRunner({
                 jobs.sort((a,b)=>a.repeat-b.repeat||
                     ((config.presets.indexOf(a.preset)-a.repeat+1+config.presets.length)%config.presets.length)-
                     ((config.presets.indexOf(b.preset)-b.repeat+1+config.presets.length)%config.presets.length));
-                const allocation = await reservePlots(directory, surfaceOrigin, jobs, config.repeats,{spawn,layout:config.layout});
+                let allocation;
+                if (source) {
+                    const entries=(await readdir(directory,{withFileTypes:true}))
+                        .filter(entry=>entry.isDirectory() && /^batch-[a-z0-9-]+$/.test(entry.name));
+                    const existing=await Promise.all(entries.map(entry=>optionalJson(join(directory,entry.name,'batch.json'))));
+                    const requested=new Set(jobs.map(job=>job.repeat+':'+job.preset));
+                    const conflicts=existing.filter(other=>other?.matrixOrigin?.every((value,axis)=>value===surfaceOrigin[axis]))
+                        .flatMap(other=>other.jobs.filter(job=>requested.has(job.repeat+':'+job.preset)));
+                    if (conflicts.length) throw new Error('原场地的所选范式公园已有测试记录，不能覆盖');
+                    allocation={base:surfaceOrigin,plots:jobs.map(job=>compactPlot(surfaceOrigin,job.taskId,job.preset,job.repeat,config.layout))};
+                } else {
+                    allocation=await reservePlots(directory,surfaceOrigin,jobs,config.repeats,{spawn,layout:config.layout});
+                }
                 batch.matrixOrigin = allocation.base;
                 jobs.forEach((job, index) => {
                     job.plot = allocation.plots[index];
                     job.origin = job.plot.origin;
                 });
                 const parks=Array.from({length:config.repeats},(_,i)=>PRESETS
-                    .map(preset=>compactParkLayout(allocation.base,i+1,preset))).flat();
+                    .map(preset=>compactParkLayout(allocation.base,i+1,preset,config.layout))).flat();
                 if(config.decoratePark) for(const job of jobs) {
                     const park=parks.find(park=>park.repeat===job.repeat&&park.preset===job.preset);
                     job.plot.fixedBlocks=park.fixedBlocks.filter(({pos})=>contains(job.plot.bounds,pos));
@@ -385,17 +429,18 @@ export function createBenchmarkRunner({
                 const index = batch.jobs.findIndex(job => job.id === jobId);
                 const job = batch.jobs[index];
                 const venue = job && batch.venues?.[job.repeat+':'+job.preset];
+                const recordedEmpty = job?.judgment?.noArtifact===true && job?.progress?.changedBlocks===0;
                 if (!batch.config.decoratePark || !isParkLayout(batch.config.layout) || !venue?.ready ||
-                    !job.plot || job.plot.staged || job.status !== 'completed' || job.constructionStatus !== 'construction_failed')
+                    !job.plot || job.plot.staged || job.status !== 'completed' || (job.constructionStatus !== 'construction_failed' && !recordedEmpty))
                     throw new Error('原址补跑要求已布置公园内、已结算且施工失败的正式工位');
                 const path = join(directory,id,jobId);
                 const [baseline,checkpoint] = await Promise.all([
                     readJson(join(path,'baseline.json')), readJson(join(path,'checkpoint.json')),
                 ]);
                 if (checkpoint.id !== jobId || checkpoint.origin?.join(',') !== job.origin.join(',') ||
-                    checkpoint.planned?.length !== 0 || checkpoint.pids?.length !== 0 ||
+                    checkpoint.pids?.length !== 0 || job.progress?.changedBlocks > 0 ||
                     checkpoint.worldSignature !== worldSignature(baseline))
-                    throw new Error('原试验有蓝图、施工记录或现场变化，无法按空工位补跑');
+                    throw new Error('原试验仍有施工进程、已落块或现场与基线不同，无法按空工位补跑');
                 await driver.preflight(batch.config);
                 if (cancelRequested) throw new Error('原址补跑已取消');
                 const { taskId, preset, repeat, freedom, plot, origin } = job;
@@ -427,7 +472,8 @@ export function createBenchmarkRunner({
                     batch.config.port=port;
                 }
                 releaseLock = await acquireBatchLock(directory);
-                for (const job of batch.jobs.filter(({status})=>pendingPhases.has(status)||status==='paused_trial')) {
+                for (const job of batch.jobs.filter(({status,error})=>pendingPhases.has(status)||status==='paused_trial'||
+                    (status==='infrastructure_error' && /^\[Benchmark\] \S+: (?:启动API检测未通过|用户消息 不能为空或超出长度限制|工程目标 无效)/.test(error??'')))) {
                     const path=join(directory,batch.id,job.id);
                     const result=await optionalJson(join(path,'result.json'));
                     const submission=await optionalJson(join(path,'submission.json'));
@@ -435,7 +481,7 @@ export function createBenchmarkRunner({
                     if (result?.status==='completed') Object.assign(job,result);
                     else if (submission) { Object.assign(job,submission); job.status='judging'; }
                     else if (checkpoint) job.status='paused_trial';
-                    else if (job.status==='preparing') job.status='queued';
+                    else if (job.status==='preparing' || job.status==='infrastructure_error') job.status='queued';
                     else { job.status='infrastructure_error'; job.error='施工没有可验证的 checkpoint，已保留原工地'; }
                 }
                 if (!batch.jobs.some((j) => runnable.has(j.status))) {

@@ -238,11 +238,12 @@ function fixture(script, options = {}) {
     const send = createMessageSender(bot, { log() {} });
     await send('tester', '/kill @a');
     assert.deepEqual(whispers.shift(), ['tester', '/kill @a']);
-    const text = '飞行🦅'.repeat(100);
+    const text = '飞行🦅'.repeat(1000);
     const sent = await send('tester', text);
     assert.equal(sent.parts, whispers.length);
     assert.equal(whispers.map(item => item[1]).join(''), text);
     assert(whispers.every(item => item[1].length <= 120 && item[1].isWellFormed()));
+    await assert.rejects(send('tester', text+'。'), /4000/);
     await assert.rejects(send('tester /op', 'hi'), /接收者/);
     await assert.rejects(send('tester', 'a\n/kill @a'), /控制字符/);
     const abort = new AbortController(); abort.abort();

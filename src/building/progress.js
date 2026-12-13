@@ -8,6 +8,7 @@ export function createProgressTracker(job, world) {
     let maxDone = 0;
     let planned = false;
     const bestDesignErrors=new Map();
+    const reviewedDraftShapes = new Map();
     function observe(key, value) {
         if (value == null) return false;
         const hash = createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -42,21 +43,32 @@ export function createProgressTracker(job, world) {
                 occupied: job.observation.occupied, offset: job.observation.offset, unloaded: job.observation.unloaded }),
             observe('inspection', job.lastInspection && { verified: job.lastInspection.verified, differences: job.lastInspection.differences })
         ];
-        if (['inspect_block', 'inspect_blueprint', 'inspect_part', 'list_materials'].includes(action?.name) && output && output.status !== 'error') {
-            facts.push(observe(action.name, output));
-        }
-        if(action?.name==='read_blackboard'&&output?.status==='observed') facts.push(observe('blackboardRead',output));
-        if(job.teamContext?.blackboard && action?.name==='claim_part' && output?.status==='claimed') {
-            facts.push(observe('blackboardLease',[output.partId,output.blueprintVersion,output.owner,output.token]));
-        }
-        for(const step of output?.steps??[]) if(step.name==='read_blackboard'&&step.status==='ok') facts.push(observe('blackboardRead',step.result));
-        // Dispatch/consent is real progress even before the next runtime refresh.
-        const teamResult = result => {
+        const toolResult = (name, result) => {
+            if (['inspect_block', 'inspect_blueprint', 'inspect_part', 'list_materials'].includes(name) &&
+                result && result.status !== 'error') facts.push(observe(name,result));
+            if (name==='read_blackboard' && result?.status==='observed') facts.push(observe('blackboardRead',result));
+            if (name === 'parallel_drafts' && result?.status === 'observed' && result.draft && result.shapes?.length) {
+                const { draft, shapes, offset } = result;
+                const key = JSON.stringify([draft.id, draft.version]);
+                if (!reviewedDraftShapes.has(key)) reviewedDraftShapes.set(key, new Set());
+                const reviewed = reviewedDraftShapes.get(key);
+                const before = reviewed.size;
+                const start = offset ?? (result.nextOffset ?? draft.shapeCount) - shapes.length;
+                for (let index = start; index < start + shapes.length; index++) reviewed.add(index);
+                facts.push(reviewed.size > before);
+            }
+            if (name==='claim_part' && result?.status==='claimed') {
+                const identity = [result.partId,result.blueprintVersion,result.owner];
+                if (job.teamContext?.blackboard) identity.push(result.token);
+                facts.push(observe('partClaim',identity));
+            }
+            // Dispatch is real progress even before the next runtime refresh.
+            if (['error','blocked'].includes(result?.status)) return;
             if (result?.taskId) facts.push(observe('task:' + result.taskId, [result.status, result.taskId]));
             if (result?.proposal?.id) facts.push(observe('proposal:' + result.proposal.id, result.proposal.status));
         };
-        if (!['error', 'blocked'].includes(output?.status)) teamResult(output);
-        for (const step of output?.steps ?? []) if (!['error', 'blocked'].includes(step.status)) teamResult(step.result);
+        toolResult(action?.name,output);
+        for (const step of output?.steps ?? []) if (!['error', 'blocked'].includes(step.status)) toolResult(step.name,step.result);
         if (!planned && job.plan.steps.length) { planned = true; facts.push(true); }
         const done = job.plan.steps.filter(step => step.status === 'done').length;
         if (done > maxDone) { maxDone = done; facts.push(true); }

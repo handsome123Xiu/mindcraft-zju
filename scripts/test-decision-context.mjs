@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createDecisionRequest } from '../src/building/loop-agent.js';
-import { compactObservation, recentModelEvents, actionStats } from '../src/building/decision-context.js';
+import { compactDecisionContext, compactObservation, recentModelEvents, actionStats } from '../src/building/decision-context.js';
 import { parseAction } from '../src/building/action-protocol.js';
 import { TEAM_PRESETS } from '../src/building/team-state.js';
 import { createTeamRuntime } from '../src/building/team-runtime.js';
@@ -14,6 +14,35 @@ const blueprint = compileBlueprint({ shapes: [
 ] }, [10,0,10]);
 const differences = Array.from({ length: 128 }, (_, x) => ({ pos: [x,0,0], block: 'stone', actual: 'air', reason: 'missing' }));
 const suggestions = { actions: [{ name: 'place_block', args: { position: [10,0,10], block: 'stone', partId: 'part-1', assignmentVersion: 1 } }] };
+{
+    const {context}=compactDecisionContext({
+        plan:{steps:[]},blueprint:{version:1},
+        team:{role:'builder',runtime:true,ownClaimedParts:['part-1'],unallocatedWork:[{partId:'part-1',unallocated:1}],
+            recoveryTasks:[{id:'blocked',missingSupport:[{partId:'part-1',pos:[10,0,10]}]}]},
+        constructionChecklist:{remainingCells:3},recentEvents:[{kind:'feedback',name:'inspect_part',output:{suggestions}}],
+    });
+    assert.match(context.nextStep,/已认领 nextPlacement/);
+    assert.deepEqual(context.nextPlacement.arguments,suggestions.actions[0].args);
+}
+{
+    const feedback={kind:'feedback',name:'inspect_part',output:{suggestions}};
+    const claim={kind:'feedback',name:'batch',output:{steps:[
+        {name:'claim_part',result:{status:'claimed',partId:'part-1'}},
+        {name:'get_build_checklist',result:{status:'observed'}},
+    ]}};
+    const view=(journal,version=1,parts=['part-1'])=>compactDecisionContext({
+        plan:{steps:[]},blueprint:{version},recentEvents:recentModelEvents(journal),canFinishProject:true,
+        constructionChecklist:{remainingCells:3},
+        team:{runtime:true,ownClaimedParts:parts,tasks:[{status:'completed'}]},
+    }, journal).context;
+    const continued=view([feedback,claim]);
+    assert.deepEqual(continued.nextPlacement.arguments,suggestions.actions[0].args);
+    assert.match(continued.nextStep,/已认领 nextPlacement/);
+    assert.equal(view([feedback,claim],2).nextPlacement,undefined,'stale blueprint advice is discarded');
+    assert.equal(view([feedback,claim],1,[]).nextPlacement,undefined,'a claim is required');
+    assert.equal(view([feedback,claim,{kind:'feedback',name:'place_block',output:{status:'completed'}}]).nextPlacement,
+        undefined,'a write invalidates the earlier advice');
+}
 {
     const repeated=Array.from({length:7},()=>({kind:'feedback',name:'inspect_part',output:{remaining:31,suggestions}}));
     const original=structuredClone(repeated);
@@ -36,6 +65,74 @@ const job = { request: 'Build the whole cake, with decoration', owner: 'tester',
 const before = JSON.stringify(job);
 const team = { self: 'lead', runtime: true, spec: () => spec };
 const world = { position: [10,0,10], dimension: 'overworld' };
+{
+    const competitive=TEAM_PRESETS.competitive();
+    const lead={self:'lead',runtime:true,spec:()=>competitive};
+    const candidate={id:'winner',to:'candidate_b',partIds:[],status:'queued'};
+    const state={...job,events:[],teamContext:{tasks:[candidate],parallelReview:{drafts:[],selection:{taskId:'winner'}}}};
+    const waiting=createDecisionRequest(state,world,{},'lead',lead);
+    assert(!waiting.nativeFunctions.some(fn=>fn.name==='finish'));
+    assert.match(JSON.parse(waiting.turns[0].content).nextStep,/wait_for_team/);
+    candidate.status='completed';
+    assert(createDecisionRequest(state,world,{},'lead',lead).nativeFunctions.some(fn=>fn.name==='finish'));
+}
+{
+    const competitive = { ...TEAM_PRESETS.competitive(), benchmarkSites: [{ origin: [10, 1, 10] }] };
+    const lead = { self: 'lead', runtime: true, spec: () => competitive };
+    const drafts = ['draft-a', 'draft-b'].map(id => ({ id, version: 1, status: 'completed', shapeCount: 2 }));
+    const page = (draft, offset) => ({ draft, offset, shapes: [{ kind: 'point' }] });
+    const first = { kind: 'feedback', name: 'batch', output: { steps: drafts.map(draft =>
+        ({ name: 'parallel_drafts', result: page(draft, 0) })) } };
+    const last = draft => ({ kind: 'feedback', name: 'parallel_drafts', output: page(draft, 1) });
+    const state = { ...job, events: [first, last(drafts[0])], teamContext: { parallelReview: { drafts } } };
+    const protocol = () => createDecisionRequest(state, world, {}, 'lead', lead);
+    const draftSchema = () => protocol().nativeFunctions.find(fn => fn.name === 'parallel_drafts').parameters;
+    assert.deepEqual(draftSchema().properties.operation.enum, ['read', 'select']);
+    state.events.push(last(drafts[1]));
+    assert.deepEqual(draftSchema().properties.operation.enum, ['select']);
+    assert.deepEqual(draftSchema().properties.draftId.enum, ['draft-a', 'draft-b']);
+    assert(draftSchema().required.includes('reason'));
+    assert(!protocol().nativeFunctions.some(fn => fn.name === 'list_tasks'), 'completed review cannot restart polling');
+    state.teamContext.parallelReview.selection = { draftId: 'draft-a' };
+    assert.deepEqual(draftSchema().properties.operation.enum, ['read', 'select']);
+}
+{
+    const journal=[
+        {kind:'feedback',name:'inspect_part',output:{suggestions}},
+        {kind:'feedback',name:'get_tool_help',output:{status:'observed'}},
+    ];
+    const winner=compactDecisionContext({
+        plan:{steps:[]},blueprint:{version:1},recentEvents:recentModelEvents(journal),
+        constructionChecklist:{remainingCells:3},
+        team:{assignment:{kind:'selected_construction',partIds:['part-1']}},
+    },journal).context;
+    assert.match(winner.nextStep,/直接调用该函数/);
+    assert.deepEqual(winner.nextPlacement.arguments,suggestions.actions[0].args);
+    const competitive = TEAM_PRESETS.competitive();
+    const worker = { self: 'candidate_a', runtime: true, spec: () => competitive };
+    const workerTask = { id: 'winner', kind: 'selected_construction', partIds: ['part-1'] };
+    const support = { supportingParts: [{ partId: 'part-1', actions: suggestions.actions }] };
+    const events = [{ kind: 'feedback', name: 'inspect_part', output: support }, journal[1]];
+    const scoped = createDecisionRequest({ ...job, teamTask: workerTask, events }, world, {}, 'candidate_a', worker, []);
+    assert.deepEqual(JSON.parse(scoped.turns[0].content).nextPlacement.arguments, suggestions.actions[0].args);
+    assert(scoped.nativeInstructions.includes('place_block ' + JSON.stringify(suggestions.actions[0].args)));
+    const two = [...suggestions.actions, { name: 'place_block',
+        args: { ...suggestions.actions[0].args, position: [11,0,10] } }];
+    events[0].output = { suggestions: { actions: two } };
+    const paired = createDecisionRequest({ ...job, teamTask: workerTask, events }, world, {}, 'candidate_a', worker, []);
+    assert.deepEqual(JSON.parse(paired.turns[0].content).nextPlacements.map(entry=>entry.arguments), two.map(entry=>entry.args));
+    assert.match(paired.nativeInstructions,/一轮内按所列顺序/);
+    const stale = createDecisionRequest({ ...job, assignmentVersion: 2, teamTask: workerTask, events }, world, {}, 'candidate_a', worker, []);
+    assert.equal(JSON.parse(stale.turns[0].content).nextPlacement, undefined);
+}
+{
+    const rejected = { ...job, assignment:null, design:null, events:[], benchmarkDesignRepair:{
+        feedback:{code:'INVALID_BLUEPRINT_GEOMETRY',field:'shapes[4].kind',message:'frame 必须是平面边框'},
+    }};
+    const view=JSON.parse(createDecisionRequest(rejected,world,{}).turns[0].content);
+    assert.equal(view.blueprintRepair.field,'shapes[4].kind');
+    assert.match(view.nextStep,/design_blueprint.*继续修正同一份草案/);
+}
 const request = createDecisionRequest(job, world, {}, 'lead', team);
 const context = JSON.parse(request.turns[0].content);
 assert.equal(context.ORIGINAL_GOAL, job.request);
@@ -180,6 +277,29 @@ const track = createProgressTracker(job, { snapshot: () => world });
 assert(track({ action: 'tool', name: 'delegate_task' }, { taskId: 'new-task', status: 'queued' }).progressed);
 assert(!track({ action: 'tool', name: 'delegate_task' }, { taskId: 'new-task', status: 'queued' }).progressed, 'same retry is not progress');
 
+{
+    const trackReview = createProgressTracker(job, { snapshot: () => world });
+    const review = (offset, length, id = 'draft-a') => ({ status: 'observed',
+        draft: { id, version: 1, shapeCount: 81 }, offset, nextOffset: offset + length < 81 ? offset + length : null,
+        shapes: Array.from({ length }, () => ({ kind: 'box' })) });
+    const batch = (...pages) => ({ status: 'completed',
+        steps: pages.map(result => ({ name: 'parallel_drafts', status: 'observed', result })) });
+    const read = { action: 'tool', name: 'parallel_drafts' };
+    const readTogether = { action: 'batch' };
+    assert(trackReview(read, review(0, 32)).progressed);
+    assert(trackReview(readTogether, batch(review(32, 32), review(0, 32, 'draft-b'))).progressed);
+    const lastPages = batch(review(64, 17), review(32, 32, 'draft-b'));
+    assert(trackReview(readTogether, lastPages).progressed);
+    assert(!trackReview(read, review(24, 32)).progressed, 'overlapping rereads do not count as review progress');
+    assert(!trackReview(readTogether, batch(review(64, 17))).progressed, 'repeating the terminal page does not count');
+    const events = recentModelEvents([{ kind: 'feedback', name: 'batch', output: lastPages }]);
+    assert.deepEqual(events[0].output.steps.map(step => step.result.nextOffset), [null, 64],
+        'the model sees the actual pagination returned by bundled draft reads');
+    const { context } = compactDecisionContext({ plan: { steps: [] },
+        team: { assignment: { kind: 'blueprint_draft' } }, blueprintRepair: { code: 'BENCHMARK_BLOCK_LIMIT' } });
+    assert.match(context.nextStep, /design_blueprint，省略全部参数/);
+}
+
 // 协商进展也算进展（run 50d8f16e：入口等成员【同意】期间被判空转并熔断，
 // 而两位成员同意已经到达）。自己的消息不算，别人表态/新团队事件才算。
 {
@@ -245,4 +365,13 @@ assert(!track({ action: 'tool', name: 'delegate_task' }, { taskId: 'new-task', s
     assert(worstView.turns[0].content.length < 62000, '最坏上下文仍远小于响应截断上限');
 }
 
+{
+    const debating=TEAM_PRESETS.peers();
+    const team={self:'arch_1',runtime:true,spec:()=>debating};
+    const view=createDecisionRequest({...job,events:[]},world,{},'arch_1',team);
+    assert(view.nativeFunctions.some(fn=>fn.name==='claim_part'),'the Debating entry can claim its own part without discovering the tool again');
+    assert.match(view.nativeInstructions,/first dispatch is gated/);
+    const meeting=createDecisionRequest({...job,teamCoordination:true,events:[]},world,{},'arch_1',team);
+    assert(!meeting.nativeFunctions.some(fn=>fn.name==='claim_part'),'a coordination-only turn cannot claim construction');
+}
 console.log('Decision context checks passed: immutable obligations, compact history, paged retrieval, role protocols, batch preflight and intersected concurrent scopes.');

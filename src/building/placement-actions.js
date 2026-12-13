@@ -12,6 +12,19 @@ export function attachmentFailure(cell, world) {
     return OFFSETS.some(offset => solid(cell.pos.map((n, i) => n + offset[i]))) ? null : 'missing_reference';
 }
 
+export function enclosedByPlacement(position, read, isPendingTarget) {
+    const adjacent = (pos,offset)=>pos.map((n,i)=>n+offset[i]);
+    return OFFSETS.map(offset=>adjacent(position,offset)).find(target=>{
+        if (!isPendingTarget(target) || read(target)!=='air') return false;
+        return OFFSETS.every(offset=>{
+            const side=adjacent(target,offset);
+            if(side.every((n,i)=>n===position[i])) return true;
+            const block=read(side);
+            return block!=null && !['air','cave_air','void_air','water','lava'].includes(block);
+        });
+    });
+}
+
 // Compile exactly one explicit primitive, with no blueprint lookup or decomposition.
 export function compilePlacement(name, args) {
     if (!PLACEMENT_ACTIONS.includes(name)) throw new Error('未知放置动作：' + name);
@@ -84,9 +97,22 @@ export async function executePlacement(primitive, world, { dimension, signal, on
         signal?.throwIfAborted();
         // Pick an attachable cell inside THIS primitive only. This permits an
         // overhang to grow outward from its supported middle, without scaffolds.
-        const index = pending.findIndex(cell => world.read(cell.pos) === cell.block || !attachmentFailure(cell, world));
+        let closing, unfinishedFloor;
+        const index = pending.findIndex(cell => {
+            if (world.read(cell.pos) === cell.block) return true;
+            const below = world.pendingFloor?.(cell.pos);
+            if (below) {
+                unfinishedFloor ??= { pos: cell.pos, reason: 'lower_cell_pending', support: below };
+                return false;
+            }
+            if (attachmentFailure(cell,world)) return false;
+            const trapped = world.enclosedByPlacement?.(cell.pos);
+            if (!trapped) return true;
+            closing ??= {pos:cell.pos,reason:'would_enclose_target',trapped};
+            return false;
+        });
         if (index < 0) {
-            failed = { pos: pending[0].pos, reason: attachmentFailure(pending[0], world) };
+            failed = unfinishedFloor ?? closing ?? { pos: pending[0].pos, reason: attachmentFailure(pending[0], world) };
             break;
         }
         const [cell] = pending.splice(index, 1);
@@ -120,6 +146,8 @@ export async function executePlacement(primitive, world, { dimension, signal, on
         if (failed && cell.pos.every((n, i) => n === failed.pos[i])) {
             cell.reason = failed.reason;
             if (failed.detail) cell.detail = failed.detail;
+            if (failed.trapped) cell.trapped = failed.trapped;
+            if (failed.support) cell.support = failed.support;
             if (failed.reason === 'entity_in_way') {
                 cell.blockers = world.blockingEntities?.(cell.pos) ?? [];
                 cell.recovery = 'Move yourself clear, or ask the named player/teammate to move; then inspect and retry. Do not repeatedly redesign or poll unchanged cells.';

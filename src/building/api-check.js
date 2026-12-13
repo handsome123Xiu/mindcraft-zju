@@ -5,6 +5,11 @@ import { addTokenUsage, emptyTokenUsage, formatTokenUsage } from './token-usage.
 class ApiCheckTimeout extends Error {}
 class InvalidCheckReply extends Error {}
 
+export function isTransientModelError(error) {
+    return ['API_NETWORK_ERROR','API_TIMEOUT'].includes(error?.code) ||
+        (error?.code === 'API_HTTP_ERROR' && [408,500,502,503,504].includes(error.httpStatus));
+}
+
 function failureReason(error, timeoutMs) {
     if (error instanceof ApiCheckTimeout) return '请求超时（' + timeoutMs / 1000 + ' 秒），请检查服务或网络';
     if (error instanceof InvalidCheckReply) return '接口已响应，但没有返回预期的测试结果';
@@ -51,7 +56,7 @@ export async function checkApiConnection({ model, report, signal, timeoutMs = 60
         });
         const response = await Promise.race([
             Promise.resolve().then(async () => {
-                // Only retry explicit transient gateway failures. Configuration,
+                // Retry transient transport and gateway failures. Configuration,
                 // authentication and malformed replies need a different remedy.
                 // This loop owns the retries: the adapter must not add its own
                 // (it would also retry 429, which here means quota, and the
@@ -72,10 +77,11 @@ export async function checkApiConnection({ model, report, signal, timeoutMs = 60
                         } });
                     } catch (error) {
                         checkSignal.throwIfAborted();
-                        if (error?.code !== 'API_HTTP_ERROR' || ![502, 503, 504].includes(error.httpStatus) || attempt === 3) throw error;
+                        if (!isTransientModelError(error) || attempt === 3) throw error;
                         // Backoff with jitter avoids all team members retrying together.
                         const waitMs = Math.round(retryDelayMs * (2 ** (attempt - 1) + Math.random() * 0.5));
-                        report('模型服务暂时不可用（HTTP ' + error.httpStatus + '），' + (waitMs / 1000).toFixed(1) + ' 秒后重试（' + (attempt + 1) + '/3）……');
+                        const status = error.httpStatus ? '（HTTP ' + error.httpStatus + '）' : '';
+                        report('模型服务暂时不可用' + status + '，' + (waitMs / 1000).toFixed(1) + ' 秒后重试（' + (attempt + 1) + '/3）……');
                         await delay(waitMs, undefined, { signal: checkSignal });
                     }
                 }
@@ -90,8 +96,10 @@ export async function checkApiConnection({ model, report, signal, timeoutMs = 60
         if (reply?.status !== 'ok') throw new InvalidCheckReply();
         result = { ok: true, status: 'passed' };
     } catch (error) {
+        const failure = checkSignal.aborted ? checkSignal.reason : error;
         result = signal?.aborted ? { ok: false, status: 'cancelled' } :
-            { ok: false, status: 'failed', reason: failureReason(checkSignal.aborted ? checkSignal.reason : error, timeoutMs) };
+            { ok: false, status: 'failed', reason: failureReason(failure, timeoutMs),
+                retryable: failure instanceof ApiCheckTimeout || isTransientModelError(failure) };
     } finally {
         finished = true;
         clearTimeout(timer);

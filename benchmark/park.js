@@ -5,7 +5,7 @@ const names = ['阶梯金字塔','狮身人面像','光影守卫','抽象雕塑'
 const rows = ['流水线','中心化','路由','竞争','投票','对等协作','接力','共享黑板','群体独立协作','并行'];
 const publicCells = ['公园总图','任务导览墙','西入口广场','东入口广场','批次成绩墙','休息观景区'];
 const style = 'minecraft:';
-const airOnly = (a,b,block) => `fill ${a.join(' ')} ${b.join(' ')} ${style}${block} replace minecraft:air`;
+const airOnly = (a,b,block,air='air') => `fill ${a.join(' ')} ${b.join(' ')} ${style}${block} replace minecraft:${air}`;
 export const FOUNDATION_BLOCK = 'sandstone';
 export const PARK_GROUND=[FOUNDATION_BLOCK,'smooth_sandstone','cut_sandstone','stone_bricks','terracotta'];
 
@@ -35,11 +35,11 @@ export function foundationOperations({min,max}) {
     return operations;
 }
 
-export function compactParkLayout(base,repeat,preset) {
-    const bounds=compactParkBounds(base,preset,repeat);
+export function compactParkLayout(base,repeat,preset,layout) {
+    const bounds=compactParkBounds(base,preset,repeat,layout);
     const [west,y,northEdge]=bounds.min,[east,,southEdge]=bounds.max;
     const slots=EXHIBIT_ORDER.flatMap(row=>row.map((taskId,side)=>{
-        const plot=compactPlot(base,taskId,preset,repeat);
+        const plot=compactPlot(base,taskId,preset,repeat,layout);
         const {display,exhibit}=plot;
         const signX=side?display.max[0]+1:display.min[0]-1;
         return {taskId,preset,repeat,...plot,sign:[signX,y+2,exhibit[2]+3]};
@@ -93,7 +93,8 @@ export function compactParkLayout(base,repeat,preset) {
     const midpoint=(a,b)=>Math.floor((a+b)/2);
     spanEdges([...edges.values()],(a,b,c,d)=>add([midpoint(a,c),y,midpoint(b,d)],[paving(a,b,c,d,'stone_bricks')]));
     spanEdges(fixedBlocks.map(({pos:[x,,z]})=>[x,z]),(a,b,c,d)=>
-        add([midpoint(a,c),y,midpoint(b,d)],[airOnly([a,y+1,b],[c,y+1,d],'cut_sandstone')]));
+        add([midpoint(a,c),y,midpoint(b,d)],['air','cave_air','void_air'].map(air=>
+            airOnly([a,y+1,b],[c,y+1,d],'cut_sandstone',air))));
     for(const slot of slots) {
         fixedBlocks.push({pos:slot.sign,block:'acacia_sign'});
         add(slot.sign,[sign(slot.sign,parkSignLines(slot))]);

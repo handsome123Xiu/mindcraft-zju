@@ -224,6 +224,29 @@ const scoped = task => ({ runId: task.runId, taskId: task.id, token: task.token,
 // Durable queue survives supervisor restart with a new execution token.
 const directory = await mkdtemp(join(tmpdir(), 'mindcraft-team-test-'));
 try {
+{
+    const resumeDir=join(directory,'resume-service-failure');
+    const builds=join(resumeDir,'bots','lead','builds');
+    await mkdir(builds,{recursive:true});
+    await writeFile(join(resumeDir,'profile.json'),JSON.stringify({model:{api:'deepseek_responses',model:'offline'}}));
+    const seed=createTeamRuntime({spec,path:join(resumeDir,'bots','team-runtime.sqlite')});
+    const runId='service-pause';
+    seed.request('lead',seed.connect('lead'),'open_run',{id:runId,request:'Continue this build',owner:'tester',
+        dimension:'overworld',origin:[0,1,0]});
+    seed.close();
+    const saved=join(builds,runId+'.state.json');
+    await writeFile(saved,JSON.stringify({status:'paused',result:{status:'paused',stopRequested:false,infrastructurePause:true}}));
+    const launches=[];
+    const supervisor=createTeamSupervisor({root:resumeDir,benchmark:true,launch(executable,args,options){
+        launches.push(args);
+        return spawn(executable,['-e','setInterval(()=>{},1000)'],options);
+    }});
+    try {
+        await supervisor.start({spec,settings:{port:25565,profiles:['profile.json']}});
+        assert.equal(supervisor.snapshot().runs[0].status,'active');
+        assert(launches.some(args=>args.includes('--resume')&&args.includes(saved)));
+    } finally {await supervisor.stop();supervisor.close();}
+}
     const claimDir = join(directory, 'claims');
     await queryClaims(claimDir);
     const competitors = ['alpha', 'beta'].map(name => {
